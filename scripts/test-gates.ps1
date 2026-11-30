@@ -81,7 +81,7 @@ Test-Case 'N2' 'compile error' 'Q-08' 'FAIL' 1 { param($c) Append $c $smoke 'pub
 Test-Case 'N3' 'failing assertion in a unit test' 'Q-07' 'FAIL' 1 { param($c) Replace-In $c $smoke 'assert_eq!(pe_machine(&synthetic_pe(MACHINE_AMD64, 0x80)), Ok(0x8664));' 'assert_eq!(pe_machine(&synthetic_pe(MACHINE_AMD64, 0x80)), Ok(0x1234));' } @('-Only', 'Q-07')
 Test-Case 'N4' 'clippy warning under the -D warnings policy' 'Q-06' 'FAIL' 1 { param($c) Append $c $smoke "pub fn needs_slice(v: &Vec<u8>) -> usize {`n    v.len()`n}" } @('-Only', 'Q-06')
 Test-Case 'N5' 'unsafe block without a SAFETY comment' 'Q-11' 'FAIL' 1 { param($c) Append $c 'poc/measurement-harness/src/win.rs' "pub fn evil() -> u32 {`n    unsafe { windows_sys::Win32::Foundation::GetLastError() }`n}" } @('-Only', 'Q-11')
-Test-Case 'N6' 'documentation error (broken anchor)' 'Q-01' 'FAIL' 1 { param($c) Replace-In $c 'docs/HANDOFF.md' '#rejestr-dokumentacji-pierwotnej-przed-poc' '#this-anchor-does-not-exist' } @('-Only', 'Q-01')
+Test-Case 'N6' 'documentation error (broken anchor)' 'Q-01' 'FAIL' 1 { param($c) Append $c 'docs/HANDOFF.md' '[injected broken anchor](PROJECT_STATE.md#this-anchor-does-not-exist)' } @('-Only', 'Q-01')
 Test-Case 'N7' 'official logo modified' 'Q-03' 'FAIL' 1 { param($c) [System.IO.File]::AppendAllText((Join-Path $c 'assets/branding/Logo MomentForge.png'), 'x') } @('-Only', 'Q-03')
 Test-Case 'N8' 'external dependency missing from the register' 'Q-12' 'FAIL' 1 { param($c) $p = Join-Path $c 'docs/DEPENDENCIES.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\|\s*`?windows-link`?\s*\|' }) -Encoding utf8 } @('-Only', 'Q-12')
 Test-Case 'N9' 'mandatory tool missing (no Rust toolchain for this user profile)' 'Q-06' 'BLOCKED' 2 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '_emptyhome') | Out-Null } @('-Only', 'Q-06') @{ USERPROFILE = (Join-Path $work 'N9\_emptyhome'); PATH = (($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' -and $_ -notmatch 'rustup' }) -join ';') }
@@ -168,6 +168,49 @@ if ($hasBaseline) {
 }
 $copy = New-Copy 'D5'
 try { $p = Join-Path $copy 'docs/MANUAL_REVIEWS.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\| G0-09 ' }) -Encoding utf8; Test-Docs 'D5' 'missing manual review record is NOT RUN, not PASS' $copy @('-Mode', 'Historical') 2 'G0-09   NOT RUN' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---------- Q-16 / measurement orchestrator (Task 004, P010R-08 closure) ----------
+. (Join-Path $Root 'scripts/measure-lib.ps1')
+function Test-Fn([string]$id, [string]$desc, [scriptblock]$body) {
+    try { $ok = [bool](& $body) } catch { $ok = $false }
+    $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-lib'; expected = 'see case'; observed = $(if ($ok) { 'as expected' } else { 'unexpected' }); result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Write-Host ('[{0}] {1,-4} {2}' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc)
+}
+$cargoOut = "running 3 tests`ntest win::tests::alpha ... ok`ntest analysis::tests::beta ... ok`ntest gamma_test ... ok`n`ntest result: ok. 3 passed; 0 failed; 0 ignored`n`nrunning 1 test`ntest delta ... ok`ntest result: ok. 1 passed; 0 failed`n"
+Test-Fn 'N27' 'test-name matcher: names with module prefixes and without are found; counts are summed' { ((Get-MissingNamedTests $cargoOut @('alpha', 'beta', 'gamma_test', 'delta')).Count -eq 0) -and ((Get-PassedTestCount $cargoOut) -eq 4) }
+Test-Fn 'N28' 'test-name matcher: a test that never ran is reported missing' { (Get-MissingNamedTests $cargoOut @('alpha', 'never_ran')) -contains 'never_ran' }
+Test-Fn 'N29' 'test-name matcher: FAILED / ignored / longer-name / other-suffix lines never count as ok' {
+    $o = "test a ... FAILED`ntest b ... ignored`ntest c_longer ... ok`ntest d::notmatching_d ... ok`n"
+    (Get-MissingNamedTests $o @('a', 'b', 'c', 'd')).Count -eq 4
+}
+Test-Fn 'N30' 'test counter: output without any "test result: ok" yields zero (no false PASS)' { (Get-PassedTestCount "error: could not compile`n") -eq 0 }
+Test-Fn 'N31' 'scenario coverage: missing scenario is detected, H10 rows cover H10 but not H10S' {
+    $u = @(Get-UncoveredScenarios @('H10', 'H10S', 'TESTS') @('H10@1000ms#1', 'TESTS'))
+    ($u.Count -eq 1) -and ($u[0] -eq 'H10S')
+}
+# Fake orchestrators run through the real Q-16: bound to a fake release binary inside the scratch copy.
+$fakeBin = { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c 'target/release') | Out-Null; Set-Content -LiteralPath (Join-Path $c 'target/release/mf-harness.exe') -Value 'fake-binary-A' -Encoding ascii -NoNewline }
+function New-FakeOrch([string]$c, [string]$ids, [int]$code, [string]$binMode) {
+    & $fakeBin $c
+    $h = (Get-FileHash -LiteralPath (Join-Path $c 'target/release/mf-harness.exe') -Algorithm SHA256).Hash
+    if ($binMode -eq 'wrong') { $h = ('0' * 64) }
+    $binJson = switch ($binMode) { 'none' { '[]' } default { "[{`"file`":`"mf-harness.exe`",`"sha256`":`"$h`"}]" } }
+    $rowsJson = (($ids -split ',' | Where-Object { $_ } | ForEach-Object { "{`"id`":`"$_`",`"status`":`"PASS`"}" }) -join ',')
+    $script = 'param([string]$ResultsFile, [string]$Scenarios)' + "`n" + 'New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot ''../perf-results/p010'') | Out-Null' + "`n" +
+    '$j = ''{"environment":{"binaries":' + $binJson + '},"results":[' + $rowsJson + ']}''' + "`n" +
+    'Set-Content -LiteralPath (Join-Path $PSScriptRoot "../perf-results/p010/$ResultsFile") -Value $j' + "`n" + "exit $code"
+    Set-Content -LiteralPath (Join-Path $c 'scripts/run-p010-measurements.ps1') -Value $script -Encoding utf8
+}
+Test-Case 'N32' 'Q-16: orchestrator result recorded for DIFFERENT binaries than the current ones' 'Q-16' 'FAIL' 1 { param($c) New-FakeOrch $c 'TESTS' 0 'wrong' } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'TESTS')
+Test-Case 'N33' 'Q-16: orchestrator result records no binaries at all' 'Q-16' 'FAIL' 1 { param($c) New-FakeOrch $c 'TESTS' 0 'none' } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'TESTS')
+Test-Case 'N34' 'Q-16: requested scenario H10S has no result row although the orchestrator exits 0' 'Q-16' 'FAIL' 1 { param($c) New-FakeOrch $c 'TESTS' 0 'ok' } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'H10S,TESTS')
+Test-Case 'N35' 'Q-16: non-zero orchestrator exit 1 (a FAIL) is propagated' 'Q-16' 'FAIL' 1 { param($c) New-FakeOrch $c 'H10S,TESTS' 1 'ok' } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'H10S,TESTS')
+Test-Case 'N36' 'Q-16: orchestrator exit 2 (BLOCKED / NOT RUN) is propagated as BLOCKED, exit 2' 'Q-16' 'BLOCKED' 2 { param($c) New-FakeOrch $c 'H10S,TESTS' 2 'ok' } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'H10S,TESTS')
+Test-Case 'N37' 'Q-16 positive control: complete, bound result with exit 0 passes' 'Q-16' 'PASS' 0 { param($c) New-FakeOrch $c 'H10S,TESTS' 0 'ok' } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'H10S,TESTS')
+if (Test-Path -LiteralPath (Join-Path $Root 'target/release/mf-harness.exe')) {
+    $td = Join-Path $work 'orch-unknown'; New-Item -ItemType Directory -Force -Path $td | Out-Null
+    Test-Cmd 'N38' 'real orchestrator: an unknown scenario name yields NOT RUN and exit 2 (no false PASS)' { & pwsh -NoProfile -File (Join-Path $Root 'scripts/run-p010-measurements.ps1') -Scenarios 'BOGUS' -SkipBuild -OutDir $td -ResultsFile 'r.json' } { param($c, $o) ($c -eq 2) -and ($o -match 'NOT RUN') -and ((Get-Content -LiteralPath (Join-Path $td 'r.json') -Raw) -match 'NOT RUN') }
+}
 
 # ---------- report ----------
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

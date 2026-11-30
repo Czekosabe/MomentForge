@@ -21,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 . (Join-Path $PSScriptRoot 'env.ps1')
+. (Join-Path $PSScriptRoot 'measure-lib.ps1')
 
 $MiB = 1048576.0
 $h = Join-Path $repo 'target\release\mf-harness.exe'
@@ -156,26 +157,30 @@ foreach ($sc in $Scenarios) {
             $activeSeconds += $s.harness_wall_s
             Add-Result 'H05' 'handle growth' 'handles GROWING tail slope 14..26/min; private != GROWING; no leftover process' 'GROWING ~20/min' ("handles=$($hd.verdict) slope=$([math]::Round($slope,2))/min (z=$([math]::Round($hd.tail_z,1))) private=$($pb.verdict) first=$($s.metrics.handles.first) last=$($s.metrics.handles.last) leftover_free=$clean") $(if ($ok) { 'PASS' } else { 'FAIL' }) $r.Dir
         }
-        'H10' {
+        { $_ -in 'H10', 'H10S' } {
             # P01-0R: three independent 1000 ms runs (180 s each), one 100 ms run (60 s), and one informative 1000 ms run
             # with the thread metric disabled (60 s). ALL results are reported; the criteria are the original ones.
-            $plan = @(
+            # H10S (Task 004, Q-16 closure): ONE 1000 ms run of 60 s with the original H10 criteria. It verifies the orchestrator
+            # end-to-end on a real measurement; it is NOT a re-validation of H10 (no three 180 s runs) and is reported as such.
+            $plan = if ($sc -eq 'H10S') { @(@{ Interval = 1000; Dur = 60; Extra = @(); Info = $false }) } else { @(
                 @{ Interval = 1000; Dur = 180; Extra = @(); Info = $false }, @{ Interval = 1000; Dur = 180; Extra = @(); Info = $false }, @{ Interval = 1000; Dur = 180; Extra = @(); Info = $false },
                 @{ Interval = 100; Dur = 60; Extra = @(); Info = $false }, @{ Interval = 1000; Dur = 60; Extra = @('--threads-interval-ms', '0'); Info = $true }
-            )
+            ) }
             $k = 0
             foreach ($cfg in $plan) {
                 $k++
                 $iv = $cfg.Interval; $dur = $cfg.Dur
-                $innerOut = Join-Path $OutDir "h10-inner-$iv-$k"
+                $lab = if ($sc -eq 'H10S') { 'h10s' } else { 'h10' }
+                $innerOut = Join-Path $OutDir "$lab-inner-$iv-$k"
+                if ($sc -eq 'H10S') { $innerOut = "$innerOut-$(Get-Date -Format 'yyyyMMddHHmmss')" }
                 New-Item -ItemType Directory -Force -Path $innerOut | Out-Null
-                $argList = @('run', '--label', "h10i$iv-$k", '--interval-ms', "$iv", '--duration-s', "$dur", '--warmup-s', '0', '--out', $innerOut) + $cfg.Extra + @('--', $t, 'stable', '--mib', '32', '--duration-s', "$($dur + 15)")
+                $argList = @('run', '--label', "${lab}i$iv-$k", '--interval-ms', "$iv", '--duration-s', "$dur", '--warmup-s', '0', '--out', $innerOut) + $cfg.Extra + @('--', $t, 'stable', '--mib', '32', '--duration-s', "$($dur + 15)")
                 $p = Start-Process -FilePath $h -ArgumentList $argList -PassThru -WindowStyle Hidden
                 Start-Sleep -Seconds 2
-                & $h monitor --pid $p.Id --label "h10o$iv-$k" --interval-ms 1000 --duration-s ($dur - 6) --warmup-s 0 --threads-interval-ms 0 --out $OutDir | Out-Host
+                & $h monitor --pid $p.Id --label "${lab}o$iv-$k" --interval-ms 1000 --duration-s ($dur - 6) --warmup-s 0 --threads-interval-ms 0 --out $OutDir | Out-Host
                 $p.WaitForExit()
                 $activeSeconds += $dur
-                $outerDir = Get-RunDir "h10o$iv-$k"
+                $outerDir = Get-RunDir "${lab}o$iv-$k"
                 $outer = Get-Summary $outerDir
                 $innerDir = Get-ChildItem -LiteralPath $innerOut -Directory | Select-Object -Last 1 -ExpandProperty FullName
                 $inner = Get-Summary $innerDir
@@ -190,7 +195,9 @@ foreach ($sc in $Scenarios) {
                 $thr = $inner.sampling.threads_read_cost_us
                 $extra = @{ run = $k; interval_ms = $iv; duration_s = $dur; informative_threads_off = $cfg.Info; outer_cpu_pct_core_mean = $cpuMean; outer_working_set_max_mib = $wsMax; inner_self_cpu_pct_one_core = $inner.harness_self.cpu_pct_of_one_core; inner_self_cpu_pct_machine = $inner.harness_self.cpu_pct_of_machine; inner_peak_ws_mib = ($inner.harness_self.peak_working_set_bytes / $MiB); sample_cost_us_p95 = $inner.sampling.sample_cost_us.p95; sample_cost_us_mean = $inner.sampling.sample_cost_us.mean; margin_to_5ms_ms = (5 - $cost95); goal_p95_below_3ms_met = $goal3; threads_read_cost_us_p95 = $thr.p95; threads_reads = $thr.n; abs_interval_error_ms_p95 = $err95; abs_interval_error_ms_max = $inner.sampling.abs_interval_error_ms.max; csv_bytes_total = $inner.output_bytes_samples_csv; csv_bytes_per_sample = $bytesPerSample; samples = $inner.samples }
                 $tag = if ($cfg.Info) { ' [informative, threads off]' } else { '' }
-                Add-Result "H10@${iv}ms#$k" "harness own overhead$tag" 'original: 1000ms: CPU<1% of one core, WS<20MiB, p95 cost<5ms, p95 interval err<20ms; 100ms: CPU<5% of one core; extra goal p95<3ms (non-blocking)' 'within budget' ("outerCPU=$([math]::Round($cpuMean,3))% of one core  selfCPU=$([math]::Round($inner.harness_self.cpu_pct_of_one_core,3))%  WSmax=$([math]::Round($wsMax,1)) MiB  cost p95=$([math]::Round($cost95,3)) ms (margin to 5 ms: $([math]::Round(5-$cost95,2)) ms; <3 ms goal: $goal3)  interval err p95=$([math]::Round($err95,2)) ms  bytes/sample=$([math]::Round($bytesPerSample,0))") $(if ($ok) { 'PASS' } else { 'FAIL' }) $outerDir $extra
+                $rid = if ($sc -eq 'H10S') { "H10S@${iv}ms#$k" } else { "H10@${iv}ms#$k" }
+                if ($sc -eq 'H10S') { $tag = ' [short orchestrator verification, NOT an H10 re-validation]' }
+                Add-Result $rid "harness own overhead$tag" 'original: 1000ms: CPU<1% of one core, WS<20MiB, p95 cost<5ms, p95 interval err<20ms; 100ms: CPU<5% of one core; extra goal p95<3ms (non-blocking)' 'within budget' ("outerCPU=$([math]::Round($cpuMean,3))% of one core  selfCPU=$([math]::Round($inner.harness_self.cpu_pct_of_one_core,3))%  WSmax=$([math]::Round($wsMax,1)) MiB  cost p95=$([math]::Round($cost95,3)) ms (margin to 5 ms: $([math]::Round(5-$cost95,2)) ms; <3 ms goal: $goal3)  interval err p95=$([math]::Round($err95,2)) ms  bytes/sample=$([math]::Round($bytesPerSample,0))") $(if ($ok) { 'PASS' } else { 'FAIL' }) $outerDir $extra
             }
         }
         'TESTS' {
@@ -199,8 +206,8 @@ foreach ($sc in $Scenarios) {
             $code = $LASTEXITCODE
             $activeSeconds += 60
             $need = @('h06_normal_exit_of_target_is_recorded_and_data_kept', 'h06_unexpected_termination_is_detected_and_data_kept', 'h07_invalid_inputs_are_rejected_without_panic', 'h07_unwritable_output_location_is_an_output_error', 'h07_unavailable_gpu_data_is_reported_not_zeroed', 'h07_protected_system_process_is_handled_without_panic', 'h08_cancel_stops_cleanly_saves_data_and_leaves_no_process', 'h09_linear_one_mib_per_minute_is_growing_with_correct_slope', 'h09_plateau_after_ramp_is_warmup_not_growth', 'h09_sawtooth_alloc_free_cycle_is_stable', 'pc1_default_mode_leaves_no_process_in_20_repetitions', 'pc3_pc4_injected_faults_never_run_the_child_and_leave_nothing', 'pc7_killing_the_harness_itself_kills_the_tree_and_pc8_spares_unrelated_processes', 'analysis_is_bounded_in_time_and_memory_for_all_sizes', 'damaged_files_are_incomplete_and_never_stable')
-            $missing = @($need | Where-Object { $o -notmatch ("test (?:\S+::)?" + [regex]::Escape($_) + " \.\.\. ok") })
-            $passed = ([regex]::Matches($o, 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+            $missing = Get-MissingNamedTests $o $need
+            $passed = Get-PassedTestCount $o
             $ok = ($code -eq 0) -and ($missing.Count -eq 0) -and ($passed -gt 0)
             Add-Result 'TESTS' 'H06-H09 deterministic suites (process control, errors, cancel, statistics, analysis limits)' 'cargo test exit 0 and all named tests reported ok' 'all named tests ok' ("exit=$code passed=$passed missing=[$($missing -join ', ')]") $(if ($ok) { 'PASS' } else { 'FAIL' }) '' @{ tests_passed = $passed }
         }        'GPU' {
@@ -237,6 +244,10 @@ foreach ($sc in $Scenarios) {
     if (-not (Test-NoLeftovers @('mf-target', 'mf-harness'))) { Write-Warning "leftover test process after $sc"; Get-Process -Name mf-target, mf-harness -ErrorAction SilentlyContinue | Stop-Process -Force }
 }
 
+# A requested scenario without any result row is NOT RUN (never silently dropped, never a pass).
+foreach ($u in (Get-UncoveredScenarios $Scenarios @($results | ForEach-Object { $_.id }))) {
+    Add-Result $u 'requested scenario produced no result' 'every requested scenario must produce a result' 'a result row' 'no result was produced (unknown name or skipped)' 'NOT RUN' ''
+}
 $summaryPath = Join-Path $OutDir $ResultsFile
 $payload = [pscustomobject]@{
     generated = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); script_sha256 = $scriptHash; os = (cmd /c ver | Where-Object { $_ }) -join ' '; environment = $environment
@@ -246,7 +257,7 @@ $payload | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $summaryPath -Enco
 Write-Host ("ACTIVE MEASUREMENT: {0:N1} min (budget 60 min for the whole P01-0). Results: {1}" -f ($activeSeconds / 60.0), $summaryPath)
 if ($results.Count -eq 0) { Write-Host 'NO SCENARIO WAS EXECUTED (unknown names?) - this is NOT a pass.'; exit 2 }
 $fail = @($results | Where-Object status -eq 'FAIL').Count
-$blocked = @($results | Where-Object status -eq 'BLOCKED').Count
+$blocked = @($results | Where-Object { $_.status -in 'BLOCKED', 'NOT RUN' }).Count
 if ($fail -gt 0) { exit 1 }
 if ($blocked -gt 0) { exit 2 }
 exit 0

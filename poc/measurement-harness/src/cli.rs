@@ -24,7 +24,9 @@ OPTIONS (run / monitor)
   --out <DIR>          base output dir (default perf-results)
   --gpu                also record per-process GPU counters (gpu.csv)
   --cancel-file <F>    cancel the run when this file appears
-  --max-samples <N>    default 20000                      --max-bytes <N>    default 16777216\n  --threads-interval-ms <N>  thread-count metric cadence (default 5000, 0 = off)   --threads-source auto|toolhelp
+  --max-samples <N>    default 20000                      --max-bytes <N>    default 16777216
+  --threads-interval-ms <N>  thread-count metric cadence (default 5000, 0 = off)   --threads-source auto|toolhelp
+  --gpu-interval-ms <N>  GPU counter read cadence (default 0 = every tick); GPU read cost is reported separately
   --allow-long         allow durations up to 14400 s (owner consent required)
 ";
 
@@ -107,6 +109,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 i += 1;
             }
             "--gpu" => cfg.gpu = true,
+            "--gpu-interval-ms" => {
+                cfg.gpu_interval_ms = val(i, a)?.parse().map_err(|_| {
+                    "--gpu-interval-ms needs an integer (0 = every tick)".to_string()
+                })?;
+                i += 1;
+            }
             "--allow-long" => cfg.allow_long = true,
             "--threads-interval-ms" => {
                 cfg.threads_interval_ms = val(i, a)?

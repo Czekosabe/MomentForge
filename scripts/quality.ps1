@@ -233,7 +233,8 @@ Add-Check 'Q-14' 'licences/bans/sources/advisories (cargo deny, deny.toml)' $ful
     if ($LASTEXITCODE -eq 0) { @{ Status = 'PASS'; Detail = (Tail $o 1) } } else { @{ Status = 'FAIL'; Detail = (Tail $o 6) } }
 } 'cargo-deny deny check'
 # ---- Q-16 long measurements (real results are mandatory) ----------------------------------------------------------
-$knownScenarios = @('H01', 'H02', 'H03', 'H04', 'H05', 'H10', 'GPU', 'GPUPROBE', 'TESTS')
+. (Join-Path $PSScriptRoot 'measure-lib.ps1')
+$knownScenarios = @('H01', 'H02', 'H03', 'H04', 'H05', 'H10', 'H10S', 'GPU', 'GPUPROBE', 'TESTS')
 Add-Check 'Q-16' 'long measurement scenarios (real results required; about 40 min for the default set)' $measure $true {
     $bad = @($Scenarios | Where-Object { $knownScenarios -notcontains $_ })
     if ($bad.Count -gt 0) { return @{ Status = 'FAIL'; Detail = "invalid scenario argument(s): $($bad -join ', ') (known: $($knownScenarios -join ', '))" } }
@@ -246,6 +247,15 @@ Add-Check 'Q-16' 'long measurement scenarios (real results required; about 40 mi
     if (-not (Test-Path -LiteralPath $resultsPath)) { return @{ Status = 'FAIL'; Detail = "no real result file was produced ($resultsName); orchestrator exit $c : $(Tail $o 3)" } }
     $r = Get-Content -LiteralPath $resultsPath -Raw | ConvertFrom-Json
     if (-not $r.results -or @($r.results).Count -eq 0) { return @{ Status = 'FAIL'; Detail = 'result file contains no executed scenario' } }
+    # Binding to the build: the result must record the binaries it measured and they must be the ones on disk now.
+    $binDir = Join-Path $Root 'target/release'
+    $bindProblems = @(Get-BinaryBindingProblems $r.environment.binaries $binDir)
+    if ($bindProblems.Count -gt 0) { return @{ Status = 'FAIL'; Detail = "result file is not bound to the current binaries: $($bindProblems -join '; ')" } }
+    # Completeness: every explicitly requested scenario must have produced a result row.
+    if ($Scenarios.Count -gt 0) {
+        $unc = @(Get-UncoveredScenarios $Scenarios @($r.results | ForEach-Object { [string]$_.id }))
+        if ($unc.Count -gt 0) { return @{ Status = 'FAIL'; Detail = "requested scenario(s) without a result: $($unc -join ', ')" } }
+    }
     $statuses = (@($r.results) | Group-Object status | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
     switch ($c) { 0 { @{ Status = 'PASS'; Detail = "$(@($r.results).Count) results ($statuses); active $($r.active_measurement_minutes) min" } } 1 { @{ Status = 'FAIL'; Detail = "results: $statuses" } } default { @{ Status = 'BLOCKED'; Detail = "results: $statuses (exit $c)" } } }
 } 'scripts/run-p010-measurements.ps1'

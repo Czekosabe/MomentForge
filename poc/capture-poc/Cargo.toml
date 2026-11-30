@@ -1,0 +1,58 @@
+[package]
+name = "capture-poc"
+description = "EXPERIMENTAL (P01-A): WGC and DXGI Desktop Duplication capture proof of concept with a synthetic D3D11 source window. Not part of MomentForge."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "mf-capture"
+
+[lib]
+name = "capture_poc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mf-source"
+path = "src/bin/mf-source.rs"
+
+[[bin]]
+name = "mf-capture"
+path = "src/bin/mf-capture.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
+[dependencies]
+measurement-harness = { path = "../measurement-harness", version = "0.0.0" }
+# High-level COM/WinRT bindings with RAII reference counting (decision: docs/adr/0006-windows-bindings-p01-a.md).
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Wdk_Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }

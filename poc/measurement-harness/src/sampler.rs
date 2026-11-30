@@ -65,6 +65,9 @@ pub struct Config {
     pub allow_long: bool,
     /// Interval of the (expensive, auxiliary) thread-count metric in ms; `0` disables it. Default 5000.
     pub threads_interval_ms: u64,
+    /// Cadence of the per-process GPU counter read in ms (needs the gpu option); 0 = every sampling tick (P01-0 behaviour).
+    /// Task 004: a slower GPU cadence keeps the expensive PDH read off most ticks; its cost is reported separately.
+    pub gpu_interval_ms: u64,
     /// Source policy for thread counts.
     pub thread_policy: ThreadPolicy,
     /// How a spawned child is placed into the job (default: create suspended, assign, resume).
@@ -87,6 +90,7 @@ impl Default for Config {
             max_bytes: 16 * 1024 * 1024,
             allow_long: false,
             threads_interval_ms: 5000,
+            gpu_interval_ms: 0,
             thread_policy: ThreadPolicy::Auto,
             spawn_mode: SpawnMode::SuspendedAssign,
             spawn_fault: SpawnFault::None,
@@ -150,6 +154,14 @@ impl Config {
             return Err(format!(
                 "threads-interval-ms must be 0 (off) or between the sampling interval ({}) and 3600000, got {}",
                 self.interval_ms, self.threads_interval_ms
+            ));
+        }
+        if self.gpu_interval_ms != 0
+            && !(self.interval_ms..=3_600_000).contains(&self.gpu_interval_ms)
+        {
+            return Err(format!(
+                "gpu-interval-ms must be 0 (every tick) or between the sampling interval ({}) and 3600000, got {}",
+                self.interval_ms, self.gpu_interval_ms
             ));
         }
         Ok(())
@@ -556,7 +568,16 @@ fn run_inner(
     let mut ended = EndReason::DurationElapsed;
     let mut exit_code: Option<u32> = None;
     let mut first_failures: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut ws_gt_peak_samples = 0u64;
+    let mut ws_gt_peak_max_gap = 0u64;
     let mut gpu_rows = 0u64;
+    let gpu_interval = Duration::from_millis(cfg.gpu_interval_ms);
+    let mut next_gpu = start;
+    // Bounded window of GPU read costs (first GPU_COST_WINDOW reads) plus exact count/sum/max of all reads.
+    const GPU_COST_WINDOW: usize = 4096;
+    let mut gpu_cost_window: Vec<f64> = Vec::new();
+    let mut gpu_cost_window_capped = false;
+    let (mut gpu_reads, mut gpu_cost_sum, mut gpu_cost_max) = (0u64, 0.0f64, 0.0f64);
     let mut written = 0u64;
     let empty_threads: HashMap<u32, u32> = HashMap::new();
 
@@ -592,6 +613,11 @@ fn run_inner(
                 s.v[idx::PRIVATE] = m.private_bytes.map(|v| v as f64);
                 s.v[idx::WORKING_SET] = m.working_set.map(|v| v as f64);
                 s.v[idx::PEAK_WS] = m.peak_working_set.map(|v| v as f64);
+                if let Some(gap) = m.ws_exceeds_peak_bytes {
+                    // L-13: raw values stay in the CSV; the inconsistent sample is only counted.
+                    ws_gt_peak_samples += 1;
+                    ws_gt_peak_max_gap = ws_gt_peak_max_gap.max(gap);
+                }
                 s.v[idx::CPU_TIME] = m.cpu_time_ms;
                 s.v[idx::HANDLES] = m.handles.map(|v| v as f64);
                 s.v[idx::IO_READ_OPS] = m.io_read_ops.map(|v| v as f64);
@@ -678,8 +704,18 @@ fn run_inner(
         }
         prev_t_ms = Some(t_ms);
 
-        // GPU (long format, only rows that belong to this PID — never whole-adapter values)
-        if let (Some(g), Some(w)) = (gpu.as_mut(), gpu_csv.as_mut()) {
+        // GPU (long format, only rows that belong to this PID — never whole-adapter values). Its own cadence
+        // (`gpu_interval_ms`, 0 = every tick) and its own cost: the tick cost below EXCLUDES this read.
+        let mut gpu_read_us: Option<f64> = None;
+        let gpu_due = cfg.gpu_interval_ms == 0 || Instant::now() >= next_gpu;
+        if gpu_due && let (Some(g), Some(w)) = (gpu.as_mut(), gpu_csv.as_mut()) {
+            let gpu_t0 = Instant::now();
+            if cfg.gpu_interval_ms > 0 {
+                next_gpu += gpu_interval;
+                if next_gpu < Instant::now() {
+                    next_gpu = Instant::now() + gpu_interval;
+                }
+            }
             match g.read_for_pid(pid) {
                 Ok(GpuReading::Data { engines, memory }) => {
                     availability.insert(
@@ -704,9 +740,21 @@ fn run_inner(
                     gpu = None;
                 }
             }
+            let us = gpu_t0.elapsed().as_secs_f64() * 1e6;
+            gpu_read_us = Some(us);
+            if gpu_cost_window.len() < GPU_COST_WINDOW {
+                gpu_cost_window.push(us);
+            } else {
+                gpu_cost_window_capped = true;
+            }
+            gpu_reads += 1;
+            gpu_cost_sum += us;
+            gpu_cost_max = gpu_cost_max.max(us);
         }
 
-        s.v[idx::COST_US] = Some(tick_began.elapsed().as_secs_f64() * 1e6);
+        // Tick cost WITHOUT the GPU read (the GPU read cost is reported separately in `sampling.gpu_read_cost_us`).
+        s.v[idx::COST_US] =
+            Some((tick_began.elapsed().as_secs_f64() * 1e6 - gpu_read_us.unwrap_or(0.0)).max(0.0));
         let row = s.to_row();
         writeln!(csv, "{row}").map_err(|e| io_err("cannot write", &csv_path, &e))?;
         csv.flush()
@@ -836,6 +884,35 @@ fn run_inner(
                 ),
                 ("threads_read_cost_us", sj(analyzer.threads_cost())),
                 ("late_ticks_skipped", Json::UInt(late_ticks)),
+                ("gpu_interval_ms", Json::UInt(cfg.gpu_interval_ms)),
+                ("gpu_reads", Json::UInt(gpu_reads)),
+                (
+                    "gpu_read_cost_us",
+                    if gpu_reads == 0 {
+                        Json::Null
+                    } else {
+                        let mut w = gpu_cost_window.clone();
+                        w.sort_by(f64::total_cmp);
+                        Json::obj([
+                            ("n_all_reads", Json::UInt(gpu_reads)),
+                            ("mean_all_reads", Json::Num(gpu_cost_sum / gpu_reads as f64)),
+                            ("max_all_reads", Json::Num(gpu_cost_max)),
+                            ("window_n", Json::UInt(w.len() as u64)),
+                            ("window_capped", Json::Bool(gpu_cost_window_capped)),
+                            (
+                                "window_p50",
+                                Json::opt(crate::stats::percentile_sorted(&w, 50.0)),
+                            ),
+                            (
+                                "window_p95",
+                                Json::opt(crate::stats::percentile_sorted(&w, 95.0)),
+                            ),
+                        ])
+                    },
+                ),
+                // L-13: samples where the OS returned WorkingSetSize > PeakWorkingSetSize (raw values kept).
+                ("ws_gt_peak_samples", Json::UInt(ws_gt_peak_samples)),
+                ("ws_gt_peak_max_gap_bytes", Json::UInt(ws_gt_peak_max_gap)),
             ]),
         ),
         ("harness_self", self_json),
@@ -912,6 +989,27 @@ pub fn clean_run_dir(dir: &Path) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_interval_validation_accepts_zero_and_slower_than_sampling_only() {
+        let base = Config {
+            interval_ms: 1000,
+            ..Config::default()
+        };
+        for (gpu_ms, ok) in [
+            (0, true),
+            (999, false),
+            (1000, true),
+            (5000, true),
+            (3_600_001, false),
+        ] {
+            let c = Config {
+                gpu_interval_ms: gpu_ms,
+                ..base.clone()
+            };
+            assert_eq!(c.validate().is_ok(), ok, "gpu_interval_ms={gpu_ms}");
+        }
+    }
 
     #[test]
     fn config_validation_rejects_bad_values() {

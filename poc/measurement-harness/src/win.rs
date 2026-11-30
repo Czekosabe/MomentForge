@@ -90,8 +90,15 @@ pub struct ProcMetrics {
     pub private_bytes: Option<u64>,
     /// Working set size.
     pub working_set: Option<u64>,
-    /// Peak working set size.
+    /// Peak working set size (raw value as returned by the OS; never adjusted).
     pub peak_working_set: Option<u64>,
+    /// `Some(working_set - peak_working_set)` when the OS returned a sample with `WorkingSetSize > PeakWorkingSetSize`.
+    ///
+    /// Observed (Task 004, L-13): such a sample appears only while another thread of the measured process changes its
+    /// working set during the call (0 of 2 000 000 samples without concurrent allocation; 6–24 per 2 000 000 with
+    /// allocating threads; gap 4 KiB–128 KiB). The raw values are kept; this flag only marks the sample as internally
+    /// inconsistent. See [`ws_exceeds_peak`].
+    pub ws_exceeds_peak_bytes: Option<u64>,
     /// Kernel + user CPU time in milliseconds.
     pub cpu_time_ms: Option<f64>,
     /// Number of open kernel handles.
@@ -106,6 +113,15 @@ pub struct ProcMetrics {
     pub io_write_bytes: Option<u64>,
     /// Failed calls as `(metric group, Win32 error)`.
     pub failures: Vec<(&'static str, u32)>,
+}
+
+/// Classifies one `(working_set, peak_working_set)` pair returned by a single `GetProcessMemoryInfo` call.
+///
+/// Returns `Some(gap)` when `working_set > peak` (an inconsistent sample) and `None` otherwise. It never clamps,
+/// replaces or hides a value: callers keep both raw numbers and only count/flag the anomaly.
+#[must_use]
+pub fn ws_exceeds_peak(working_set: u64, peak: u64) -> Option<u64> {
+    working_set.checked_sub(peak).filter(|gap| *gap > 0)
 }
 
 fn ft_to_u64(ft: &FILETIME) -> u64 {
@@ -276,6 +292,8 @@ impl ProcessProbe {
             m.private_bytes = Some(c.PrivateUsage as u64);
             m.working_set = Some(c.WorkingSetSize as u64);
             m.peak_working_set = Some(c.PeakWorkingSetSize as u64);
+            m.ws_exceeds_peak_bytes =
+                ws_exceeds_peak(c.WorkingSetSize as u64, c.PeakWorkingSetSize as u64);
         } else {
             m.failures.push((
                 if self.vm_read {
@@ -1050,11 +1068,32 @@ mod tests {
         let m = p.sample().unwrap();
         assert!(m.private_bytes.unwrap() > 100_000, "{m:?}");
         assert!(m.working_set.unwrap() > 100_000);
-        assert!(m.peak_working_set.unwrap() >= m.working_set.unwrap());
+        // L-13: one `GetProcessMemoryInfo` call can return WorkingSetSize > PeakWorkingSetSize when another thread of
+        // this process (here: parallel unit tests) changes the working set during the call. The invariant that holds
+        // deterministically is: the sample is either consistent, or it is flagged with exactly the raw difference.
+        // The raw values are never clamped; the gap is bounded by the largest observed (128 KiB) with ample margin.
+        let (ws, peak) = (m.working_set.unwrap(), m.peak_working_set.unwrap());
+        match m.ws_exceeds_peak_bytes {
+            None => assert!(peak >= ws, "unflagged inconsistency: ws={ws} peak={peak}"),
+            Some(gap) => {
+                assert_eq!(gap, ws - peak, "flag differs from raw values");
+                assert!(gap <= 8 * 1024 * 1024, "implausibly large gap {gap}");
+            }
+        }
         assert!(m.handles.unwrap() >= 3);
         assert!(m.cpu_time_ms.is_some());
         assert!(p.start_filetime() > 0);
         assert!(p.image_name().to_lowercase().contains("mf_harness") || !p.image_name().is_empty());
+    }
+
+    #[test]
+    fn ws_exceeds_peak_classification_is_deterministic_and_never_clamps() {
+        assert_eq!(ws_exceeds_peak(100, 100), None);
+        assert_eq!(ws_exceeds_peak(99, 100), None);
+        assert_eq!(ws_exceeds_peak(0, 0), None);
+        assert_eq!(ws_exceeds_peak(4096 + 100, 100), Some(4096));
+        assert_eq!(ws_exceeds_peak(u64::MAX, 0), Some(u64::MAX));
+        assert_eq!(ws_exceeds_peak(0, u64::MAX), None);
     }
 
     #[test]

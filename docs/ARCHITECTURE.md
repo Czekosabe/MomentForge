@@ -79,8 +79,11 @@ zegar nadrzędny = zegar audio (lub systemowy przy braku audio); wideo dostosowu
 Krytyczne dla P2/P3: nie przenosić surowych klatek 1080p/1440p/4K przez RAM bez potrzeby (1080p BGRA ≈ 8,3 MB/klatkę; 60 FPS ≈ 0,5 GB/s `[obliczenie arytmetyczne]`).
 
 - Kierunek: *capture → konwersja → encode* w obrębie D3D11/GPU (tekstury); jawny licznik kopii w metrykach.
-- W układach hybrydowych (iGPU+dGPU, jak na laptopie deweloperskim) możliwa konieczność kopii między adapterami — zmierzyć i udokumentować (R-03).
+- W układach hybrydowych (iGPU+dGPU, jak na laptopie deweloperskim) możliwa konieczność kopii między adapterami — zmierzyć i udokumentować (R-03). **P01-A:** WGC działa na urządzeniu D3D11 utworzonym na dowolnym z dwóch adapterów (4 kombinacje render×capture, 100% unikalnych klatek 1080p60 w 20 s), ale koszt wewnętrznych kopii jest `UNVERIFIED` (niewidoczny z aplikacji).
+- Wnioski z PoC P01-A dla warstwy capture (nie zatwierdzone, do ADR): (1) źródło może dostarczać **duplikaty** (do 2× nominalnego tempa; 10–20 kl./s dla treści statycznej) — deduplikacja obowiązkowa; (2) `GraphicsCaptureItem` tworzyć raz na okno (każde `CreateForWindow` zostawia uchwyt); (3) zamknięcie źródła wykrywać redundantnie (zdarzenie `Closed` nie nadeszło); (4) per-klatkowe diagnostyki muszą być ograniczone/agregowane; (5) tekstury z puli o stałej liczbie, każda klatka zwracana (`Close`), licznik żywych klatek jako metryka.
 - Odtwarzacz: dekodowanie HW do tekstur; interop z warstwą renderującą UI (wgpu) — `[WYMAGA-POC]` (zero-copy vs jedna kopia GPU→GPU). Pula tekstur o stałej liczbie; backlog = utrata klatek **z liczeniem**, nie wzrost pamięci.
+
+**Reguły z P01-AR (Task 004; [ADR 0007](adr/0007-capture-lifecycle-scheduling-time.md), Proposed):** klatka WGC zamykana natychmiast; gdy potrzebna dłużej — kopia GPU→GPU do tekstury z **ograniczonej puli** należącej do aplikacji (nie zero-copy, ~0,42 ms @1080p); scheduler trzyma jedną najnowszą klatkę, sloty wymierne i dokładne, bez serii nadrabiających, z jawnym raportem pominięć; tożsamość źródła (proces + HWND + PID + generacja) zamiast samego `IsWindow`; jeden element capture na zweryfikowane źródło; kotwica MTA; diagnostyka w stałej pamięci. Izolacja procesowa sesji = propozycja do decyzji koordynatora.
 
 ## 5. Budżety i polityki zasobów (zasada „brak nieograniczonych struktur”)
 
@@ -139,6 +142,7 @@ Zasady: IPC z typowanym protokołem, wersjonowanie, limity rozmiaru komunikatów
 | Q-ARCH-05 | Odtwarzacz: własny pipeline vs libmpv | P01-G + ADR |
 | Q-ARCH-06 | Polityka licencyjna FFmpeg/kodeków i licencja aplikacji | ADR 0003 (właściciel) |
 | Q-ARCH-07 | Wiązania Windows (COM/WinRT) w adapterze capture: `windows` (RAII) vs `windows-sys` | [ADR 0006](adr/0006-windows-bindings-p01-a.md) — Proposed, decyzja badawcza z P01-A |
+| Q-ARCH-09 | Izolacja procesowa sesji przechwytywania jako środek ograniczenia wzrostu uchwytów przy zmianie źródeł (A07R `switch-process`) — decyzja koordynatora | [ADR 0007 R5](adr/0007-capture-lifecycle-scheduling-time.md) — propozycja |
 | Q-ARCH-08 | Zarządzanie procesami pomocniczymi (job object, start wstrzymany vs `PROC_THREAD_ATTRIBUTE_JOB_LIST`) | [ADR 0005](adr/0005-process-control-and-thread-metric.md) dla narzędzi testowych; dla aplikacji — P01-F |
 
 Rejestr decyzji: [DECISIONS.md](DECISIONS.md).

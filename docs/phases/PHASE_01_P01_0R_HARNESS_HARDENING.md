@@ -128,3 +128,11 @@ Uwaga: numeracja P010R-xx odwzorowuje listę wymagań części A zadania według
 - Wyścig Job Object nie został odtworzony naturalnie (0/20 w trybie `legacy`); poprawka jest weryfikowana wyłącznie przez wstrzyknięcie opóźnienia.
 - `STABLE` nie dowodzi braku wycieku; analiza ma ograniczoną czułość dla bardzo wolnych trendów.
 - Konfiguracja środowiska testowego (R-19) — bez zmian.
+
+## 11. Korekta rozliczenia i zamknięcie Q-16 (dopisek datowany 2026-11-30, Task 004)
+
+Decyzja koordynatora po przeglądzie Task 003: implementacja P01-0R zaakceptowana, kontrola P010R-08 wymagała formalnego domknięcia. **Historyczne wyniki powyżej nie zostały zmienione.**
+
+- **Numeracja kryteriów P010R** w §10 była niezgodna z tabelą zadania Task 003; poprawna numeracja i rozliczenie P010R-01…12 są w [raporcie P01-AR §4.1](PHASE_01_P01_AR_CAPTURE_RELIABILITY.md). Cel dodatkowy p95 < 3 ms **nie jest kryterium** P010R-08 i pozostaje niespełniony (informacyjnie).
+- **Q-16:** pełny przebieg `measure` z P01-0R zakończył się FAIL z powodu niepoprawnego dopasowania nazw testów (naprawione). Zgodności źródeł z commitem `af45b21` nie można udowodnić (skróty źródeł i `Cargo.lock` z pomiaru różnią się od commita), więc **nie twierdzimy, że wyniki H01–H10 dotyczą finalnych binariów**; orkiestrator zweryfikowano end-to-end na krótkim, jawnie ograniczonym przebiegu `H10S` + `TESTS` (nie jest to ponowny zestaw H01–H10): [raport P01-AR §4.2](PHASE_01_P01_AR_CAPTURE_RELIABILITY.md). Q-16 odrzuca teraz wynik niezwiązany z bieżącymi binariami.
+- **L-13:** przyczyna niestabilnej asercji ustalona eksperymentem (współbieżna zmiana working set innego wątku procesu); opis „dwa odczyty” w tym raporcie i w KNOWN_ISSUES był nieścisły (jedno wywołanie API); zob. [P01-AR §4.3](PHASE_01_P01_AR_CAPTURE_RELIABILITY.md).

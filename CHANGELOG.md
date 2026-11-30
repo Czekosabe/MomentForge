@@ -4,6 +4,23 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-11-30 — Task 004 — P01-0R Closure & P01-AR: niezawodność przechwytywania obrazu i scheduler klatek
+**Dodano**
+- `poc/capture-poc`: `scheduler.rs` (Frame Scheduler: CFR/VFR, arytmetyka wymierna, raport pominiętych slotów, 18 testów deterministycznych w tym 24 h), `texpool.rs` (ograniczona pula tekstur GPU + pomiar czasu kopii GPU), `stream_stats.rs` (histogramy o stałym rozmiarze, `IdTracker`), `identity.rs` (tożsamość źródła: proces/HWND/PID/generacja), `handles.rs` (spis typów uchwytów własnego procesu), `lifecycle.rs` (scenariusze cyklu życia A07R); generacja okna w `mf-source`, fazy `--phases`, znacznik chwili zamknięcia.
+- `scripts/run-p01ar.ps1` (A03R–A15, kryteria zarejestrowane w nagłówku), `scripts/measure-lib.ps1` (dopasowanie nazw testów, pokrycie scenariuszy, wiązanie wyników z hashami binariów), scenariusz `H10S`, testy negatywne bramek N27–N38.
+- Harness: `--gpu-interval-ms` (osobna kadencja GPU, koszt odczytu GPU raportowany osobno), `ProcMetrics::ws_exceeds_peak_bytes` i liczniki w `summary.json` (L-13), `examples/ws_anomaly.rs`.
+- ADR 0007; D-020…D-025; L-21…L-24; raport `docs/phases/PHASE_01_P01_AR_CAPTURE_RELIABILITY.md`.
+**Zmieniono**
+- `wgc.rs` przepisany: `Capture` z idempotentnym `shutdown`, jawne powody zakończenia, tryby elementu `Direct`/`Reuse`, kotwica MTA, brak struktur rosnących z czasem (przyczyna wzrostu pamięci A03), koszt ticku harnessu bez odczytu GPU.
+- Q-16: wynik musi być związany z bieżącymi binariami i pokrywać zamówione scenariusze; orkiestrator zgłasza `NOT RUN` dla scenariusza bez wyniku.
+**Wyniki:** A03R 100% unikalnych klatek (pamięć STABLE, −0,09 MiB), A05R/A06R/A08R/A09R/A10R/A13R/A14/A15 PASS; **FAIL zachowane: A04R (kryterium serii powtórzeń), A07R `same-item` (nachylenie 0,103 > 0,1), A11R (p95 ticku harnessu)**; `quality.ps1 -Mode full -Strict`: 16 PASS, 119 testów; aktywny pomiar ok. 51 min.
+### 2026-11-30 — Task 003 część B — P01-A: PoC przechwytywania obrazu (niezacommitowane)
+**Dodano**
+- `poc/capture-poc` (workspace): `mf-source` (syntetyczne okno D3D11 z maszynowo czytelnym id klatki, bez ramki), `mf-capture` (WGC własnego okna, DXGI Desktop Duplication, inwentarz GPU/LUID, `compare`, `leakprobe`); `scripts/run-p01a.ps1` (scenariusze A01–A13, A07B); zależność `windows` 0.62.2 i pakiety pomocnicze (DEPENDENCIES.md), licencja `Unicode-3.0` w `deny.toml` tylko dla `unicode-ident`.
+- Raport `docs/phases/PHASE_01_P01_A_VIDEO_CAPTURE.md`; ADR 0006 (wyniki spike'u), D-019; wpisy L-16…L-20 w KNOWN_ISSUES; `PERFORMANCE.md §7.3`.
+**Zmieniono**
+- Dokumentacja: ENVIRONMENT (wyświetlacz, mapowanie LUID), ARCHITECTURE §4 i Q-ARCH-07/08, TESTING, RESEARCH, ROADMAP, PROJECT_STATE, HANDOFF; R-03/R-04/R-08 uzupełnione o wynik PoC (**nie zamknięte**).
+**Wyniki:** A03 (10 min 1080p60) PASS 100% unikalnych klatek; A12 (DXGI DD, `\\.\DISPLAY1`, za zgodą) PASS; A04/A06/A07 FAIL (przeanalizowane); aktywny pomiar 22,6 min; `quality.ps1 -Mode full -Strict` 16 PASS/0 FAIL w drzewie roboczym.
 ### 2026-11-30 — Task 003 część A — P01-0R: hardening harnessu pomiarowego (zacommitowane lokalnie)
 **Dodano**
 - Kontrola drzewa procesów bez wyścigu (start wstrzymany → job → wznowienie), wstrzykiwanie błędów i tryb `legacy` wyłącznie do eksperymentu; metryka wątków na własnym interwale z dynamicznym `NtQuerySystemInformation` (walidacja + zapas Toolhelp); ograniczona, strumieniowa analiza trendów (`analysis.rs`); testy `process_control`, `analysis_limits`, `threads_cadence`.

@@ -64,9 +64,17 @@ Testy kodu istnieją wyłącznie dla kodu eksperymentalnego w `poc/` (nie dla pr
 | Kontrola procesów (**PC1–PC8**, P01-0R) | `poc/measurement-harness/tests/process_control.rs` | start wstrzymany → job → wznowienie; wstrzyknięte błędy; tryb `legacy` jako eksperyment; anulowanie; zabicie harnessu; oszczędzenie niezwiązanych procesów | integracyjne (prawdziwe procesy) |
 | Ograniczona analiza trendów (P01-0R) | `tests/analysis_limits.rs` | czas i pamięć dla 600…20 000 punktów i 200 000 wierszy, wolny wzrost 8 h, uszkodzone pliki, remisy, nieregularne znaczniki czasu | integracyjne |
 | Kadencja wątków (P01-0R) | `tests/threads_cadence.rs` | rzadki odczyt, świeżość, zapas Toolhelp, walidacja NtQuery, wyłączenie | integracyjne |
+| Przechwytywanie obrazu (**A01–A13**, P01-A) | `scripts/run-p01a.ps1`, `poc/capture-poc` (testy jednostkowe: `ids`, `compare`) | własne okno testowe (WGC), DXGI DD za zgodą, macierz adapterów, liczniki GPU, wstrzykiwanie błędów; kryteria zapisane w nagłówku skryptu przed uruchomieniem | pomiarowe, jawnie wywoływane (ok. 23 min aktywnego pomiaru) |
 | Testy negatywne bramek | `scripts/test-gates.ps1` | wstrzyknięte defekty w kopiach repozytorium (P0, N1–N26, D1–D5: 32 przypadki) | meta-testy bramek |
 
 Zasady zachowane: testy nie są wyłączane (`#[ignore]` brak), asercje nie były osłabiane (test `peak_working_set >= working_set` bywa niestabilny — [L-13](KNOWN_ISSUES.md), nie zmieniony); testy zależne od sprzętu/maszyny (np. `csrss.exe` dla scenariusza uprawnień) jawnie zgłaszają ograniczenie zamiast cicho przechodzić.
+
+## 6b. Stan implementacji (Task 004, P01-AR, 2026-11-30)
+
+- `cargo test --workspace`: **119 testów** (w tym 36 w `capture-poc`: scheduler 18 deterministycznych symulacji, `stream_stats` 6, `lifecycle` 2, `handles` 3, `identity` 3, `source` 1, `compare`, `ids`; harness 44 + testy integracyjne). Scheduler: 30/60/120 → 60 FPS, nieregularne, statyczne, przerwy, przeciążenie, duplikaty, spóźnione, zmiana rozmiaru, koniec, anulowanie, brak pierwszej klatki, `60000/1001`, **24 h**.
+- Testy negatywne bramek: **44 przypadki** (`scripts/test-gates.ps1`), nowe N27–N38 dla Q-16 (dopasowanie nazw testów, pokrycie scenariuszy, wiązanie z binariami, propagacja kodów wyjścia, brak fałszywego PASS).
+- Scenariusze rzeczywiste: `scripts/run-p01ar.ps1` (A03R–A15; kryteria zarejestrowane w nagłówku); cykle życia: `mf-capture lifecycle --scenario …`; diagnostyka uchwytów: `mf-capture leakprobe` + spis typów.
+- Test niestabilny L-13 zastąpiony deterministycznym „spójne albo oznaczone”; 40/40 powtórzeń `win::tests` bez błędu.
 
 ## 7. Środowiska testowe
 

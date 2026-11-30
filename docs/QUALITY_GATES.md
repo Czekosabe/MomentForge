@@ -105,6 +105,12 @@ Tryby: **quick** (domyślny; deterministyczny i szybki) · **full** (quick + bra
 
 **Rozszerzenie P01-0R (Task 003):** przypadki N14–N26 (brak audytora/cargo-deny w podanym `-ToolsDir` pod `-Strict` → `BLOCKED`/2; niezarejestrowana zależność; niepoprawny argument pomiaru; zero wykonanych kontroli → exit 2; orchestrator kończący się 0 bez pliku wyników albo z pustym wynikiem → `FAIL`; błędne limity harnessu (interwał, kadencja wątków, czas) → exit 2; uszkodzone/ucięte dane → `INCOMPLETE`/`INSUFFICIENT_DATA`, nigdy `STABLE`; obcy plik → błąd bez awarii). Oczekiwanie N11 zmieniono **zgodnie z zaostrzeniem polityki** (brak audytora w `full` = exit 2, wcześniej exit 0). Wynik: 32 przypadki (P0, N1–N26, D1–D5), 0 odstępstw. Test „pozostawiony proces potomny” po stronie harnessu: `tests/process_control.rs` (PC1–PC8).
 
+### Q-16 po Task 004 (domknięcie P010R-08)
+
+- `scripts/measure-lib.ps1`: dopasowanie nazw testów (`test [moduł::]nazwa ... ok` zakotwiczone na linii; `FAILED`, `ignored`, dłuższa nazwa i inny sufiks nie liczą się), pokrycie zamówionych scenariuszy, **wiązanie wyniku z hashami binariów** (wynik bez zapisu binariów lub dla innych binariów = `FAIL`).
+- Orkiestrator: zamówiony scenariusz bez wyniku = `NOT RUN` (kod 2); nowy scenariusz `H10S` = krótka weryfikacja orkiestratora (60 s @1000 ms; **nie** rewalidacja H10).
+- Testy negatywne N27–N38 (`scripts/test-gates.ps1`).
+
 ## 4. Warunki przechodzenia między fazami
 
 Faza N → N+1 wymaga **łącznie**: (1) wszystkie kontrole przypisane fazie mają status PASS albo `N/A`/`BLOCKED` z uzasadnieniem zaakceptowanym przez koordynatora; (2) brak otwartych błędów krytycznych w [KNOWN_ISSUES.md](KNOWN_ISSUES.md); (3) raport fazy + `PROJECT_STATE.md` + `HANDOFF.md` zgodne z rzeczywistością; (4) osobne zadanie zatwierdzone przez właściciela/koordynatora.

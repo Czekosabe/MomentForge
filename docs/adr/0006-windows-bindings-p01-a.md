@@ -28,3 +28,8 @@ Większe drzewo zależności (+14 pakietów) i dłuższy pierwszy build; mniejsz
 
 ## Warunek ponownej oceny
 Jeśli audyt (`cargo deny`/`audit`) wykaże problem z którąś z dodanych zależności lub jeśli koszt kompilacji/rozmiar okażą się istotne dla instalatora (Phase 09).
+
+## Wyniki spike'u po P01-A (2026-11-30)
+- `windows` 0.62.2 wystarczył do WGC (`GraphicsCaptureItem` przez interop, `Direct3D11CaptureFramePool::CreateFreeThreaded`, `TypedEventHandler`), D3D11/DXGI (swap chain flip-model, staging, `IDXGIOutputDuplication`) bez ręcznych vtable; kod `capture-poc` ma ok. 67 miejsc `unsafe` (cienkie wywołania FFI z `SAFETY:`), a referencje COM zwalnia `Drop`.
+- RAII **nie** chroni przed błędami semantycznymi API wyjściowych: (1) parametr wyjściowy `Option<T>` jest nadpisywany **bez zwolnienia** poprzedniej wartości (wyciek widoku RTV, który uniemożliwił `ResizeBuffers`); (2) kolejność zwalniania/tworzenia duplikacji (nowa przed zwolnieniem starej → `E_INVALIDARG`). Obie pułapki wystąpiły i zostały naprawione — wchodzą do wytycznych dla kodu FFI.
+- Brak argumentów przeciw `windows` z perspektywy P01-A; decyzja o wyborze dla produktu nadal oczekuje (ADR pozostaje Proposed), zob. [raport P01-A](../phases/PHASE_01_P01_A_VIDEO_CAPTURE.md).

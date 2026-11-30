@@ -157,8 +157,39 @@ Pojęcia (obowiązują od P01-0R): **czas ścienny** — czas trwania operacji (
 
 **Interpretacja:** średni koszt próbki 1,08 ms; p95 wyznaczają odczyty wątków (~4,8 ms, co piąty tick), dlatego p95 mieści się w limicie z małym marginesem, a bez odczytu wątków wynosi 0,24–0,26 ms. Wyniki dotyczą **harnessu na procesie testowym**, nie aplikacji; wartość CPU z P01-0 (0,126%) pochodzi z wcześniejszego buildu i nie jest porównywalna 1:1. Aktywny pomiar: 40,1 min. Szczegóły: [raport P01-0R](phases/PHASE_01_P01_0R_HARNESS_HARDENING.md).
 
+### 7.3. PoC przechwytywania obrazu P01-A (własne okno testowe, jeden laptop; n = 1 przebieg na scenariusz; Windows 11; AMD iGPU `…11420` podłączone do panelu 1920×1080@144 Hz, DPI 125%)
+
+**Nie dotyczą aplikacji MomentForge** — wyłącznie syntetycznego źródła D3D11 (nie gra) i narzędzia `mf-capture`. Pełne wyniki i zastrzeżenia: [raport P01-A](phases/PHASE_01_P01_A_VIDEO_CAPTURE.md).
+
+| ID | Data | Scenariusz | Wynik | Status |
+|---|---|---|---|---|
+| A03 | 2026-11-30 | WGC 1080p60, 600 s | 36 001 unikalnych klatek, wskaźnik **100%** (próg 99,5%); dostarczono 73 494 (51% duplikatów); odstęp przybycia p50/p95/p99 7,3/16,1/17,2 ms; źródło→przybycie p50/p95/p99 5,7/19,5/20,4 ms; klatek trzymanych max 3, żywych na końcu 0; proces: WS 20,9–25,5 MiB, uchwyty 280–290, CPU 0,15% jednego CPU; VRAM 34,1 MiB; pamięć prywatna 6,8→13,6 MiB schodkowo (`WARMUP_THEN_STABLE`; hipoteza: wektory diagnostyczne) | PASS |
+| A12 | 2026-11-30 | DXGI DD, `\\.\DISPLAY1`, 30 s | 1802 aktualizacje obrazu (60,1/s), 602 samego kursora, 100% unikalnych id, źródło→przybycie p50/p95/p99 2,2/2,8/3,2 ms, symulowane odzyskanie `ACCESS_LOST` 0,43 ms | PASS |
+| A10 | 2026-11-30 | macierz adapterów 4×20 s | 100% / ~121–123 dostarczonych kl./s we wszystkich 4 kombinacjach (w 1. przebiegu ze źródłem z defektem: 94,3–95,7% dla przechwytywania na NVIDIA) | PASS |
+| A08 | 2026-11-30 | odbiorca 50 ms/klatkę | 393 przetworzone, wskaźnik 32,9% (802 id nieprzechwycone po stronie systemu), klatek trzymanych max 2, 0 żywych | PASS |
+| A07 | 2026-11-30 | start/stop ×20 | uchwyty 191→227 (+2,0/cykl) | **FAIL**; A07B (jeden element): 191→193 PASS |
+| A04 / A06 | 2026-11-30 | źródło statyczne / zamknięcie źródła | 165 klatek w 8 s dla okna statycznego; zdarzenie `Closed` nie nadeszło | **FAIL** / **FAIL** |
+
 Szablon wpisu wyniku (do użycia od Phase 01):
 
 ```text
 ID pomiaru | data | commit | scenariusz | stan środowiska | polecenie | n przebiegów | mediana [p95; min–max] | werdykt względem budżetu
 ```
+
+### 7.4. P01-AR (Task 004): niezawodność capture i scheduler klatek (własne okno syntetyczne, WGC, jedno urządzenie; n = 1 na scenariusz)
+
+Pełne tabele, polecenia i hashe binariów: [raport P01-AR §13](phases/PHASE_01_P01_AR_CAPTURE_RELIABILITY.md). Skrót wyników zmierzonych (bez ekstrapolacji na gry/inne konfiguracje):
+
+| Wielkość | Wynik |
+|---|---|
+| A03R 1080p60, 10 min, scheduler CFR 60 | 100% unikalnych klatek (PRIMARY i strict), 36 000/36 000 slotów z nową klatką, 0 pominiętych, PTS monotoniczne; tick schedulera p95 1,66 ms |
+| Dostawy API | 73 282 na 36 001 unikalnych id (51% re-dostaw; nie traktowane jako defekt) |
+| Pamięć procesu capture | prywatna STABLE: −0,09 MiB po 60 s rozgrzewki (wcześniej P01-A: +6,8 MiB), WS max 22,1 MiB, CPU 0,14% rdzenia, uchwyty 276 → 271 |
+| Koszt kopii klatki do tekstury aplikacji | CPU kolejkowania < 0,1 ms; GPU ≈ 0,42 ms (p95 0,53 ms) @1080p — **nie zero-copy** |
+| Wykrycie utraty źródła | 38–63 ms (14 powtórzeń; kryterium ≤ 2000 ms) |
+| A15 10 min (animacja–statyk–animacja, 720p60) | pamięć STABLE (15,14 → 15,16 MiB), 21 675 slotów `new`, 14 325 `repeated`, 0 pominiętych; CPU w fazie statycznej 0% (A04R) |
+| Przeciążony odbiornik (40 ms/wyjście) | 885 pominiętych slotów w 612 przedziałach (raportowane), 2857 klatek odrzuconych w ograniczonej kolejce, max 3 klatki trzymane |
+| Narzut harnessu z GPU (A11R) | odczyt GPU średnio 1,08–1,23 ms (p95 1,6 ms); p95 ticku 4,59/5,49/5,07 ms zdominowany przez odczyt wątków co 5 s (poza nim ≈ 0,3 ms) — **kryterium p95 < 5 ms niespełnione w 2 z 3 profili** |
+| Podstawa czasu | QPF 10 MHz; `SystemRelativeTime` późniejszy niż callback w 100% dostaw (p50 −14,1 ms) i niż `Present` (+18,1 ms) |
+
+Zarejestrowane FAIL (zachowane): A04R (`max_repeat_run`), A07R `same-item` (nachylenie 0,103 > 0,1; przebiegi uzupełniające 40 cykli PASS), A11R. Ważność: jedno urządzenie, jedno okno, 1 przebieg; Windows 11 (R-19); procesy SteelSeries uruchomione (R-16).
