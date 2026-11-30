@@ -1,0 +1,142 @@
+# ARCHITECTURE — wstępna koncepcja architektury
+
+**Status: KONCEPCJA WSTĘPNA (Phase 00). Nie jest zatwierdzoną architekturą.** Nie istnieje kod. Każdy wybór technologiczny to `[REKOMENDACJA]` do weryfikacji PoC w Phase 01 ([ROADMAP.md](ROADMAP.md)); uzasadnienia i źródła: [RESEARCH.md](RESEARCH.md). Wymagania: [REQUIREMENTS.md](REQUIREMENTS.md).
+
+## 1. Zasady projektowe
+
+1. **Modularność w jednym workspace Cargo**, wyraźne granice crate'ów, brak zależności cyklicznych; zależności tylko „w dół”.
+2. **Dane płyną potokami z ograniczonymi buforami** (back-pressure), nie „kolejkami do nieskończoności” (P4).
+3. **Ciężka praca poza UI** (P5); UI tylko renderuje stan i wysyła komendy.
+4. **Izolacja ryzykownych komponentów** (natywne dekodery/enkodery, parsery plików) — procesem pomocniczym, jeśli PoC uzasadni; nie dodajemy wieloprocesowości „na zapas”.
+5. **Własność zasobów jest jawna** (RAII dla uchwytów COM/GPU/FFmpeg); każdy zasób ma właściciela, limit i test wycieku.
+6. **Niedestrukcyjność**: stan edycji = opis (EDL/projekt), media źródłowe tylko do odczytu.
+7. **Czas jest jednym z bytów pierwszej kategorii**: jedna podstawa czasu (monotoniczny zegar QPC) dla A/V; konwersje do czasów kontenera na brzegu.
+
+## 2. Widok warstwowy (proponowany podział crate'ów — nazwy robocze)
+
+```text
+                         ┌───────────────────────────────┐
+                         │  app (bin): UI + orkiestracja │   <- proces główny
+                         └──────────────┬────────────────┘
+        ┌───────────┬───────────┬───────┴─────┬───────────┬────────────┐
+        │ library   │ player    │ editor      │ export    │ recorder   │   <- funkcje (domena)
+        │ (index,   │ (A/V sync,│ (EDL, undo, │ (kolejka, │ (źródła,   │
+        │ thumbs,DB)│ mixer)    │ recovery)   │ size ctl) │ replay buf)│
+        └─────┬─────┴─────┬─────┴──────┬──────┴─────┬─────┴──────┬─────┘
+              │           │            │            │            │
+        ┌─────┴───────────┴────────────┴────────────┴────────────┴─────┐
+        │ media-core: probe, demux/mux, decode, encode, typy czasu,     │   <- fundament
+        │ budżety zasobów, błędy, tracing, bufory ograniczone           │
+        └───────┬───────────────────────┬──────────────────────┬────────┘
+                │                       │                      │
+        ┌───────┴──────┐        ┌───────┴───────┐      ┌───────┴────────┐
+        │ ffmpeg-bridge│        │ capture-win   │      │ audio-win      │   <- adaptery platformy/FFI
+        │ (FFI/proces) │        │ (WGC, DXGI,   │      │ (WASAPI,       │
+        │              │        │  D3D11)       │      │  process loopb)│
+        └──────────────┘        └───────────────┘      └────────────────┘
+```
+
+Uwagi: (a) `ffmpeg-bridge` może być procesem pomocniczym lub biblioteką — **decyzja po P01-D/F**; (b) `capture-win` i `audio-win` są jedynymi miejscami z dużą ilością `unsafe`/COM, ukrytymi za bezpiecznym API; (c) `media-core` nie zna UI; (d) `library` nie zależy od `recorder` (REQ-LIB-09, REQ-PLY-06 — aplikacja użyteczna bez silnika nagrywania).
+
+## 3. Potoki danych (koncepcyjnie)
+
+### 3.1. Nagrywanie (Capture → Encode → Mux)
+
+```text
+WGC/DXGI ──(tekstura D3D11, na GPU)──► konwersja kolorów (GPU) ──► enkoder HW ──► pakiety wideo ─┐
+WASAPI źródło #1 ─► resampler ─► mixer grupy ─► enkoder audio (track 1) ─► pakiety audio 1 ────────┤
+WASAPI źródło #N ─► resampler ─► mixer grupy ─► enkoder audio (track K) ─► pakiety audio K ────────┴─► muxer ─► segment/plik
+        └ znaczniki czasu wszystkich źródeł w jednej podstawie QPC; korekcja dryfu na brzegu audio
+```
+
+- Liczba źródeł i ścieżek **dynamiczna** (graf konfigurowany danymi: źródło → grupa → ścieżka).
+- Rozróżnienie pojęć: *źródło* ≠ *ścieżka* ≠ *kanał* ≠ *miks* ([REQUIREMENTS.md §E](REQUIREMENTS.md#e-audio-engine-aud--krytyczne)).
+- Utrata źródła (okno, urządzenie, proces) → zdarzenie, nie panika: ścieżka wypełniana ciszą/pominięta zgodnie z polityką, próba ponownego podłączenia z limitem prób i backoffem; stan widoczny dla użytkownika (REQ-CAP-07).
+
+### 3.2. Instant Replay (bufor kołowy zakodowanych segmentów)
+
+- Kodowanie w trybie ciągłym → segmenty o stałej długości (np. 1–5 s, `[WYMAGA-POC]`) z punktem rozpoczęcia (keyframe) na początku każdego segmentu.
+- Przechowywanie: RAM, dysk lub hybryda — **wybór po pomiarach** (P01-E). Obowiązkowo: budżet bajtów i budżet czasu, usuwanie najstarszych, „pinning” segmentów używanych przez trwający zapis klipu, plik zapisu atomowy (tmp → rename).
+- Zapis klipu: sklejenie segmentów (stream copy) bez ponownego kodowania; limity równoległych zapisów.
+- Po awarii: segmenty na dysku z manifestem umożliwiają odzyskanie (REQ-REP-04).
+
+### 3.3. Odtwarzanie
+
+```text
+plik ─► demux ─► dekoder wideo (HW→SW fallback jawny) ─► tekstura ─► UI (renderowanie)
+        │
+        └► dekodery audio (N ścieżek) ─► mixer (gain/mute/solo per ścieżka) ─► WASAPI render
+zegar nadrzędny = zegar audio (lub systemowy przy braku audio); wideo dostosowuje się (drop/duplicate), VFR obsłużone przez PTS
+```
+
+### 3.4. Edycja i eksport
+
+- **Projekt** (EDL): referencja do pliku źródłowego (ścieżka + odcisk: rozmiar/mtime/hash fragmentów), lista segmentów, per-ścieżka {gain, mute, solo, nazwa}, kadr/proporcje. Zapis atomowy + journal/autosave dla odzyskiwania sesji.
+- **Eksport**: zadanie w kolejce → plan (stream copy vs przekodowanie; granice GOP) → wykonanie w procesie/wątku z limitem zasobów → plik tymczasowy → weryfikacja (`ffprobe`-podobna: czas, strumienie, rozmiar) → atomowy rename. Dla limitu rozmiaru: pętla **z górnym limitem prób** (parametr, np. 3) i marginesem; po wyczerpaniu — status `FAILED_SIZE_LIMIT` + propozycja zmian. Nigdy `SUCCESS` bez weryfikacji rozmiaru (REQ-EXP-06).
+
+## 4. Kopiowanie klatek i pamięć GPU
+
+Krytyczne dla P2/P3: nie przenosić surowych klatek 1080p/1440p/4K przez RAM bez potrzeby (1080p BGRA ≈ 8,3 MB/klatkę; 60 FPS ≈ 0,5 GB/s `[obliczenie arytmetyczne]`).
+
+- Kierunek: *capture → konwersja → encode* w obrębie D3D11/GPU (tekstury); jawny licznik kopii w metrykach.
+- W układach hybrydowych (iGPU+dGPU, jak na laptopie deweloperskim) możliwa konieczność kopii między adapterami — zmierzyć i udokumentować (R-03).
+- Odtwarzacz: dekodowanie HW do tekstur; interop z warstwą renderującą UI (wgpu) — `[WYMAGA-POC]` (zero-copy vs jedna kopia GPU→GPU). Pula tekstur o stałej liczbie; backlog = utrata klatek **z liczeniem**, nie wzrost pamięci.
+
+## 5. Budżety i polityki zasobów (zasada „brak nieograniczonych struktur”)
+
+Każdy kanał/bufor/cache musi mieć: (1) limit liczbowy lub bajtowy, (2) politykę przepełnienia, (3) metrykę zajętości, (4) test obciążeniowy.
+
+| Struktura | Limit (propozycja) | Polityka przepełnienia |
+|---|---|---|
+| Kolejka klatek capture→encoder | liczba klatek (np. 4–8, `[WYMAGA-POC]`) | drop najstarszej/najnowszej klatki + licznik `dropped_frames`; nigdy wzrost |
+| Bufor audio per źródło | czas (np. 200–500 ms, `[WYMAGA-POC]`) | wstaw ciszę/pomiń + licznik zdarzeń |
+| Bufor Instant Replay | bajty + sekundy | usuń najstarszy segment niepinowany; przy braku miejsca na dysku — komunikat i ograniczenie, nie crash |
+| Cache miniaturek | bajty na dysku + liczba w RAM | LRU; budżet konfigurowalny |
+| Cache dekodowanych klatek odtwarzacza | liczba klatek/bajty | LRU, czyszczone przy zamknięciu pliku |
+| Kolejka eksportów | liczba zadań aktywnych (np. 1–2) | oczekiwanie; anulowanie sprząta pliki tymczasowe |
+| Logi | rozmiar rotacji | rotacja, limit plików |
+
+Konkretne wartości liczbowe pozostają `PROPOZYCJĄ` do czasu pomiarów ([PERFORMANCE.md](PERFORMANCE.md)).
+
+## 6. Izolacja awarii
+
+Matryca ryzyka procesowego (do rozstrzygnięcia w P01-F):
+
+| Komponent | Ryzyko | Proponowana izolacja |
+|---|---|---|
+| Sondowanie/miniatury/dekodowanie nieznanych plików (FFmpeg na uszkodzonych danych) | crash/wyciek w kodzie natywnym | **proces pomocniczy** (lub `ffprobe`/`ffmpeg` CLI) z limitami i watchdogiem |
+| Odtwarzacz (dekoder) | crash dekodera | rozważyć proces pomocniczy/wątek z `catch_unwind` jest **niewystarczające** dla błędów natywnych → proces |
+| Capture + encode | awaria sterownika/utrata GPU | osobny proces „recorder host” (decyzja po pomiarze narzutu IPC i wpływu na FPS) — zaleta: crash UI nie przerywa nagrywania |
+| Edytor/biblioteka/UI | błędy logiczne | proces główny; autosave/journal |
+| Baza SQLite | uszkodzenie | WAL, kopia, `integrity_check` przy starcie, odtwarzanie z indeksu plików |
+
+Zasady: IPC z typowanym protokołem, wersjonowanie, limity rozmiaru komunikatów, watchdog + restart z limitem prób. **Złożoność wieloprocesowa wchodzi dopiero po ADR z pomiarami.**
+
+## 7. Obsługa błędów i odzyskiwanie
+
+- Błędy typowane z kontekstem; klasyfikacja: *recoverable* (retry/limit), *degraded* (fallback z informacją), *fatal dla zadania* (zadanie fail, aplikacja żyje), *fatal dla procesu* (restart usługi).
+- Zapisy plików: tmp → fsync (gdzie uzasadnione) → atomowy rename. Journal dla projektów edycji i manifest dla segmentów replay.
+- Przy starcie: skan niedokończonych zasobów (sesje, segmenty, tmp eksportu) → oferta odzyskania, **nigdy automatyczne usuwanie klipów** (P18).
+
+## 8. Diagnostyka i telemetria lokalna
+
+`tracing` do pliku lokalnego z rotacją; liczniki zasobów procesu (private bytes, working set, uchwyty), metryki potoków (dropped frames, zajętość buforów, dryf audio). **Zero telemetrii zdalnej** (P11/P17). Eksport diagnostyki tylko ręcznie przez użytkownika, z filtrowaniem danych osobistych.
+
+## 9. Bezpieczeństwo i `unsafe`
+
+- Polityka: `#![forbid(unsafe_code)]` w crate'ach domenowych; `unsafe` dozwolone wyłącznie w adapterach (`ffmpeg-bridge`, `capture-win`, `audio-win`) z komentarzem `SAFETY:`, testami i inwentarzem (bramka „unsafe”, [QUALITY_GATES.md](QUALITY_GATES.md)).
+- Nie obchodzimy anti-cheat ani ochrony treści; nie wstrzykujemy kodu do procesów gier.
+- Pliki multimedialne są **niezaufanym wejściem** (fuzzing/testy plików uszkodzonych — [TESTING.md](TESTING.md)).
+
+## 10. Decyzje oczekujące (Phase 01+)
+
+| ID | Pytanie | Rozstrzygnięcie |
+|---|---|---|
+| Q-ARCH-01 | Czy recorder działa w osobnym procesie? | P01-F + ADR |
+| Q-ARCH-02 | FFmpeg przez biblioteki (jakie wiązania) czy proces CLI — gdzie? | P01-D/G + ADR |
+| Q-ARCH-03 | UI framework | P01-H + ADR |
+| Q-ARCH-04 | Format segmentów replay (MKV vs fMP4), RAM/dysk/hybryda | P01-E + ADR |
+| Q-ARCH-05 | Odtwarzacz: własny pipeline vs libmpv | P01-G + ADR |
+| Q-ARCH-06 | Polityka licencyjna FFmpeg/kodeków i licencja aplikacji | ADR 0003 (właściciel) |
+
+Rejestr decyzji: [DECISIONS.md](DECISIONS.md).

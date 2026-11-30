@@ -1,0 +1,98 @@
+# MomentForge .gitignore
+# Zasada: nagrania, cache, logi, artefakty budowania, dane lokalne i sekrety NIGDY nie trafiają do repozytorium.
+# Logo (assets/branding/) i dokumentacja (docs/) NIE są ignorowane.
+
+# --- Rust / Cargo ---
+/target/
+**/target/
+# Cargo.lock JEST śledzony (aplikacja, nie biblioteka) - nie dodawać go tutaj.
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+
+# --- Nagrania i multimedia (nigdy w repo) ---
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.m2ts
+*.m4a
+*.aac
+*.opus
+*.ogg
+*.flac
+*.wav
+*.mp3
+*.m4s
+*.h264
+*.hevc
+*.ivf
+# Wyjątek: jawnie oznaczone, małe, syntetyczne fixture'y testowe wolno dodać świadomie (git add -f)
+# i muszą być opisane w docs/TESTING.md.
+
+# --- Cache, segmenty tymczasowe, miniaturki ---
+/cache/
+/thumbnails/
+/replay-buffer/
+/segments/
+/tmp/
+/temp/
+*.tmp
+*.part
+*.partial
+*.segment
+
+# --- Dane lokalne aplikacji i bazy ---
+/data/
+/local/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# --- Logi, zrzuty awarii, wyniki pomiarów surowych ---
+*.log
+/logs/
+*.dmp
+*.mdmp
+*.etl
+*.wpr
+/perf-results/
+/bench-results/
+/measurements/raw/
+
+# --- Sekrety i konfiguracja lokalna ---
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.p12
+*.key
+secrets.*
+*.secret
+credentials.json
+.claude/settings.local.json
+
+# --- Narzędzia / IDE / system ---
+.vs/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.user
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- Pliki robocze agentów ---
+/scratch/
+/scratchpad/

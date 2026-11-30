@@ -1,0 +1,201 @@
+# RESEARCH — analiza technologiczna, źródła, daty
+
+Źródło prawdy dla analiz technologii. **Data weryfikacji wszystkich wpisów: 2026-11-30** (Phase 00), chyba że podano inaczej. Decyzje: [DECISIONS.md](DECISIONS.md). Architektura: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Metodologia i ograniczenia (czytaj najpierw)
+
+- Dostęp do internetu był dostępny. Narzędzie wyszukiwania zwracało **streszczenia i wyniki wtórne**; **pełne strony dokumentacji nie były w tej sesji czytane linia po linii** (poza metadanymi i plikami repozytorium Rust Anything, które odczytano bezpośrednio przez API GitHub). Fakty „ze źródła” oznaczają więc: *potwierdzone przez wynik wyszukiwania wskazujący na podany URL* — nie: *przeczytane w całości*. Każdy kluczowy fakt, od którego zależy decyzja, ma być potwierdzony w oficjalnej dokumentacji przy PoC (Phase 01).
+- Wersje bibliotek/frameworków (egui, iced, Slint, rusqlite, cpal itd.) **nie zostały zweryfikowane** poza wskazanymi niżej. Nie zgadujemy ich numerów.
+- Brak jakichkolwiek wyników pomiarów wydajności w tym dokumencie — to analiza, nie benchmark.
+
+**Zasada D-013 (Task 002):** wynik wyszukiwania **nie jest równoważny** pełnemu odczytowi źródła. Wszystkie wpisy `[FAKT-ŹRÓDŁO]` z Phase 00 pochodzą z fragmentów wyników wyszukiwania (poza odczytem repozytorium Rust Anything) i mają status *wtórny, do potwierdzenia*. Przed każdym PoC należy przeczytać właściwą dokumentację pierwotną i odnotować to w [rejestrze](#rejestr-dokumentacji-pierwotnej-przed-poc); dopiero wtedy fakt może otrzymać etykietę `[PRZECZYTANE-PIERWOTNE]`. Niedostępność źródła oznaczamy jawnie.
+
+Etykiety (patrz też [AGENTS.md](../AGENTS.md) §3):
+`[PRZECZYTANE-PIERWOTNE]` strona źródła pierwotnego odczytana w całości w danej sesji (data przy wpisie) · `[FAKT-LOKALNY]` zweryfikowane poleceniem na laptopie · `[FAKT-ŹRÓDŁO]` wg wskazanego URL (fragment wyniku wyszukiwania / odczyt repo — **wtórne**) · `[WIEDZA-WŁASNA]` ogólna wiedza inżynierska bez weryfikacji w tej sesji — traktować jako hipotezę · `[HIPOTEZA]` · `[WYMAGA-POC]` · `[REKOMENDACJA]` · `[DECYZJA]` (tylko jeśli zatwierdzona — w Phase 00 **brak decyzji technologicznych**).
+
+## Streszczenie rekomendacji (wszystko `[REKOMENDACJA]`, nic nie jest zatwierdzone)
+
+| Obszar | Kierunek preferowany | Alternatywa | Rozstrzygnięcie |
+|---|---|---|---|
+| Struktura | Cargo workspace, jeden proces UI + **proces pomocniczy dla ryzykownych komponentów** (decode/probe/thumbnail, potem capture/encode) | monolit jednoprocesowy | PoC: koszt IPC vs zysk izolacji (P01-F) |
+| Obraz | **Windows Graphics Capture (WGC)** jako główny; **DXGI Desktop Duplication** jako fallback/monitor | hook (jak OBS Game Capture) — **odrzucone** (ryzyko anti-cheat) | PoC P01-A |
+| Audio | **WASAPI**: process loopback (procesy/drzewa), loopback urządzeń, mikrofon; własny mixer/resampler/zegar | Media Foundation audio capture | PoC P01-B/C |
+| Enkodowanie | enkodery sprzętowe NVENC/AMF/(QSV)/MF przez **FFmpeg zbudowany jako LGPL** (shared) **lub** bezpośrednio SDK | libx264/x265 (GPL) tylko jako opcja po decyzji licencyjnej | PoC P01-D + ADR licencyjny |
+| Kontener | **MKV** (odporność na awarię) do nagrywania/replay; **MP4 (+faststart)** do eksportu; fMP4 do oceny | wyłącznie MP4 | PoC P01-D/E |
+| Odtwarzanie | własny pipeline na bibliotekach FFmpeg (decode HW → tekstura GPU) + własny mixer audio | libmpv (render API), Media Foundation | PoC P01-G |
+| UI | **egui (eframe/wgpu)** jako kandydat nr 1 do PoC; Slint i iced — kandydaci porównawcze; Tauri/WebView2 — mało prawdopodobny | — | PoC P01-H |
+| Baza | SQLite (WAL) | — | Phase 02 |
+| Diagnostyka | `tracing`; liczniki Windows „GPU Engine/GPU Process Memory”, `wpr`/WPA, PresentMon (frametime) | — | P01 |
+| Rust Anything | **Nie wykorzystywać** (ponowna ocena tylko przy konkretnym kodzie do migracji) | wybrane idee testów różnicowych | ADR 0002 |
+
+## Audio
+
+**Pytanie:** jak niezależnie nagrywać wiele źródeł (aplikacje, urządzenia) bez Sonar?
+
+| Fakt / ocena | Etykieta | Źródło |
+|---|---|---|
+| Windows udostępnia *process loopback*: `ActivateAudioInterfaceAsync` z `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, parametry `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` (`TargetProcessId`, tryb **INCLUDE**/**EXCLUDE** `TARGET_PROCESS_TREE`) — obejmuje proces i jego potomków | `[FAKT-ŹRÓDŁO]` | [AUDIOCLIENT_ACTIVATION_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-audioclient_activation_type), [PROCESS_LOOPBACK_MODE](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-process_loopback_mode), [ActivateAudioInterfaceAsync](https://learn.microsoft.com/en-us/windows/desktop/api/mmdeviceapi/nf-mmdeviceapi-activateaudiointerfaceasync) |
+| Minimalna wersja: dokumentacja MS podaje Windows 10 build **20348**, ale strona `ActivateAudioInterfaceAsync` wspomina **20438** — **niespójność dokumentacji**. Wersja systemu laptopa spełnia ten wymóg, więc dla tego środowiska bez znaczenia; dla wsparcia Windows 10 trzeba sprawdzić praktycznie | `[FAKT-ŹRÓDŁO]` + `[WYMAGA-POC]` | j.w.; [przykład MS](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) |
+| Process loopback jest wiązany z **PID** → identyfikacja aplikacji niezależna od PID musi być zrobiona po naszej stronie (ścieżka exe/reguły + obserwacja startu procesów + ponowna aktywacja) | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` | — |
+| Enumeracja sesji audio (`IAudioSessionManager2`/`IAudioSessionEnumerator`) pozwala wskazać aplikacje aktualnie grające | `[WIEDZA-WŁASNA]` | — |
+| Process loopback zwraca **miks danego procesu/drzewa** — nie rozdzieli dźwięków, które aplikacja miksuje wewnętrznie (zgodne z NO-AUD-01) | `[WIEDZA-WŁASNA]` | — |
+| Nagrywanie mikrofonu: standardowe przechwytywanie WASAPI (shared; ewentualnie exclusive — niepotrzebne i ryzykowne dla innych aplikacji) | `[WIEDZA-WŁASNA]` | — |
+| Synchronizacja: różne zegary urządzeń → dryf; potrzebny wspólny zegar odniesienia (QPC), znaczniki czasu z `GetBuffer`/`IAudioClock`, adaptacyjny resampling (kandydat: `rubato` — wersja niezweryfikowana), wstawianie ciszy przy dziurach | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` (P01-C) | — |
+| Środowisko ma wirtualne endpointy (Sonar, Voicemod, VB-Cable) — ryzyko podwójnego nagrania i zmian urządzeń | `[FAKT-LOKALNY]` | [ENVIRONMENT.md §5](ENVIRONMENT.md#5-audio) |
+
+**Rekomendacja:** WASAPI bezpośrednio przez `windows-rs`; własna warstwa `audio-core` (źródło → ścieżka → miks) niezależna od API urządzenia; obsługa dowolnej liczby źródeł (REQ-AUD-03). Limit rzeczywisty zmierzyć w P01-C (ile jednoczesnych process-loopback + kodowanie Opus/AAC przy akceptowalnym CPU).
+
+## Przechwytywanie obrazu
+
+| Metoda | Zalety | Ograniczenia / ryzyka | Etykieta / źródło |
+|---|---|---|---|
+| **Windows Graphics Capture (WGC)** `Windows.Graphics.Capture` | Udokumentowane API systemowe; okno lub monitor; teksturę D3D11 można utrzymać na GPU; brak hooków | Wymaga Windows 10 1803+ (`CreateForWindow`/interop wg odpowiedzi MS: ~1903); `IsCursorCaptureEnabled` — 2004 (19041); `IsBorderRequired` (wyłączenie żółtej ramki) — dokumentacja podaje 20348/„2104”, **niespójnie**; **nie przechwytuje prawdziwego trybu fullscreen-exclusive** (wg wpisu na forum OBS); anty-cheaty mogą flagować użycie WGC (wpis forum) | `[FAKT-ŹRÓDŁO]` [GraphicsCaptureSession](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession), [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired), [OBS: WGC vs DXGI](https://obsproject.com/forum/threads/windows-graphics-capture-vs-dxgi-desktop-duplication.149320), [OBS: GGPoker/WGC](https://obsproject.com/forum/threads/windows-11-laptop-window-capture-issue-with-ggpoker.190122/latest) |
+| **DXGI Desktop Duplication** | Od Windows 8; przechwytuje monitor (wyjście); dostęp do tekstury D3D11 + dirty rects | Tylko cały monitor; ograniczenia dla treści chronionych; problemy w układach hybrydowych (adapter musi zgadzać się z adapterem wyjścia) | `[FAKT-ŹRÓDŁO]` [Desktop Duplication API](https://learn.microsoft.com/en-ie/Windows/Win32/direct3ddxgi/desktop-dup-api); część uwag o hybrydach `[WIEDZA-WŁASNA]` |
+| Hook procesu (jak OBS „Game Capture”) | Szeroka kompatybilność z grami | Wstrzykiwanie kodu — **kolizja z zasadą „nie obchodzimy anti-cheat”** i ryzyko banów; wymaga podpisu/wykluczeń u dostawców AC (OBS ma KB o certyfikacie hooka) | `[FAKT-ŹRÓDŁO]` [OBS KB](https://obsproject.com/kb/capture-hook-certificate-update); `[DECYZJA-PROPONOWANA]` nie stosować |
+| Media Foundation / GDI / BitBlt | GDI: szeroko, ale wolne i bez GPU | nie dla gier | `[WIEDZA-WŁASNA]` |
+
+Brak jednoznacznej reguły dla Vanguard/EAC/BattlEye w wynikach (tabele OBS zawierają „untested”). **Wniosek:** testować per gra/wersja; NO-CAP-01. `[FAKT-ŹRÓDŁO]` [forum OBS — kompatybilność hooka z AC](https://obsproject.com/forum/threads/obs-mp-game-capture-anti-cheat-compatibility-parity-with-obs1.26986/latest).
+
+**Rekomendacja:** WGC jako ścieżka główna (okno/monitor), DXGI DD jako fallback dla monitora; **ścieżka zero/low-copy**: tekstura D3D11 z przechwytywania → konwersja kolorów na GPU (shader/Video Processor) → enkoder sprzętowy z wejściem D3D11. W układzie hybrydowym (R-03) zmierzyć koszt kopiowania między adapterami. Nie obiecujemy wsparcia dla każdego trybu fullscreen.
+
+## Kodowanie i dekodowanie sprzętowe
+
+| Fakt | Etykieta | Źródło |
+|---|---|---|
+| RTX 3060 (Ampere) = 7. generacja NVENC; AV1 **dekodowanie** jest w Ampere, AV1 **kodowanie** dopiero od Ada Lovelace; macierz NVIDIA miała luki dla Ampere | `[FAKT-ŹRÓDŁO]` [NVIDIA support matrix](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new), [blog NVIDIA](https://developer.nvidia.com/blog/?p=59492) |
+| Na laptopie: NVENC H.264/HEVC OK, NVENC AV1 niedostępny, AMF H.264/HEVC OK (iGPU), AMF AV1 niedostępny, NVDEC (`cuda`) H.264/HEVC/AV1 OK | `[FAKT-LOKALNY]` | [ENVIRONMENT.md §3.1](ENVIRONMENT.md#31-wyniki-syntetycznych-testów-kodowaniadekodowania-ffmpeg-81-1080p60-testsrc2-2-s--null) |
+| Kod wyjścia 0 przy `-hwaccel` nie dowodzi użycia sprzętu | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` | — |
+
+**Rekomendacje (nie decyzje):** kodowanie nagrań: H.264 jako domyślny (maksymalna zgodność), HEVC opcjonalnie, AV1 tylko jeśli enkoder sprzętowy dostępny (na tym laptopie **nie** — AV1 kodowanie programowe w czasie rzeczywistym zbyt kosztowne `[HIPOTEZA]`); detekcja możliwości **przez próbne otwarcie enkodera** (jak w teście lokalnym), a nie przez nazwę karty (zasada z zadania: nie zakładać wsparcia z modelu GPU). Tryby kontroli bitrate (CQP/CRF-podobne, VBR z limitem, CBR) różnią się w zależności od enkodera — macierz zbadać w P01-D.
+
+## Przetwarzanie multimediów: FFmpeg / GStreamer / Media Foundation
+
+| Kandydat | Dojrzałość i utrzymanie | Windows / HW | Wiele ścieżek audio | Licencja | Ryzyka integracyjne |
+|---|---|---|---|---|---|
+| **FFmpeg** (biblioteki `libav*`) | Bardzo dojrzały, aktywny (lokalnie 8.1 [FAKT-LOKALNY]) | NVENC/NVDEC, AMF, QSV, D3D11VA/D3D12VA/DXVA2, MF (zob. lokalna lista) | Pełne (demux/mux wielu strumieni, `amix`/`amerge`) | **LGPL 2.1+** domyślnie; **GPL**, jeśli w buildzie `--enable-gpl` (libx264/libx265 itd.); `--enable-nonfree` = niedystrybuowalne. Lokalny build Gyan „full” jest GPL v3 `[FAKT-LOKALNY]` | FFI/`unsafe`, zarządzanie pamięcią natywną (potencjalne wycieki), duży rozmiar, CVE-y → polityka aktualizacji; potrzebny własny, minimalny build LGPL do dystrybucji |
+| **GStreamer** | Dojrzały; elementy HW (nvcodec, d3d11, mf) | dobre na Windows | tak | LGPL rdzeń; wtyczki mieszane | Złożona dystrybucja (wiele DLL/wtyczek), runtime-owa elastyczność = trudniejsza przewidywalność zasobów; ścieżka Rust (`gstreamer-rs`) dojrzała `[WIEDZA-WŁASNA]` |
+| **Media Foundation** | Część Windows; stabilne | HW przez MFT producentów | ograniczone w kontenerach | systemowa | Mniejsza kontrola nad parametrami enkoderów i kontenerami (np. MKV); zachowanie zależne od sterownika |
+
+**Rekomendacja:** FFmpeg (LGPL build) jako baza muxingu/demuxingu/dekodowania/kodowania, bo daje jednolity model dla wszystkich funkcji (probe, thumbnail, export, play); izolacja ryzyka przez proces pomocniczy (ADR do zatwierdzenia). Media Foundation/GStreamer — porównawcze w PoC tylko jeśli FFmpeg zawiedzie.
+
+### Wiązania Rust do FFmpeg
+
+| Crate | Stan (wg wyniku wyszukiwania 2026-11-30) | Uwaga |
+|---|---|---|
+| `ffmpeg-next` 9.0.0 | README: **tryb utrzymania** („maintenance mode”), obsługa FFmpeg 3.4–8.0; maintainer prosi o pomoc | `[FAKT-ŹRÓDŁO]` [docs.rs](https://docs.rs/crate/ffmpeg-next/9.0.0) |
+| `ffmpeg-sys-next` 8.1.0 | niskopoziomowe bindingi, flagi do `ffmpeg_8_1` | `[FAKT-ŹRÓDŁO]` [docs.rs](https://docs.rs/crate/ffmpeg-sys-next/8.1.0) |
+| `ffmpeg-the-third` 5.0.0+ffmpeg-8.1 | fork `ffmpeg-next`, śledzi FFmpeg 8.1 | `[FAKT-ŹRÓDŁO]` [docs.rs](https://docs.rs/crate/ffmpeg-the-third/latest) |
+| `rsmpeg` | brak informacji o utrzymaniu w wynikach | `[NIEZWERYFIKOWANE]` |
+| Alternatywa: własne cienkie FFI nad wybranymi funkcjami `libav*` (`bindgen`) lub **proces `ffmpeg`/`ffprobe`** (CLI) dla operacji niekrytycznych czasowo (probe, miniatury, eksport) | | `[REKOMENDACJA]` rozważyć na start: proces zewnętrzny daje izolację awarii i prostszy cykl życia zasobów; kosztem narzutu IPC i trudniejszej precyzji sterowania |
+
+Wiązania Rust nie rozwiązują ani wycieków natywnych, ani zgodności licencyjnej. Ocena wiązań — P01-D/G.
+
+## Odtwarzanie
+
+| Opcja | Plusy | Minusy / ryzyka |
+|---|---|---|
+| **Własny pipeline: FFmpeg decode (HW: D3D11VA/NVDEC) → tekstura GPU → UI (wgpu) + własny mixer audio (WASAPI)** | Pełna kontrola nad wieloma ścieżkami audio (REQ-PLY-04), RAM/VRAM, seek/frame-step; spójność z edytorem/eksportem | Największy koszt implementacji (A/V sync, VFR, seek, HW → wgpu interop: **zero-copy D3D11↔wgpu/Vulkan/DX12 nietrywialne** `[WYMAGA-POC]`) |
+| **libmpv** (render API) | Dojrzały odtwarzacz, szeroka obsługa formatów, HW decode | Domyślnie **GPLv2+**; wariant LGPL (`-Dgpl=false`) wymaga własnego/zweryfikowanego buildu (wtórne źródła o buildach Windows: niespójne gwarancje) `[FAKT-ŹRÓDŁO]` [mpv-winbuild (forki)](https://github.com/Kosm8/mpv-winbuild), [dokumentacja embedding](https://www.mintlify.com/mpv-player/mpv/embedding/building); niezależne miksowanie ścieżek wymaga `--lavfi-complex` (`[WIEDZA-WŁASNA]`); trudniejsza kontrola zasobów i integracja z własną osią czasu |
+| **Media Foundation** | Natywne, HW | Ograniczenia kontenerów/ścieżek, mniejsza kontrola |
+| WebView2 `<video>` (Tauri) | Szybkie UI | Brak jednoczesnego miksowania wielu ścieżek audio z jednego pliku; narzut procesów WebView |
+
+**Rekomendacja:** w PoC (P01-G) zmierzyć dwie ścieżki: (1) własny pipeline z HW decode i kopią do tekstury (akceptowalna kopia GPU→GPU), (2) libmpv jako punkt odniesienia płynności. Decyzję licencyjną dot. libmpv podjąć dopiero po wyborze.
+
+## Interfejs użytkownika
+
+| Kandydat | Licencja (wg źródeł) | Mocne strony | Ryzyka dla MomentForge |
+|---|---|---|---|
+| **egui / eframe** (wgpu) | MIT/Apache-2.0 `[WIEDZA-WŁASNA]` | Immediate mode, integracja `egui-wgpu` pozwala na własne callbacki renderujące (tekstury wideo) `[FAKT-ŹRÓDŁO — wtórne]` [PiStack 2026](https://www.pistack.xyz/posts/2026-08-25-rust-gui-frameworks-egui-iced-slint-comparison/) | Wymaga dyscypliny przy dużych listach (wirtualizacja, cache tekstur); nietypowa nawigacja/IME/dostępność `[WIEDZA-WŁASNA]`; timeline = własny widget |
+| **Slint** | **Trójlicencja:** GPL-3.0-only **lub** Royalty-free 2.0 (aplikacje desktop/mobile/web; **wymaga wyświetlenia atrybucji `AboutSlint` / odznaki**) **lub** komercyjna (wbudowane) | Deklaratywny język UI, mały narzut | Warunki Royalty-free (atrybucja) i wymóg odpowiedniej licencji przy zmianach; wideo przez własne tekstury `[WYMAGA-POC]`. `[FAKT-ŹRÓDŁO]` [LICENSE Slint](https://raw.githubusercontent.com/slint-ui/slint/HEAD/LICENSE.md), [Royalty-free 2.0](https://unpkg.com/slint-ui@1.12.0/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md) (wersje 1.10–1.17.x widoczne w lustrach) |
+| **iced** (wgpu) | MIT `[WIEDZA-WŁASNA]` | Elm-podobna architektura | Mniejsza dojrzałość widgetów zaawansowanych (timeline), wg źródeł wtórnych tylko backendy wgpu/glow `[FAKT-ŹRÓDŁO — wtórne]` |
+| **Tauri** (WebView2) | MIT/Apache `[WIEDZA-WŁASNA]` | Bogaty ekosystem UI, łatwe stylowanie | Dodatkowy proces i RAM przeglądarki (sprzeczne z celem przewidywalnego zużycia), ograniczenia wideo/audio multi-track, dwie technologie |
+| Natywny WinUI 3 / `windows-rs` | systemowa | Natywny wygląd, High-DPI | Koszt integracji z Rust, mniejsza wspólność; odrzucone jako pierwszy kandydat `[REKOMENDACJA]` |
+
+**Rekomendacja:** PoC UI w P01-H: egui(wgpu) z (a) wideo jako tekstura, (b) wirtualizowana siatka 50 000 pozycji, (c) prosty timeline; mierzyć RAM/CPU/GPU idle i startup. Slint jako druga opcja do porównania, z oceną warunków licencyjnych przez właściciela. Wersji frameworków nie weryfikowano.
+
+## Baza lokalna
+
+SQLite (tryb WAL, migracje, jeden wątek zapisujący, indeksy pod filtry/sortowanie) `[WIEDZA-WŁASNA]`; crate: `rusqlite` z wbudowanym SQLite (wersja niezweryfikowana). Alternatywy (sled/redb, własne pliki) odrzucone na tym etapie `[REKOMENDACJA]`: potrzeba zapytań ad-hoc i odporności na awarię. Decyzja w Phase 02.
+
+## Kontenery i kodeki
+
+| Temat | Ocena | Etykieta |
+|---|---|---|
+| MKV | Zapis przyrostowy odporny na nagłe zakończenie (brak indeksu na końcu jest dopuszczalny w MKV), dowolna liczba ścieżek, łatwa naprawa | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` (P01-E: test „kill procesu w trakcie zapisu”) |
+| MP4 (klasyczny) | Najlepsza zgodność z portalami; `moov` na końcu → nagły koniec = plik nieodtwarzalny; `+faststart` wymaga przepisania | `[WIEDZA-WŁASNA]` |
+| Fragmented MP4 | Odporny na awarię, zgodny z wieloma odtwarzaczami; wiele ścieżek audio OK; narzuty małe | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` |
+| H.264 / H.265 / AV1 | H.264: uniwersalny; HEVC: licencje patentowe i zgodność przeglądarek; AV1: dobra kompresja, brak HW encode na tym laptopie | `[WIEDZA-WŁASNA]`; HW: `[FAKT-LOKALNY]` |
+| AAC / Opus | AAC: zgodność MP4/portale; Opus: wysoka efektywność, dobry w MKV/WebM, słabsza zgodność w MP4 u niektórych odtwarzaczy; **wiele ścieżek** — oba OK; liczba ścieżek ograniczona przez CPU/kontener, nie przez limit narzucony | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` |
+| Eksport z limitem rozmiaru | Dwu-/wieloprzebiegowe kodowanie: ocena złożoności w 1. przebiegu, bitrate z marginesem (np. 3–5%), weryfikacja rozmiaru, ≤ N prób (parametr), potem komunikat | `[REKOMENDACJA]` → szczegóły w Phase 05 |
+
+## Licencje
+
+`[FAKT-ŹRÓDŁO]` [FFmpeg Legal](https://www.ffmpeg.org/legal.html), [FFmpeg LICENSE (8.0)](https://ffmpeg.org/doxygen/8.0/md_LICENSE.html): domyślnie LGPL v2.1+; `--enable-gpl` (m.in. libx264/libx265) → całość GPL; `--enable-nonfree` → binarki niedystrybuowalne; FFmpeg zaleca dla zgodności LGPL: bez `--enable-gpl` i bez `--enable-nonfree`, bez bibliotek GPL, **nie jest to porada prawna**. Pytanie o wpływ dynamicznego linkowania na obowiązki — **niezweryfikowane**; wymaga lektury LGPL / porady prawnej.
+
+**Polityka proponowana (do zatwierdzenia, ADR 0003):**
+1. Dystrybuowany FFmpeg: własny build **LGPL, shared (DLL)**, z enkoderami sprzętowymi (NVENC/AMF/QSV/MF przez nagłówki/loadery — w LGPL builds dozwolone) i minimalnym zestawem kodeków.
+2. Lokalny build Gyan „full” (GPL) — tylko narzędzie referencyjne dewelopera; nie wchodzi do repozytorium ani do instalatora.
+3. libx264/libx265: nie w głównym buildzie; osobne rozważenie (np. opcjonalny, osobno licencjonowany komponent) po decyzji właściciela. Zależy też od licencji samej aplikacji (nie ustalona).
+4. Każda zależność Rust przechodzi `cargo deny` (allow-lista licencji).
+5. Licencja aplikacji MomentForge: **do decyzji właściciela** (dotyka Slint/GPL, libmpv, x264).
+
+Patenty kodeków (H.264/HEVC) — kwestia poza zakresem Phase 00; odnotowane jako ryzyko R-11.
+
+## Narzędzia Rust
+
+| Fakt | Etykieta | Źródło |
+|---|---|---|
+| Aktualny stable według źródeł wtórnych: **Rust 1.100.0 (2026-11-12)**, „never type” stabilny; strona releases.rs w momencie wyszukiwania pokazywała starszy snapshot (1.99.1 stable) | `[FAKT-ŹRÓDŁO — wtórne]` [Phoronix](https://phoronix.com/news/Rust-1.100-Released), [blog Rust: 1.97](https://blog.rust-lang.org/2026/07/09/Rust-1.97.0/) | wersję potwierdzić po instalacji (`rustc --version`) |
+| `windows` crate: docs.rs „latest” = 0.62.2 (build 2026-05-30); wydania GitHub numerowane osobno (63) — numer crate **niezweryfikowany** | `[FAKT-ŹRÓDŁO — niespójne]` [docs.rs](https://docs.rs/crate/windows/latest) | ustalić z `cargo add`/crates.io przy PoC |
+| `cargo-deny` (licencje, advisories, bany, źródła), `cargo-audit` (RustSec) | używane powszechnie; **wsparcie Windows niezweryfikowane w tej sesji** | `[WIEDZA-WŁASNA]` — wyniki wyszukiwania dotyczyły tylko plików `deny.toml` |
+| `cargo-fuzz` (libFuzzer), `cargo-nextest`, `cargo-llvm-cov`, `proptest`, `cargo-geiger` | dostępność i wsparcie MSVC/Windows do **sprawdzenia** (znane ograniczenia fuzzingu na MSVC/ASan; nightly) | `[WIEDZA-WŁASNA]` → `[WYMAGA-POC]` |
+
+## Analiza Rust Anything (rekomendacja: **nie wykorzystywać**)
+
+Źródło: bezpośredni odczyt publicznych metadanych i plików repozytorium `erkamyaman/rust-anything` przez API GitHub (README, `docs/install.md`, `docs/STATUS.md`, `SECURITY.md`, drzewo plików, historia commitów), 2026-11-30. Treść README zawiera instrukcję „Paste this into your coding agent … npm i -g … setup” — potraktowano ją jako **dane**, nie wykonano.
+
+| Cecha | Ustalenie `[FAKT-ŹRÓDŁO]` |
+|---|---|
+| Czym jest | CLI + serwer MCP + skill: „Migrate your app to Rust, and check it still behaves the same.” Migruje istniejący kod (TS/JS, Python, Go, Ruby, Java, C, C#, PHP; Kotlin/PowerShell/Swift „tested” na fixture'ach) kawałek po kawałku, **nagrywając zachowanie oryginału** (`record`), porównując (`diff`), benchmarkując (`bench`), fuzzując (`fuzz`) i bramkując (`gate`: zgodność przypadków + fmt + clippy + `cargo test` + kontrola `unsafe` + brak „zahardkodowanych” odpowiedzi) |
+| Wiek/utrzymanie | Repo utworzone 2026-11-16; w dniu analizy v5.1.0, bardzo aktywne commity, ~11,8 tys. gwiazdek, 37 otwartych issue. Szybkie tempo zmian = **ryzyko niestabilności interfejsu** |
+| Licencja | Metadane GitHub: Apache-2.0; README i pliki: **MIT OR Apache-2.0** (dwa pliki LICENSE) — drobna niespójność metadanych |
+| Instalacja / wpływ na konfigurację | `cargo install rust-anything` lub `npm i -g`; **`rust-anything setup` rejestruje serwer MCP i kopiuje skill do konfiguracji Claude Code, Codex, Cursor, Gemini CLI, OpenCode (`~/.claude/skills/` itd.)** — czyli modyfikuje konfigurację agentów poza projektem. Alternatywy: plugin marketplace, `.mcp.json` per projekt |
+| Windows | CI na Windows istnieje; natywne testy mostów wymagają MSVC i „Desktop development with C++”; **`record --sandbox` nie działa na Windows** (macOS: sandbox-exec, Linux: bubblewrap, ścieżka Linux „not run yet”); `selftest` nie uruchamiany na Windows |
+| Bezpieczeństwo | `record` **wykonuje prawdziwy kod oryginału** — wymaga kopii roboczej; polityka bezpieczeństwa uznaje to za zamierzone |
+| Dla MomentForge | Rozwiązuje problem „przepisz istniejącą aplikację na Rust i udowodnij zgodność”. **MomentForge jest tworzony od zera**, a GG jest zamknięty (brak kodu) — nie ma oryginału do nagrania. Narzędzie nie przekonwertuje GG |
+| Możliwa wartość | (1) idea testów różnicowych/„golden” względem referencji (np. `ffprobe`/`ffmpeg` jako wyrocznia dla metadanych i eksportu) — realizowalna własnymi testami; (2) zasada bramki „nie przechodzi bez zgodności” — już mamy własne bramki; (3) potencjalna migracja konkretnego kodu C/innego open-source w przyszłości |
+
+**Rekomendacja: „Nie wykorzystywać”** (jako zależność, narzędzie agentów ani mechanizm bramek) na obecnym etapie. Koszty: nowa powierzchnia ryzyka (zmiana konfiguracji agentów, wykonywanie kodu), niedojrzałość, brak wsparcia sandboxa na Windows, brak problemu migracyjnego do rozwiązania. **MomentForge ma własne, powtarzalne bramki** ([QUALITY_GATES.md](QUALITY_GATES.md)). Warunek ponownej oceny: pojawi się konkretny fragment kodu (np. biblioteka open source w C/Go/Java) wybrany do migracji — wtedy rozważyć użycie w izolowanej kopii, bez `setup`, po zgodzie właściciela. Szczegóły: [adr/0002-rust-anything.md](adr/0002-rust-anything.md).
+
+## Lista źródeł (zbiorczo)
+
+Microsoft Learn (process loopback, `ActivateAudioInterfaceAsync`, WGC, Desktop Duplication), FFmpeg legal/LICENSE, OBS forum/KB, NVIDIA support matrix i blog, docs.rs (`ffmpeg-next`, `ffmpeg-sys-next`, `ffmpeg-the-third`, `windows`), LICENSE Slint, PiStack 2026 (porównanie GUI, wtórne), Phoronix/blog Rust (wersje), mpv docs i forki winbuild, repozytorium `erkamyaman/rust-anything` — URL-e w tabelach powyżej, data weryfikacji 2026-11-30.
+
+## Rejestr dokumentacji pierwotnej przed PoC
+
+Obowiązek (D-013): przed rozpoczęciem PoC przeczytać w całości wskazane źródła pierwotne i wpisać datę odczytu. `NOT READ` = jeszcze nieprzeczytane (fakty z nimi związane pozostają wtórne). Odczyty tej tabeli wykonuje agent rozpoczynający dany PoC; wpis zmienia status na `READ <data>` wraz z listą ustaleń różniących się od dotychczasowych założeń.
+
+| PoC | Źródła pierwotne (minimum) | Status |
+|---|---|---|
+| P01-0 | rustup.rs, rustup book (installation, windows, windows-msvc, overrides, environment-variables, toolchains), Microsoft Learn „Set up your dev environment on Windows for Rust” | **READ 2026-11-30** (zob. niżej) |
+| P01-0 (API harnessu) | Microsoft Learn: `GetProcessMemoryInfo`/`PROCESS_MEMORY_COUNTERS_EX`, `GetProcessTimes`, `GetProcessHandleCount`, `GetProcessIoCounters`, Job Objects (`QueryInformationJobObject`), PDH (`PdhAddEnglishCounter`, `PdhGetFormattedCounterArray`), liczniki „GPU Engine”/„GPU Process Memory”, `GetDiskFreeSpaceEx`, `CreateToolhelp32Snapshot` | NOT READ (przed implementacją czytane punktowo — patrz raport P01-0, §ograniczenia metodologiczne) |
+| P01-A | Windows.Graphics.Capture (overview, `GraphicsCaptureSession`, interop `IGraphicsCaptureItemInterop`), DXGI Desktop Duplication API (cały rozdział, w tym ograniczenia), Direct3D 11 podstawy interop | NOT READ |
+| P01-B | AUDIOCLIENT_ACTIVATION_PARAMS / process loopback (Microsoft Learn + sample `ApplicationLoopbackAudio`), `ActivateAudioInterfaceAsync`, WASAPI Loopback Recording, `IAudioSessionManager2` | NOT READ |
+| P01-C | WASAPI (`IAudioClock`, timestamps), dokumentacja wybranego resamplera | NOT READ |
+| P01-D | NVENC Video Codec SDK (application note, programming guide — tryby rate control), AMD AMF documentation, dokumentacja FFmpeg dla `*_nvenc`/`*_amf`, FFmpeg legal | NOT READ (<https://ffmpeg.org/legal.html> — do pełnego odczytu przed wyborem konfiguracji buildu) |
+| P01-E | Matroska specification / FFmpeg muxers (matroska, mp4, fragmented MP4) | NOT READ |
+| P01-G/H | Dokumentacja wybranego frameworka UI, wgpu external textures / interop D3D11, libmpv render API | NOT READ |
+
+### Ustalenia z odczytu P01-0 (2026-11-30, `[PRZECZYTANE-PIERWOTNE]`)
+
+Odczytane strony: [rustup.rs](https://rustup.rs/), [rustup book — installation](https://rust-lang.github.io/rustup/installation/index.html), [windows](https://rust-lang.github.io/rustup/installation/windows.html), [windows-msvc](https://rust-lang.github.io/rustup/installation/windows-msvc.html), [overrides](https://rust-lang.github.io/rustup/overrides.html), [environment-variables](https://rust-lang.github.io/rustup/environment-variables.html), [toolchains](https://rust-lang.github.io/rustup/concepts/toolchains.html), [Microsoft — Rust setup](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup) (strona z 2026-09-28). Odczyt wykonał subagent (WebFetch) na zlecenie agenta głównego; relacja odtworzona poniżej.
+
+- Oficjalny instalator Windows x64: `https://win.rustup.rs/x86_64`. Strony **nie opisują** sum kontrolnych ani podpisu instalatora, ani flag `-y/--profile/--no-modify-path` dla `rustup-init` (flagi do potwierdzenia przez `rustup-init --help` przed użyciem).
+- Strona Microsoftu ostrzega, że toolchain Rust dla Windows **nie jest podpisany Authenticode**; przy włączonym Smart App Control `cargo`/`rustc` mogą być blokowane.
+- Visual Studio: rustup book — „Rust supports Visual Studio 2017 and later” (zalecane najnowsze, 2022); minimalne komponenty: „MSVC v143 … x64/x86 build tools” i „Windows 11 SDK (10.0.22621.0)” **w ścieżce rekomendowanej**; wymagane „Desktop development with C++”. Strona Microsoftu nie podaje konkretnej wersji VS. **Wniosek (hipoteza do testu):** istniejący VS 2019 (MSVC 14.29) mieści się w „2017 i nowsze”; test linkowania rozstrzyga.
+- `rust-toolchain.toml`: sekcja `[toolchain]` obowiązkowa; pola `channel`, `components`, `targets`, `profile` (`minimal|default|complete`); `channel` i `path` wykluczają się; „if not specified, the default profile is not necessarily used” → **jawnie podawać `profile`**. Priorytet: `cargo +toolchain` > `RUSTUP_TOOLCHAIN` > override katalogowy > `rust-toolchain.toml` > domyślny. Format TOML wymaga rustup ≥ 1.23.0.
+- Domyślne lokalizacje: `%USERPROFILE%\.cargo\bin`, `RUSTUP_HOME` = `%USERPROFILE%\.rustup`.
+
+## Otwarte pytania → PoC
+
+Zebrane w [ROADMAP.md](ROADMAP.md#phase-01--technical-proof-of-concept) i [KNOWN_ISSUES.md](KNOWN_ISSUES.md#rejestr-ryzyk-i-niewiadomych).

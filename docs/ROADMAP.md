@@ -1,0 +1,96 @@
+# ROADMAP — fazy, zależności, kryteria akceptacji
+
+Źródło prawdy dla planu faz. Stan faktyczny: [PROJECT_STATE.md](PROJECT_STATE.md). Bramki: [QUALITY_GATES.md](QUALITY_GATES.md). Wymagania: [REQUIREMENTS.md](REQUIREMENTS.md).
+
+**Reguły przekrojowe**
+- Kolejna faza startuje **wyłącznie** na osobne zadanie zatwierdzone przez właściciela lub koordynatora. Ukończenie fazy nie uruchamia następnej.
+- Pomiary wydajności i testy odporności są wykonywane **od Phase 01** (nie odkładane do Phase 08); Phase 08 je pogłębia (długotrwałe, stres, regresje).
+- Faza kończy się raportem w `docs/phases/PHASE_XX_*.md`, aktualizacją `PROJECT_STATE.md`/`HANDOFF.md` i zaliczeniem bramek (PASS lub uzasadnione `BLOCKED`/`N/A` zaakceptowane przez koordynatora).
+- Kolejność faz jest propozycją: wyniki PoC (Phase 01) mogą ją zmienić (np. Phase 06 przed 03).
+
+| Faza | Nazwa | Zależy od | Status |
+|---|---|---|---|
+| 00 | Project Foundation | — | **ZAMKNIĘTA 2026-11-30 (zatwierdzona przez koordynatora)** — zob. [phases/PHASE_00_FOUNDATION.md](phases/PHASE_00_FOUNDATION.md#zamknięcie-phase-00) |
+| 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — wyłącznie P01-0** (toolchain + measurement harness + quality gate v1); P01-A…P01-Z NOT STARTED |
+| 02 | Media Core & Library | 01 | NOT STARTED |
+| 03 | Media Player | 02 (probe/media-core), 01-G | NOT STARTED |
+| 04 | Clip Editor | 03 | NOT STARTED |
+| 05 | Export Engine | 02, 04 | NOT STARTED |
+| 06 | Recording Engine | 01 (wyniki PoC), 02 | NOT STARTED |
+| 07 | Instant Replay | 06 | NOT STARTED |
+| 08 | Performance & Reliability | 02–07 | NOT STARTED |
+| 09 | Release & Integrations | 08 | NOT STARTED |
+
+---
+
+## Phase 00 — Project Foundation
+
+- **Zakres:** inicjalizacja repo; dokumentacja trwała; audyt środowiska; analiza technologii; wstępna architektura; strategia testów i wydajności; bramki; analiza Rust Anything.
+- **Zależności:** brak.
+- **Produkty:** struktura dokumentów (`docs/`), `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `scripts/check-docs.ps1`, `ENVIRONMENT.md`, `RESEARCH.md`, ADR 0001–0003, raport fazy.
+- **Kryteria akceptacji:** wszystkie pliki z listy istnieją i mają treść merytoryczną; `check-docs.ps1` = PASS; logo nienaruszone (hash); brak kodu produkcyjnego; brak commitów/pushy; propozycja Phase 01 z mierzalnymi kryteriami.
+- **Ryzyka:** błędne wnioski z wtórnych źródeł (łagodzone: etykiety i PoC).
+- **Start:** zadanie od właściciela. **Koniec:** raport i handoff; zatrzymanie.
+
+## Phase 01 — Technical Proof of Concept
+
+- **Zakres:** PoC rozstrzygające niewiadome (szczegółowa propozycja: [phases/PHASE_00_FOUNDATION.md §Propozycja Phase 01](phases/PHASE_00_FOUNDATION.md#propozycja-phase-01)): przechwytywanie obrazu; audio per proces; mikrofon; synchronizacja A/V; zapis wielościeżkowy; enkodery HW; wstępne pomiary; test jednoczesnego odtwarzania ścieżek; walidacja UI/renderowania wideo; ocena izolacji procesowej i licencji.
+- **Zależności:** zgoda właściciela na instalację toolchaina Rust (`rustup`, MSVC) i na uruchamianie przechwytywania ekranu/audio w kontrolowanych testach; zamknięcie/odnotowanie GG podczas pomiarów.
+- **Produkty:** kod PoC w `poc/` (jednorazowy, oznaczony — **nie** produkcyjny), skrypty pomiarowe, raport z wynikami **rzeczywistymi** w `PERFORMANCE.md`, ADR dla każdego rozstrzygnięcia, zaktualizowane `RESEARCH.md`/`ARCHITECTURE.md`.
+- **Kryteria akceptacji:** każde PoC ma zdefiniowane mierzalne kryteria PASS/FAIL (w propozycji); wyniki zapisane z datą/sprzętem/poleceniem; niewiadome R-xx oznaczone jako rozstrzygnięte lub nadal otwarte z uzasadnieniem.
+- **Ryzyka:** R-01…R-08 (zob. [KNOWN_ISSUES.md](KNOWN_ISSUES.md#rejestr-ryzyk-i-niewiadomych)).
+- **Start:** zadanie zatwierdzone + toolchain. **Koniec:** raport, ADR, decyzje architektoniczne gotowe do zatwierdzenia przez koordynatora.
+
+## Phase 02 — Media Core & Library
+
+- **Zakres:** `media-core` (probe, typy, błędy, budżety), indeksowanie folderów, watcher + skan uzgadniający, metadane, miniaturki z limitami cache, SQLite, wirtualizowana lista, duże biblioteki.
+- **Zależności:** Phase 01 (wybór FFmpeg-bridge/izolacji, UI).
+- **Produkty:** crate'y `media-core`, `library`; migracje DB; testy na korpusie plików (w tym uszkodzonych); pomiary biblioteki 10k/100k pozycji (syntetycznych).
+- **Akceptacja:** REQ-LIB-01…09; indeksowanie 100 000 plików bez blokowania UI i bez nieograniczonego wzrostu RAM (próg w [PERFORMANCE.md](PERFORMANCE.md)); brak kopiowania plików; gate quality = PASS dla wszystkich kontroli właściwych.
+- **Ryzyka:** R-09 (metadane/uszkodzone pliki), R-10 (cache), niespójność watcher/rzeczywistość.
+
+## Phase 03 — Media Player
+
+- **Zakres:** odtwarzanie, HW decode z jawnym fallbackiem, seek/frame-step/prędkość, VFR, wielościeżkowe miksowanie audio (gain/mute/solo), kontrola zasobów, odporność na uszkodzone pliki.
+- **Zależności:** Phase 02; rozstrzygnięcie Q-ARCH-05.
+- **Akceptacja:** REQ-PLY-01…06; test 1000× otwórz/zamknij bez trendu wzrostu zasobów; seek p95 poniżej budżetu (po pomiarze); brak crashu na korpusie uszkodzonych plików.
+- **Ryzyka:** R-05 (zero-copy), A/V sync przy VFR.
+
+## Phase 04 — Clip Editor
+
+- **Zakres:** oś czasu, przycinanie, wycinanie ze środka, undo/redo, wizualizacja audio (waveform), niedestrukcyjna edycja (EDL), zapis/odzyskiwanie projektów.
+- **Zależności:** Phase 03.
+- **Akceptacja:** REQ-EDT-01…07; test „kill procesu → odzyskanie sesji”; źródło nigdy zmodyfikowane (test hash przed/po).
+- **Ryzyka:** wydajność timeline/waveform dla długich nagrań (cache waveform z limitem).
+
+## Phase 05 — Export Engine
+
+- **Zakres:** stream copy, przekodowanie, HW encode, ścieżki osobno/miks, limit rozmiaru (wieloprzebiegowo, ograniczone próby), kolejka, anulowanie, walidacja wyniku.
+- **Zależności:** Phase 02, 04.
+- **Akceptacja:** REQ-EXP-01…08; macierz limit rozmiaru {10,25,50,100 MB, własny} × {proste, dynamiczne wideo}: **100% wyników SUCCESS ma rozmiar ≤ limitu**, a niemożliwe przypadki dają `FAILED_SIZE_LIMIT` z propozycją; brak nieskończonej pętli (test z limitem prób).
+- **Ryzyka:** R-06 (różnice enkoderów HW w kontroli bitrate), licencje kodeków (R-11).
+
+## Phase 06 — Recording Engine
+
+- **Zakres:** pełny silnik nagrywania (obraz+audio wielościeżkowe), konfiguracja źródeł, profile gier/aplikacji, kontrola rozmiaru + estymator, odporność na zmiany/utratę źródeł, wykrywanie gier.
+- **Zależności:** Phase 01 (PoC), 02.
+- **Akceptacja:** REQ-CAP-*, REQ-AUD-*, REQ-SIZE-*; scenariusze: odłączenie mikrofonu, restart Discorda/gry, zmiana urządzenia, zmiana rozdzielczości — bez restartu aplikacji; brak podwójnego nagrywania.
+- **Ryzyka:** R-01, R-02, R-03, R-04, R-07.
+
+## Phase 07 — Instant Replay
+
+- **Zakres:** bufor kołowy zakodowanych segmentów, globalne skróty, pinning segmentów, odzyskiwanie po awarii, zachowanie przy pełnym dysku, wykrywanie gier.
+- **Zależności:** Phase 06.
+- **Akceptacja:** REQ-REP-01…06; 8-godzinny test bez trendu wzrostu pamięci (metodologia: [PERFORMANCE.md §5](PERFORMANCE.md#5-metodologia-wykrywania-wycieków)); 100× zapis klipu pod rząd; zapełnienie dysku → przewidywalne zachowanie.
+
+## Phase 08 — Performance & Reliability
+
+- **Zakres:** testy długotrwałe, stres, symulacje awarii, profilowanie pamięci/GPU, optymalizacja, regresje; wszystkie scenariusze z [PERFORMANCE.md](PERFORMANCE.md#6-scenariusze).
+- **Zależności:** Phase 02–07.
+- **Akceptacja:** budżety zatwierdzone na podstawie pomiarów lub świadomie zmienione (ADR); brak otwartych błędów krytycznych w [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+
+## Phase 09 — Release & Integrations
+
+- **Zakres:** dystrybucja Windows, instalator, wersjonowanie, kontrolowane aktualizacje, **powrót do poprzedniej stabilnej wersji**, opcjonalne integracje z portalami (Discord, YouTube) — wyłącznie opt-in.
+- **Zależności:** Phase 08; decyzja licencyjna aplikacji (ADR 0003).
+- **Akceptacja:** instalacja/aktualizacja/rollback przetestowane na czystym Windows; audyt licencji pakietu; brak telemetrii w buildzie (test sieciowy: brak połączeń bez opt-in).

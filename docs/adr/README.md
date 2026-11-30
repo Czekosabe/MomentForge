@@ -1,0 +1,19 @@
+# ADR — Architecture Decision Records
+
+Format ADR w MomentForge (jeden plik = jedna decyzja, numeracja rosnąca `NNNN-slug.md`):
+
+```text
+# ADR NNNN — Tytuł
+Status: Proposed | Accepted | Superseded by NNNN | Rejected
+Data: RRRR-MM-DD   Decydent: właściciel / koordynator / agent (rekomendacja)
+## Kontekst   ## Opcje   ## Decyzja (lub Rekomendacja)   ## Konsekwencje   ## Weryfikacja / warunki ponownej oceny
+```
+
+Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza właściciel/koordynator. Zmiana decyzji = nowy ADR zastępujący stary. Rejestr zbiorczy: [../DECISIONS.md](../DECISIONS.md).
+
+| ADR | Tytuł | Status |
+|---|---|---|
+| [0001](0001-record-architecture-decisions.md) | Rejestrowanie decyzji, język, repozytorium | **Accepted** (potwierdzony przez koordynatora 2026-11-30) |
+| [0002](0002-rust-anything.md) | Rust Anything — nie wykorzystywać | **Accepted** (koordynator, 2026-11-30) |
+| [0003](0003-licensing-policy.md) | Polityka licencyjna FFmpeg/kodeków/UI | **Accepted** jako kierunek polityki (konfiguracja i zgodność prawna niezatwierdzone; licencja aplikacji otwarta) |
+| [0004](0004-technology-direction.md) | Kierunek technologiczny do weryfikacji PoC | **Proposed** (zatwierdzony wyłącznie jako plan badawczy Phase 01) |
