@@ -1,0 +1,274 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+  MomentForge quality gate v1 (P01-0). One command, unambiguous statuses, non-zero exit code on failure.
+.DESCRIPTION
+  Modes
+    quick   (default) deterministic and fast: toolchain, docs (current), logo, Cargo config, rustfmt, clippy, tests,
+                      debug build, unsafe/FFI inventory, dependency register, no leftover test processes.
+    full              quick + historical docs gate + release build + release tests + dependency audit tools.
+    measure           the LONG measurement scenarios (scripts/run-p010-measurements.ps1, ~33 min). Never part of quick/full.
+  Statuses: PASS / FAIL / BLOCKED / NOT RUN / N/A (docs/QUALITY_GATES.md). A missing tool is BLOCKED, never PASS.
+  Exit code: 0 = every REQUIRED check of the mode is PASS (or N/A); 1 = at least one FAIL; 2 = no FAIL but a required
+             check is BLOCKED or NOT RUN. "Advisory" checks (cargo-audit / cargo-deny when not installed) are printed but
+             do not change the exit code unless -Strict is given.
+  -Skip <ids>   explicitly skip checks: they are reported NOT RUN (required checks then make the exit code 2).
+  -Only <ids>   run only the selected checks (developer convenience; others are reported N/A (not selected)). The
+                final gate of a task is always run WITHOUT -Only.
+  The gate never installs anything and never modifies source files.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('quick', 'full', 'measure')][string]$Mode = 'quick',
+    [string]$Root = (Split-Path -Parent $PSScriptRoot),
+    [string[]]$Skip = @(),
+    [string[]]$Only = @(),
+    [switch]$Strict,
+    [string]$Json = '',
+    [string]$ToolsDir = 'tools/cargo-tools',
+    [string[]]$Scenarios = @()
+)
+$ErrorActionPreference = 'Stop'
+# pwsh -File delivers an array argument as ONE comma-joined string: split explicitly.
+$Skip = @($Skip | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
+$Only = @($Only | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
+$Scenarios = @($Scenarios | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
+$Root = (Resolve-Path -LiteralPath $Root).Path
+Set-Location $Root
+. (Join-Path $Root 'scripts/env.ps1') 3>$null
+
+$ExpectedLogoSha256 = 'DCB6871FD047B600180B9C8E6C1EB1653DE5053C96BB46BD1A74BBBC99B3DBD9'
+$LogoRel = 'assets/branding/Logo MomentForge.png'
+$results = [System.Collections.Generic.List[object]]::new()
+
+function Add-Check {
+    param([string]$Id, [string]$Name, [bool]$InMode, [bool]$Required, [scriptblock]$Body, [string]$Cmd = '')
+    if ($Only.Count -gt 0 -and $Only -notcontains $Id) {
+        $results.Add([pscustomobject]@{ Id = $Id; Name = $Name; Status = 'N/A'; Detail = 'not selected (-Only)'; Seconds = 0; Required = $false; Cmd = $Cmd }); return
+    }
+    if (-not $InMode) {
+        $results.Add([pscustomobject]@{ Id = $Id; Name = $Name; Status = 'N/A'; Detail = "not part of mode '$Mode'"; Seconds = 0; Required = $false; Cmd = $Cmd }); return
+    }
+    $req = $Required -or ($Strict.IsPresent)
+    if ($Skip -contains $Id) {
+        $results.Add([pscustomobject]@{ Id = $Id; Name = $Name; Status = 'NOT RUN'; Detail = 'skipped explicitly (-Skip)'; Seconds = 0; Required = $Required; Cmd = $Cmd }); return
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try { $r = & $Body } catch { $r = @{ Status = 'FAIL'; Detail = "exception: $($_.Exception.Message)" } }
+    $sw.Stop()
+    $results.Add([pscustomobject]@{ Id = $Id; Name = $Name; Status = $r.Status; Detail = $r.Detail; Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); Required = $(if ($r.Status -in 'BLOCKED', 'NOT RUN') { $Required -or $Strict.IsPresent } else { $true }); Cmd = $Cmd })
+}
+
+$cargoOk = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
+function Invoke-Cargo([string[]]$CargoArgs) {
+    if (-not $cargoOk) { return @{ Code = -1; Out = 'cargo not found' } }
+    $out = & cargo @CargoArgs 2>&1 | Out-String
+    return @{ Code = $LASTEXITCODE; Out = $out }
+}
+function Tail([string]$s, [int]$n = 6) { (($s -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last $n) -join ' | ' }
+function Blocked-NoCargo { @{ Status = 'BLOCKED'; Detail = 'cargo not found (Rust toolchain missing; install requires the owner consent, docs/ENVIRONMENT.md)' } }
+
+$quick = $true
+$full = $Mode -eq 'full'
+$measure = $Mode -eq 'measure'
+$codeModes = $Mode -in 'quick', 'full'
+
+# ---- Q-00 toolchain pinned and matching ---------------------------------------------------------------------------
+Add-Check 'Q-00' 'toolchain present and matches rust-toolchain.toml' $true $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $pin = [regex]::Match((Get-Content -LiteralPath 'rust-toolchain.toml' -Raw), '(?m)^\s*channel\s*=\s*"([^"]+)"').Groups[1].Value
+    if ($pin -notmatch '^\d+\.\d+\.\d+$') { return @{ Status = 'FAIL'; Detail = "rust-toolchain.toml channel '$pin' is not an exact version" } }
+    $v = (& rustc -V 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { return @{ Status = 'BLOCKED'; Detail = "rustc failed: $v" } }
+    if ($v -notmatch "rustc $([regex]::Escape($pin)) ") { return @{ Status = 'FAIL'; Detail = "active compiler '$v' differs from pinned $pin" } }
+    @{ Status = 'PASS'; Detail = $v }
+} 'rustc -V'
+
+# ---- Q-01 docs gate (current) -------------------------------------------------------------------------------------
+Add-Check 'Q-01' 'documentation gate (current rules)' $codeModes $true {
+    $o = & pwsh -NoProfile -File (Join-Path $Root 'scripts/check-docs.ps1') -Root $Root -Mode Current 2>&1 | Out-String
+    $c = $LASTEXITCODE
+    $line = ($o -split "`r?`n" | Where-Object { $_ -match 'OVERALL|FAIL|NOT RUN|BLOCKED' } | Select-Object -First 3) -join ' | '
+    switch ($c) { 0 { @{ Status = 'PASS'; Detail = 'check-docs.ps1 -Mode Current exit 0' } } 1 { @{ Status = 'FAIL'; Detail = $line } } default { @{ Status = 'BLOCKED'; Detail = "exit $c : $line" } } }
+} 'scripts/check-docs.ps1 -Mode Current'
+
+# ---- Q-02 docs gate (historical baseline) -------------------------------------------------------------------------
+Add-Check 'Q-02' 'documentation gate (Phase 00 baseline, historical)' $full $true {
+    $o = & pwsh -NoProfile -File (Join-Path $Root 'scripts/check-docs.ps1') -Root $Root -Mode Historical 2>&1 | Out-String
+    $c = $LASTEXITCODE
+    $line = ($o -split "`r?`n" | Where-Object { $_ -match 'OVERALL|FAIL|NOT RUN|BLOCKED' } | Select-Object -First 3) -join ' | '
+    switch ($c) { 0 { @{ Status = 'PASS'; Detail = 'check-docs.ps1 -Mode Historical exit 0' } } 1 { @{ Status = 'FAIL'; Detail = $line } } default { @{ Status = 'BLOCKED'; Detail = "exit $c : $line" } } }
+} 'scripts/check-docs.ps1 -Mode Historical'
+
+# ---- Q-03 logo ----------------------------------------------------------------------------------------------------
+Add-Check 'Q-03' 'official logo integrity (SHA-256)' $true $true {
+    $p = Join-Path $Root $LogoRel
+    if (-not (Test-Path -LiteralPath $p)) { return @{ Status = 'FAIL'; Detail = 'logo missing' } }
+    $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
+    if ($h -eq $ExpectedLogoSha256) { @{ Status = 'PASS'; Detail = $h.Substring(0, 16) + '...' } } else { @{ Status = 'FAIL'; Detail = "hash $h differs from the recorded one" } }
+} 'Get-FileHash'
+
+# ---- Q-04 cargo configuration -------------------------------------------------------------------------------------
+Add-Check 'Q-04' 'Cargo configuration: lockfile present, up to date and not ignored; workspace metadata valid' $codeModes $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    if (-not (Test-Path -LiteralPath 'Cargo.lock')) { return @{ Status = 'FAIL'; Detail = 'Cargo.lock missing' } }
+    & git check-ignore -q -- Cargo.lock 2>$null
+    if ($LASTEXITCODE -eq 0) { return @{ Status = 'FAIL'; Detail = 'Cargo.lock is ignored by git' } }
+    $r = Invoke-Cargo @('metadata', '--locked', '--format-version', '1', '--no-deps')
+    if ($r.Code -ne 0) { return @{ Status = 'FAIL'; Detail = (Tail $r.Out) } }
+    @{ Status = 'PASS'; Detail = 'cargo metadata --locked OK; Cargo.lock present and tracked-eligible' }
+} 'cargo metadata --locked --no-deps'
+
+# ---- Q-05 fmt -----------------------------------------------------------------------------------------------------
+Add-Check 'Q-05' 'rustfmt' $codeModes $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $r = Invoke-Cargo @('fmt', '--all', '--', '--check')
+    if ($r.Code -eq 0) { @{ Status = 'PASS'; Detail = 'no formatting differences' } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 4) } }
+} 'cargo fmt --all -- --check'
+
+# ---- Q-06 clippy --------------------------------------------------------------------------------------------------
+Add-Check 'Q-06' 'clippy (-D warnings)' $codeModes $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $r = Invoke-Cargo @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
+    if ($r.Code -eq 0) { @{ Status = 'PASS'; Detail = 'no warnings' } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 6) } }
+} 'cargo clippy --workspace --all-targets --locked -- -D warnings'
+
+# ---- Q-07 tests (debug) -------------------------------------------------------------------------------------------
+Add-Check 'Q-07' 'tests (workspace, debug: unit + integration + harness end-to-end)' $codeModes $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $r = Invoke-Cargo @('test', '--workspace', '--locked')
+    $passed = ([regex]::Matches($r.Out, 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+    if ($r.Code -eq 0 -and $passed -gt 0) { @{ Status = 'PASS'; Detail = "$passed tests passed" } } elseif ($r.Code -eq 0) { @{ Status = 'FAIL'; Detail = 'cargo test succeeded but ran 0 tests (a gate with no tests is not a pass)' } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 8) } }
+} 'cargo test --workspace --locked'
+
+# ---- Q-08 build debug ---------------------------------------------------------------------------------------------
+Add-Check 'Q-08' 'build (debug)' $codeModes $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $r = Invoke-Cargo @('build', '--workspace', '--locked')
+    if ($r.Code -eq 0) { @{ Status = 'PASS'; Detail = 'built' } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 6) } }
+} 'cargo build --workspace --locked'
+
+# ---- Q-09 build release / Q-10 tests release ----------------------------------------------------------------------
+Add-Check 'Q-09' 'build (release)' $full $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $r = Invoke-Cargo @('build', '--workspace', '--release', '--locked')
+    if ($r.Code -eq 0) { @{ Status = 'PASS'; Detail = 'built' } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 6) } }
+} 'cargo build --workspace --release --locked'
+Add-Check 'Q-10' 'tests (workspace, release)' $full $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $r = Invoke-Cargo @('test', '--workspace', '--release', '--locked')
+    $passed = ([regex]::Matches($r.Out, 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+    if ($r.Code -eq 0 -and $passed -gt 0) { @{ Status = 'PASS'; Detail = "$passed tests passed" } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 8) } }
+} 'cargo test --workspace --release --locked'
+
+# ---- Q-11 unsafe / FFI inventory ----------------------------------------------------------------------------------
+Add-Check 'Q-11' 'unsafe/FFI inventory: SAFETY comments, documented files, forbid/deny(unsafe_code) elsewhere' $codeModes $true {
+    $inventory = Get-Content -LiteralPath 'docs/UNSAFE_INVENTORY.md' -Raw
+    # Exclusions are evaluated on the path RELATIVE to the repository root (a copy of the repo may itself live under target/).
+    $files = @(Get-ChildItem -LiteralPath 'poc' -Recurse -Filter '*.rs' -File | Where-Object { [System.IO.Path]::GetRelativePath($Root, $_.FullName).Replace('\', '/') -notmatch '(^|/)target/' })
+    if ($files.Count -eq 0 -and (Test-Path -LiteralPath 'Cargo.toml')) { return @{ Status = 'FAIL'; Detail = 'scanned 0 source files although a Cargo workspace exists (a scan that inspects nothing is not a pass)' } }
+    $problems = @(); $unsafeFiles = 0; $blocks = 0
+    foreach ($f in $files) {
+        $rel = [System.IO.Path]::GetRelativePath($Root, $f.FullName).Replace('\', '/')
+        $lines = Get-Content -LiteralPath $f.FullName
+        $hits = @()
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $t = $lines[$i].TrimStart()
+            if ($t.StartsWith('//')) { continue }
+            if ($t -match '^(pub(\([a-z]+\))?\s+)?type\s') { continue } # a type alias mentions unsafe fn pointers but performs no unsafe operation
+            if ($lines[$i] -match '\bunsafe\b' -or $lines[$i] -match 'extern\s+"' -or $lines[$i] -match '#\[link') { $hits += $i }
+        }
+        if ($hits.Count -gt 0) {
+            $unsafeFiles++
+            if (-not $inventory.Contains($rel)) { $problems += "$rel uses unsafe/FFI but is not listed in docs/UNSAFE_INVENTORY.md" }
+            foreach ($i in $hits) {
+                $blocks++
+                $from = [math]::Max(0, $i - 8)
+                $ctx = ($lines[$from..$i] -join "`n")
+                if ($lines[$i] -notmatch '\bunsafe\b') { continue } # extern/#[link lines are covered by the inventory listing only
+                if ($ctx -notmatch 'SAFETY:' -and $ctx -notmatch '# Safety') { $problems += "${rel}:$($i + 1) unsafe without a SAFETY: comment" }
+            }
+        }
+        $isRoot = $rel -match '/src/(lib|main)\.rs$' -or $rel -match '/src/bin/[^/]+\.rs$'
+        if ($isRoot -and $hits.Count -eq 0) {
+            $head = ($lines | Select-Object -First 40) -join "`n"
+            if ($head -notmatch 'forbid\(unsafe_code\)' -and $head -notmatch 'deny\(unsafe_code\)') { $problems += "$rel has no unsafe but lacks #![forbid(unsafe_code)] / #![deny(unsafe_code)]" }
+        }
+    }
+    if ($problems.Count -eq 0) { @{ Status = 'PASS'; Detail = "scanned $($files.Count) files; $unsafeFiles with unsafe/FFI ($blocks sites), all documented" } } else { @{ Status = 'FAIL'; Detail = ($problems | Select-Object -First 5) -join ' | ' } }
+} 'scan poc/**/*.rs + docs/UNSAFE_INVENTORY.md'
+
+# ---- Q-12 dependency register -------------------------------------------------------------------------------------
+Add-Check 'Q-12' 'every locked external dependency has a justified entry (version, licence) in docs/DEPENDENCIES.md' $codeModes $true {
+    if (-not (Test-Path -LiteralPath 'Cargo.lock')) { return @{ Status = 'FAIL'; Detail = 'Cargo.lock missing' } }
+    $lock = Get-Content -LiteralPath 'Cargo.lock' -Raw
+    $pkgs = @([regex]::Matches($lock, '(?ms)^\[\[package\]\]\s*name = "([^"]+)"\s*version = "([^"]+)"(\s*source = "[^"]+")?') | Where-Object { $_.Groups[3].Success } | ForEach-Object { @{ Name = $_.Groups[1].Value; Version = $_.Groups[2].Value } })
+    $doc = Get-Content -LiteralPath 'docs/DEPENDENCIES.md'
+    $missing = @()
+    foreach ($p in $pkgs) {
+        $row = $doc | Where-Object { $_ -match "^\|\s*``?$([regex]::Escape($p.Name))``?\s*\|" -and $_ -match [regex]::Escape($p.Version) } | Select-Object -First 1
+        if (-not $row) { $missing += "$($p.Name) $($p.Version)" } elseif ($row -notmatch 'MIT|Apache|BSD|ISC|Zlib|Unicode|MPL') { $missing += "$($p.Name) $($p.Version) (no licence stated)" }
+    }
+    if ($missing.Count -eq 0) { @{ Status = 'PASS'; Detail = "$($pkgs.Count) external packages, all registered with version and licence" } } else { @{ Status = 'FAIL'; Detail = 'not registered: ' + ($missing -join ', ') } }
+} 'Cargo.lock vs docs/DEPENDENCIES.md'
+
+# ---- Q-13 / Q-14 supply chain tools (project-local, REQUIRED since P01-0R; owner consent for installation given) ----
+function Resolve-Tool([string]$name) {
+    $dir = if ([System.IO.Path]::IsPathRooted($ToolsDir)) { $ToolsDir } else { Join-Path $Root $ToolsDir }
+    $p = Join-Path $dir "bin/$name.exe"
+    if (Test-Path -LiteralPath $p) { $p } else { $null }
+}
+Add-Check 'Q-13' 'dependency vulnerabilities (cargo audit)' $full $true {
+    $tool = Resolve-Tool 'cargo-audit'
+    if (-not $tool) { return @{ Status = 'BLOCKED'; Detail = "cargo-audit not found in $ToolsDir/bin (run scripts/install-cargo-tools.ps1). NOT a pass." } }
+    $db = Join-Path $Root 'tools/advisory-db'
+    $o = & $tool audit --db $db 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0) { @{ Status = 'PASS'; Detail = (($o -split "`r?`n" | Where-Object { $_ -match 'Loaded|Scanning' }) -join ' | ') } } else { @{ Status = 'FAIL'; Detail = (Tail $o 6) } }
+} 'cargo-audit audit --db tools/advisory-db'
+Add-Check 'Q-14' 'licences/bans/sources/advisories (cargo deny, deny.toml)' $full $true {
+    $tool = Resolve-Tool 'cargo-deny'
+    if (-not $tool) { return @{ Status = 'BLOCKED'; Detail = "cargo-deny not found in $ToolsDir/bin (run scripts/install-cargo-tools.ps1). NOT a pass." } }
+    if (-not (Test-Path -LiteralPath 'deny.toml')) { return @{ Status = 'BLOCKED'; Detail = 'deny.toml policy missing' } }
+    $o = & $tool deny check 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0) { @{ Status = 'PASS'; Detail = (Tail $o 1) } } else { @{ Status = 'FAIL'; Detail = (Tail $o 6) } }
+} 'cargo-deny deny check'
+# ---- Q-16 long measurements (real results are mandatory) ----------------------------------------------------------
+$knownScenarios = @('H01', 'H02', 'H03', 'H04', 'H05', 'H10', 'GPU', 'GPUPROBE', 'TESTS')
+Add-Check 'Q-16' 'long measurement scenarios (real results required; about 40 min for the default set)' $measure $true {
+    $bad = @($Scenarios | Where-Object { $knownScenarios -notcontains $_ })
+    if ($bad.Count -gt 0) { return @{ Status = 'FAIL'; Detail = "invalid scenario argument(s): $($bad -join ', ') (known: $($knownScenarios -join ', '))" } }
+    $resultsName = 'results-measure-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'   # never overwrites earlier evidence
+    $resultsPath = Join-Path $Root "perf-results/p010/$resultsName"
+    $oargs = @('-NoProfile', '-File', (Join-Path $Root 'scripts/run-p010-measurements.ps1'), '-ResultsFile', $resultsName)
+    if ($Scenarios.Count -gt 0) { $oargs += @('-Scenarios', ($Scenarios -join ',')) }
+    $o = & pwsh @oargs 2>&1 | Out-String
+    $c = $LASTEXITCODE
+    if (-not (Test-Path -LiteralPath $resultsPath)) { return @{ Status = 'FAIL'; Detail = "no real result file was produced ($resultsName); orchestrator exit $c : $(Tail $o 3)" } }
+    $r = Get-Content -LiteralPath $resultsPath -Raw | ConvertFrom-Json
+    if (-not $r.results -or @($r.results).Count -eq 0) { return @{ Status = 'FAIL'; Detail = 'result file contains no executed scenario' } }
+    $statuses = (@($r.results) | Group-Object status | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
+    switch ($c) { 0 { @{ Status = 'PASS'; Detail = "$(@($r.results).Count) results ($statuses); active $($r.active_measurement_minutes) min" } } 1 { @{ Status = 'FAIL'; Detail = "results: $statuses" } } default { @{ Status = 'BLOCKED'; Detail = "results: $statuses (exit $c)" } } }
+} 'scripts/run-p010-measurements.ps1'
+# ---- Q-17 no leftover test processes ------------------------------------------------------------------------------
+Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness)' $true $true {
+    $left = @(Get-Process -Name 'mf-target', 'mf-harness' -ErrorAction SilentlyContinue)
+    if ($left.Count -eq 0) { @{ Status = 'PASS'; Detail = 'none running' } } else { @{ Status = 'FAIL'; Detail = "still running: $(($left | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ', ')" } }
+} 'Get-Process'
+
+# ---- report -------------------------------------------------------------------------------------------------------
+Write-Host "=== quality gate: mode=$Mode strict=$($Strict.IsPresent) ==="
+foreach ($r in $results) {
+    $tag = if ($r.Status -in 'BLOCKED', 'NOT RUN' -and -not $r.Required) { ' [advisory]' } else { '' }
+    Write-Host ('[{0}] {1,-8} {2,5}s  {3}{4}  - {5}' -f $r.Id, $r.Status, $r.Seconds, $r.Name, $tag, $r.Detail)
+}
+$count = { param($s) @($results | Where-Object Status -eq $s).Count }
+$fail = & $count 'FAIL'
+$bad = @($results | Where-Object { $_.Status -in 'BLOCKED', 'NOT RUN' -and $_.Required }).Count
+$adv = @($results | Where-Object { $_.Status -in 'BLOCKED', 'NOT RUN' -and -not $_.Required }).Count
+Write-Host ("SUMMARY: PASS={0} FAIL={1} BLOCKED={2} NOT RUN={3} N/A={4} | required-not-satisfied={5} advisory-not-satisfied={6}" -f (& $count 'PASS'), $fail, (& $count 'BLOCKED'), (& $count 'NOT RUN'), (& $count 'N/A'), $bad, $adv)
+if ($Json) { $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Json -Encoding utf8 }
+$executed = @($results | Where-Object { $_.Status -ne 'N/A' }).Count
+if ($fail -gt 0) { exit 1 }
+if ($executed -eq 0) { Write-Host 'NO CHECK WAS EXECUTED (unknown ids in -Only?) - this is NOT a pass.'; exit 2 }
+if ($bad -gt 0) { exit 2 }
+exit 0

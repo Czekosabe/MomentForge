@@ -71,6 +71,20 @@ Uwaga do tabeli dekodowania: V3 przy `-hwaccel` oznacza wyłącznie „proces za
 
 **Ostrożność interpretacji:** (1) kod wyjścia 0 przy `-hwaccel` **nie dowodzi** użycia sprzętu (FFmpeg może po cichu przejść na programowe dekodowanie) — realne użycie GPU (silnik Video Decode/Encode) wymaga pomiaru (V4) w Phase 01; (2) `d3d11va`/`dxva2` używają domyślnego adaptera (prawdopodobnie iGPU Vega, który nie dekoduje AV1) — brak wyniku „AV1 przez D3D11VA” nie przesądza o możliwościach RTX 3060 (NVDEC AV1 działa przez `cuda`); (3) jakość/stabilność/wydajność enkoderów nie była oceniana — tylko możliwość otwarcia.
 
+### 3.2. Liczniki wydajności GPU (zbadane w P01-0, 2026-11-30)
+
+| Element | Ustalenie | Status |
+|---|---|---|
+| Dostępne zestawy liczników | „GPU Engine” (Utilization Percentage, Running Time; 828 instancji w chwili badania), „GPU Process Memory” (Shared Usage, Dedicated Usage, Non Local Usage, Local Usage, Total Committed; 190 instancji), „GPU Adapter Memory” (3 adaptery), „GPU Local/Non Local Adapter Memory” | [ZWERYFIKOWANE] `Get-Counter -ListSet`, bez uprawnień administratora |
+| Język | UI en-US, ustawienia regionalne pl-PL; nazwy zestawów dostępne po angielsku; harness używa `PdhAddEnglishCounterW`, więc nie zależy od języka | [ZWERYFIKOWANE] |
+| Nazewnictwo instancji | silniki: `pid_<PID>_luid_0x…_phys_<n>_eng_<n>_engtype_<Typ>`; pamięć: `pid_<PID>_luid_0x…_phys_<n>` → filtrowanie po PID, rozróżnienie adapterów po LUID | [ZWERYFIKOWANE] |
+| Adaptery | 3 różne LUID w licznikach PDH **zmapowane na adaptery DXGI** (P01-A, A01, 2026-11-30; po LUID, nie po kolejności): AMD iGPU `0x00000000_0x00011420` (jedyny z wyjściami, panel `\\.\DISPLAY1`), NVIDIA RTX 3060 Laptop `0x00000000_0x0001233B` (bez wyjść), **Microsoft Basic Render Driver** `0x00000000_0x000122C1` (adapter programowy) | [ZWERYFIKOWANE] |
+| Typy silników | 3D, Compute 0/1, Copy, Cuda, VideoEncode, VideoDecode, Video Codec 0, Video Decode 1, Video JPEG, OFA_0, Security, Timer 0, VR, LegacyOverlay, High Priority Compute… — **nazwy zależą od producenta** (NVIDIA: `VideoEncode`/`VideoDecode`; AMD: `Video Codec 0`/`Video Decode 1`), brak jednolitego „Video Encode” | [ZWERYFIKOWANE] lista nazw; mapowanie semantyczne **[NIEZWERYFIKOWANE]** |
+| Odczyt per proces przez harness | `mf-harness gpu-probe --pid <dwm.exe>`: 46 wierszy silników na 2 adapterach, 4 wiersze pamięci (dedykowana/współdzielona) | [ZWERYFIKOWANE] (zob. [raport P01-0 §7](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md#7-liczniki-gpu-p010-13)) |
+| Potwierdzenie obciążenia silnika kodowania podczas kodowania sprzętowego (poziom V4) | nie wykonano | **NOT RUN** — P01-D |
+
+Reguły: niedostępny licznik = `NA`/błąd, proces bez instancji = `NO_INSTANCE`, **nigdy zero**; wartości całych adapterów nie są przypisywane procesom.
+
 ## 4. Pamięć masowa
 
 | Wolumin | Typ | Rozmiar | Wolne (audyt) | Status |
@@ -90,9 +104,9 @@ Procesy SteelSeries (Engine, GG, Moments, Sonar, Prism) były **uruchomione** po
 
 | Narzędzie | Stan | Proponowana akcja (wymaga zgody właściciela) |
 |---|---|---|
-| Rust: `rustc`, `cargo`, `rustup` | **[BRAK]** (brak w PATH; brak `~/.cargo`, `~/.rustup`) | Instalacja przez `rustup` (oficjalny instalator, `winget install Rustlang.Rustup` lub rustup-init z rustup.rs), toolchain `stable-x86_64-pc-windows-msvc` + `clippy`, `rustfmt`. Aktualny stable wg źródeł wtórnych: 1.100 (2026-11-12) — [RESEARCH.md](RESEARCH.md#narzędzia-rust) |
-| Visual Studio / MSVC | VS Community **2019** 16.11.43; MSVC toolset 14.29.30133 (`cl.exe`, `link.exe` x64 obecne); katalog `…\Visual Studio\2022` jest pusty/niezarejestrowany | [ZWERYFIKOWANE] obecność; **[NIEZWERYFIKOWANE]** czy `rustc` poprawnie zlinkuje z tym toolsetem — sprawdzić przy instalacji Rust; ewentualnie dodać VS Build Tools 2022 |
-| Windows SDK | tylko **10.0.19041.0** (`d3d11.h` i `kernel32.lib` obecne; **brak** `audioclientactivationparams.h`) | Dla `windows-rs` nagłówki SDK nie są potrzebne (metadane w crate), ale narzędzia C/C++ (np. budowa zależności natywnych) mogą wymagać nowszego SDK (≥ 10.0.20348/22000) |
+| Rust: `rustup`, `rustc`, `cargo` | **ZAINSTALOWANE 2026-11-30 (P01-0, za zgodą właściciela D-010)** — rustup **1.29.3** (edbc831ce 2026-11-02); `rustc` **1.100.1** (20ddd0171 2026-11-25, LLVM 23.1.5); `cargo` 1.100.1 (3acc79c0c 2026-11-05); `clippy` 0.1.100; `rustfmt` 1.11.0-stable. Host i target: `x86_64-pc-windows-msvc`; profil minimal + rustfmt + clippy | [ZWERYFIKOWANE] poleceniami `rustc -Vv`, `cargo -V`, `cargo clippy -V`, `rustfmt -V`, `rustup show` (zapis w [raporcie P01-0](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md)). Instalator pobrany z `https://win.rustup.rs/x86_64`; SHA-256 zgodny z opublikowanym (`…/rustup-init.exe.sha256` na static.rust-lang.org); **instalator niepodpisany Authenticode** (zgodnie z ostrzeżeniem Microsoftu). Lokalizacje: `%USERPROFILE%\.cargo`, `%USERPROFILE%\.rustup`. **PATH użytkownika nie został zmieniony** (`--no-modify-path`); **brak globalnego toolchaina domyślnego** (`rustup default none`); wersja przypięta w `rust-toolchain.toml` (`1.100.1`); skrypty dodają `.cargo\bin` do PATH tylko w swojej sesji (`scripts/env.ps1`) |
+| Visual Studio / MSVC | VS Community **2019** 16.11.43; MSVC toolset 14.29.30133; **linker `link.exe` 14.29.30158.0** (`…\VC\Tools\MSVC\14.29.30133\bin\HostX64\x64\link.exe`, wskazany przez `rustc --print=link-args`); katalog `…\Visual Studio\2022` pusty/niezarejestrowany | [ZWERYFIKOWANE] **kompilacja, linkowanie i uruchomienie binarium x64 działają** z tym toolsetem (debug i release; PE Machine = 0x8664). Nie instalowano VS/Build Tools/SDK |
+| Windows SDK | tylko **10.0.19041.0** (`d3d11.h` i `kernel32.lib` obecne; **brak** `audioclientactivationparams.h`) | Wersja użyta przez linker: **10.0.19041.0** — wniosek z faktu, że jest to jedyny zainstalowany SDK (`Windows Kits\10\Lib`) i linkowanie się powiodło; szczegóły linkera nie były wypisywane przy sukcesie (**nie potwierdzone bezpośrednio logiem linkera**). Dla `windows-rs`/`windows-sys` nagłówki SDK nie są potrzebne; narzędzia C/C++ mogą wymagać SDK ≥ 10.0.20348/22000 |
 | `cl`/`link` w PATH | nie (wymagany Developer Prompt/`vcvars`) | normalne |
 | Git | 2.38.1.windows.1 (stary — wydanie z 2022) | opcjonalna aktualizacja |
 | GitHub CLI `gh` | obecne, zalogowane (używane **wyłącznie** do odczytu publicznego repozytorium w analizie) | — |
@@ -101,12 +115,12 @@ Procesy SteelSeries (Engine, GG, Moments, Sonar, Prism) były **uruchomione** po
 | Python | tylko wbudowany w MySQL Shell (nie nadaje się jako ogólne środowisko) | niewymagany teraz |
 | `winget` | obecne | — |
 | CMake, Clang, mpv/libmpv, GStreamer, 7-Zip, PresentMon | **[BRAK]** | wg potrzeb Phase 01 (PresentMon do frametime — oficjalne wydanie Intel; zweryfikować licencję przed użyciem) |
-| `cargo-deny`, `cargo-audit`, `cargo-nextest`, `cargo-fuzz`, `cargo-llvm-cov` | **[BRAK]** (brak Cargo) | po instalacji Rust (`cargo install --locked …`, wymaga zgody) |
+| `cargo-audit` 0.23.0, `cargo-deny` 0.22.2 | **ZAINSTALOWANE 2026-11-30 (Task 003, zgoda D-017)** lokalnie w `tools/cargo-tools` (ignorowane przez Git; `scripts/install-cargo-tools.ps1`, `cargo install --locked --root`), bazy advisory w `tools/`; polityka `deny.toml` | — |
 | Narzędzia Windows do pomiarów | `wpr` ✔, `typeperf` ✔; liczniki wydajności **„GPU Engine”** i **„GPU Process Memory”** dostępne ✔ | wystarczą do pierwszych pomiarów GPU/VRAM procesu bez instalacji dodatkowych narzędzi |
 | `nvidia-smi` | ✔ | — |
 
 ## 7. Podsumowanie braków i niewiadomych
 
-**Braki blokujące Phase 01:** brak Rust toolchain (wymaga zgody na instalację).
+**Braki blokujące Phase 01:** brak (Rust zainstalowany w P01-0; cargo-audit/deny w Task 003). Pozostają niezainstalowane: PresentMon, narzędzia fuzzingu.
 **Do zweryfikowania:** linkowanie przez MSVC 14.29; adapter użyty przez AMF/D3D11VA; MUX/ścieżka klatek gry w układzie hybrydowym; VRAM iGPU; realne użycie silników Video Encode/Decode; przepustowość dysków; wpływ planu zasilania i uruchomionych procesów SteelSeries na pomiary.
 **Środowisko ≠ cel dystrybucji:** testy tylko na jednym laptopie (AMD+NVIDIA). Zachowanie na Intel QSV, AMD dGPU i Windows 10 jest **[NIEZWERYFIKOWANE]** — zob. [KNOWN_ISSUES.md](KNOWN_ISSUES.md) R-12.

@@ -8,7 +8,7 @@
 
 ## Stan projektu (2026-11-30)
 
-**Faza 00 — Project Foundation: zakończona, oczekuje na przegląd.** Istnieje dokumentacja, audyt środowiska, analiza technologii, wstępna architektura, roadmapa i bramki jakości. **Kod aplikacji jeszcze nie istnieje**; żadna funkcja nie jest zaimplementowana. Stan faktyczny: [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md).
+**Faza 00 — Project Foundation: zamknięta (zatwierdzona przez koordynatora, 2026-11-30). Faza 01 — Technical Proof of Concept: w toku; wykonano wyłącznie P01-0** (toolchain Rust, measurement harness, Quality Gate v1; oczekuje na przegląd). **Kod aplikacji MomentForge nie istnieje**; w `poc/` jest wyłącznie kod eksperymentalny (narzędzia pomiarowe). Stan faktyczny: [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md).
 
 ## Nawigacja po dokumentacji
 
@@ -27,11 +27,17 @@
 | decyzje | [DECISIONS](docs/DECISIONS.md), [ADR](docs/adr/README.md) |
 | zasady pracy agentów | [CLAUDE.md](CLAUDE.md), [AGENTS.md](AGENTS.md) |
 
-## Sprawdzenie dokumentacji
+## Bramki jakości
 
 ```powershell
-pwsh -File scripts/check-docs.ps1   # bramka Phase 00; kod wyjścia 0 = PASS
+. .\scripts\env.ps1                              # tylko bieżąca sesja: dodaje %USERPROFILE%\.cargo\bin do PATH (PATH systemu nie jest zmieniany)
+pwsh -File scripts/quality.ps1                   # szybka bramka kodu + dokumentacji (tryb quick); kod 0 = PASS
+pwsh -File scripts/quality.ps1 -Mode full        # + baseline historyczny, build/testy release, narzędzia łańcucha dostaw
+pwsh -File scripts/check-docs.ps1 -Mode All      # same bramki dokumentacyjne (historyczna + aktualna)
+pwsh -File scripts/quality.ps1 -Mode measure     # DŁUGIE pomiary harnessu (ok. 33 min), jawnie wywoływane
 ```
+
+Szczegóły i statusy: [QUALITY_GATES.md](docs/QUALITY_GATES.md). Kod w `poc/` jest **eksperymentalny** (P01-0: test toolchaina i harness pomiarowy), nie jest aplikacją MomentForge.
 
 ## Zasady
 

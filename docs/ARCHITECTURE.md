@@ -138,5 +138,7 @@ Zasady: IPC z typowanym protokołem, wersjonowanie, limity rozmiaru komunikatów
 | Q-ARCH-04 | Format segmentów replay (MKV vs fMP4), RAM/dysk/hybryda | P01-E + ADR |
 | Q-ARCH-05 | Odtwarzacz: własny pipeline vs libmpv | P01-G + ADR |
 | Q-ARCH-06 | Polityka licencyjna FFmpeg/kodeków i licencja aplikacji | ADR 0003 (właściciel) |
+| Q-ARCH-07 | Wiązania Windows (COM/WinRT) w adapterze capture: `windows` (RAII) vs `windows-sys` | [ADR 0006](adr/0006-windows-bindings-p01-a.md) — Proposed, decyzja badawcza z P01-A |
+| Q-ARCH-08 | Zarządzanie procesami pomocniczymi (job object, start wstrzymany vs `PROC_THREAD_ATTRIBUTE_JOB_LIST`) | [ADR 0005](adr/0005-process-control-and-thread-metric.md) dla narzędzi testowych; dla aplikacji — P01-F |
 
 Rejestr decyzji: [DECISIONS.md](DECISIONS.md).

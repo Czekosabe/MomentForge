@@ -96,3 +96,9 @@ desktop.ini
 # --- Pliki robocze agentów ---
 /scratch/
 /scratchpad/
+
+# --- lokalne narzędzia projektu (cargo-audit, cargo-deny, bazy advisory) - nigdy w repo ---
+/tools/
+
+# P01-A build output (separate target dir to avoid disturbing running measurements)
+/target-poc/

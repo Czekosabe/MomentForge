@@ -1,0 +1,40 @@
+[package]
+name = "measurement-harness"
+description = "EXPERIMENTAL (P01-0): process-resource measurement harness and controlled test target. Not part of MomentForge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "mf-harness"
+
+[lib]
+name = "mf_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mf-harness"
+path = "src/bin/mf-harness.rs"
+
+[[bin]]
+name = "mf-target"
+path = "src/bin/mf-target.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Raw Windows API bindings (no COM wrappers needed for process/PDH/job-object queries). See docs/DEPENDENCIES.md.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_LibraryLoader",
+] }

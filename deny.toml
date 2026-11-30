@@ -1,0 +1,40 @@
+# cargo-deny policy for MomentForge (P01-0R). Run through scripts/quality.ps1 (check Q-14) with the project-local tool
+# tools/cargo-tools/bin/cargo-deny.exe. Policy rules:
+#   * licences: ALLOW-LIST only. A licence is added when a needed dependency requires it, together with a justification in
+#     docs/DEPENDENCIES.md; nothing is allowed "because we already have a dependency with it".
+#   * the licence of MomentForge itself is an OPEN owner decision (D-011): workspace crates are `publish = false`
+#     and are not evaluated by the licence check (`private.ignore`), no licence is chosen here.
+#   * vulnerabilities, unmaintained/unsound/yanked crates: denied. No advisory may be ignored without an entry in
+#     `ignore` that names the advisory id, the reason, the owner who accepted it and a review date, AND an entry in
+#     docs/KNOWN_ISSUES.md. The `ignore` list is empty and must stay empty until such an assessment exists.
+#   * sources: only crates.io; no git dependencies, no unknown registries.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+db-path = "tools/advisory-db-deny"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# Unicode-3.0: required ONLY by unicode-ident ((MIT OR Apache-2.0) AND Unicode-3.0), a transitive dependency of the
+# proc macros behind the windows crate (windows-implement / windows-interface); added with ADR 0006.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

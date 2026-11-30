@@ -1,0 +1,12 @@
+[package]
+name = "toolchain-smoke"
+description = "EXPERIMENTAL (P01-0): proves compile + MSVC link + run + x64 architecture + exit codes. Not part of MomentForge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

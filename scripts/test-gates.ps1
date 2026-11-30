@@ -1,0 +1,179 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+  Negative tests of the quality gates: proves that scripts/quality.ps1 and scripts/check-docs.ps1 really detect
+  defects. Every scenario runs in a throw-away COPY of the repository under target/gatetest (never in the real tree),
+  injects ONE defect, runs the relevant check(s) and compares the observed status/exit code with the expectation.
+  A positive control (pristine copy must pass) runs first. The copy is deleted afterwards.
+  Output: a table and perf-results/gate-negative-tests.json. Exit code 0 only if every expectation was met.
+#>
+[CmdletBinding()]
+param([string]$Root = (Split-Path -Parent $PSScriptRoot), [string]$OutJson = 'perf-results/gate-negative-tests.json')
+$ErrorActionPreference = 'Stop'
+$Root = (Resolve-Path -LiteralPath $Root).Path
+Set-Location $Root
+. (Join-Path $Root 'scripts/env.ps1') 3>$null
+
+$work = Join-Path $Root 'target/gatetest'
+if (-not $work.StartsWith($Root)) { throw 'unsafe work dir' }
+$env:CARGO_TARGET_DIR = Join-Path $work '_cargo-target'   # shared by all scratch copies so dependencies compile once
+$rows = [System.Collections.Generic.List[object]]::new()
+
+function New-Copy([string]$name) {
+    $dst = Join-Path $work $name
+    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    robocopy $Root $dst /E /XD target target-poc perf-results tools /NFL /NDL /NJH /NJS /NP | Out-Null   # includes .git (a COPY)
+    return $dst
+}
+
+function Invoke-Quality([string]$copy, [string[]]$qargs) {
+    $out = & pwsh -NoProfile -File (Join-Path $copy 'scripts/quality.ps1') -Root $copy @qargs 2>&1 | Out-String
+    return @{ Code = $LASTEXITCODE; Out = $out }
+}
+function Get-Status([string]$out, [string]$id) {
+    $m = [regex]::Match($out, "\[$([regex]::Escape($id))\]\s+(\S+(?: RUN)?)\s")
+    if ($m.Success) { $m.Groups[1].Value } else { '?' }
+}
+
+function Test-Case {
+    param([string]$Id, [string]$Defect, [string]$CheckId, [string]$ExpectedStatus, [int]$ExpectedExit, [scriptblock]$Inject, [string[]]$QArgs, [hashtable]$EnvOverride = @{})
+    $copy = New-Copy $Id
+    try {
+        try { & $Inject $copy } catch {
+            $rows.Add([pscustomobject]@{ id = $Id; defect = $Defect; check = $CheckId; expected = "$ExpectedStatus / exit $ExpectedExit"; observed = "INJECTION FAILED: $($_.Exception.Message)"; result = 'FAIL' })
+            Write-Host ('[{0}] FAIL injection failed: {1}' -f $Id, $_.Exception.Message); return
+        }
+        $saved = @{}
+        foreach ($k in $EnvOverride.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $EnvOverride[$k]) }
+        try { $r = Invoke-Quality $copy $QArgs } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+        $st = Get-Status $r.Out $CheckId
+        $ok = ($st -eq $ExpectedStatus) -and ($r.Code -eq $ExpectedExit)
+        $rows.Add([pscustomobject]@{ id = $Id; defect = $Defect; check = $CheckId; expected = "$ExpectedStatus / exit $ExpectedExit"; observed = "$st / exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+        Write-Host ('[{0}] {1,-4} {2} -> {3} (expected {4})' -f $Id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $Defect, "$st / exit $($r.Code)", "$ExpectedStatus / exit $ExpectedExit")
+        if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 14 | Out-String) }
+    } finally { if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+function Append([string]$copy, [string]$rel, [string]$text) { Add-Content -LiteralPath (Join-Path $copy $rel) -Value $text -Encoding utf8 }
+function Replace-In([string]$copy, [string]$rel, [string]$old, [string]$new) {
+    $p = Join-Path $copy $rel; $t = Get-Content -LiteralPath $p -Raw
+    if (-not $t.Contains($old)) { throw "pattern not found in $rel : $old" }
+    Set-Content -LiteralPath $p -Value $t.Replace($old, $new) -Encoding utf8 -NoNewline
+}
+
+$smoke = 'poc/toolchain-smoke/src/lib.rs'
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+# ---------- positive control: the pristine tree must pass the quick gate ----------
+$copy = New-Copy 'P0'
+try {
+    $r = Invoke-Quality $copy @('-Mode', 'quick')
+    $ok = $r.Code -eq 0
+    $rows.Add([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Write-Host ('[P0] {0,-4} positive control (pristine copy, quick gate) -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code)
+    if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 20 | Out-String) }
+} finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---------- negative scenarios (one defect each) ----------
+Test-Case 'N1' 'formatting error' 'Q-05' 'FAIL' 1 { param($c) Append $c $smoke "pub   fn   badly_formatted ( ) ->u8{ 1 }" } @('-Only', 'Q-05')
+Test-Case 'N2' 'compile error' 'Q-08' 'FAIL' 1 { param($c) Append $c $smoke 'pub fn broken() -> u32 { let x: u32 = "text"; x }' } @('-Only', 'Q-08')
+Test-Case 'N3' 'failing assertion in a unit test' 'Q-07' 'FAIL' 1 { param($c) Replace-In $c $smoke 'assert_eq!(pe_machine(&synthetic_pe(MACHINE_AMD64, 0x80)), Ok(0x8664));' 'assert_eq!(pe_machine(&synthetic_pe(MACHINE_AMD64, 0x80)), Ok(0x1234));' } @('-Only', 'Q-07')
+Test-Case 'N4' 'clippy warning under the -D warnings policy' 'Q-06' 'FAIL' 1 { param($c) Append $c $smoke "pub fn needs_slice(v: &Vec<u8>) -> usize {`n    v.len()`n}" } @('-Only', 'Q-06')
+Test-Case 'N5' 'unsafe block without a SAFETY comment' 'Q-11' 'FAIL' 1 { param($c) Append $c 'poc/measurement-harness/src/win.rs' "pub fn evil() -> u32 {`n    unsafe { windows_sys::Win32::Foundation::GetLastError() }`n}" } @('-Only', 'Q-11')
+Test-Case 'N6' 'documentation error (broken anchor)' 'Q-01' 'FAIL' 1 { param($c) Replace-In $c 'docs/HANDOFF.md' '#rejestr-dokumentacji-pierwotnej-przed-poc' '#this-anchor-does-not-exist' } @('-Only', 'Q-01')
+Test-Case 'N7' 'official logo modified' 'Q-03' 'FAIL' 1 { param($c) [System.IO.File]::AppendAllText((Join-Path $c 'assets/branding/Logo MomentForge.png'), 'x') } @('-Only', 'Q-03')
+Test-Case 'N8' 'external dependency missing from the register' 'Q-12' 'FAIL' 1 { param($c) $p = Join-Path $c 'docs/DEPENDENCIES.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\|\s*`?windows-link`?\s*\|' }) -Encoding utf8 } @('-Only', 'Q-12')
+Test-Case 'N9' 'mandatory tool missing (no Rust toolchain for this user profile)' 'Q-06' 'BLOCKED' 2 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '_emptyhome') | Out-Null } @('-Only', 'Q-06') @{ USERPROFILE = (Join-Path $work 'N9\_emptyhome'); PATH = (($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' -and $_ -notmatch 'rustup' }) -join ';') }
+Test-Case 'N10' 'mandatory check explicitly not executed (-Skip)' 'Q-07' 'NOT RUN' 2 { param($c) } @('-Only', 'Q-07', '-Skip', 'Q-07')
+# Task 003: Q-13/Q-14 are REQUIRED in full mode (they were advisory in P01-0, expectation was exit 0). A missing auditor is BLOCKED and the gate exits 2.
+Test-Case 'N11' 'supply-chain tool not installed must NOT count as a pass (required since Task 003)' 'Q-13' 'BLOCKED' 2 { param($c) } @('-Mode', 'full', '-Only', 'Q-13')
+Test-Case 'N12' 'strict mode turns the missing optional tool into a failing gate' 'Q-13' 'BLOCKED' 2 { param($c) } @('-Mode', 'full', '-Only', 'Q-13', '-Strict')
+
+$copy = New-Copy 'N13'
+$leftover = $null
+try {
+    Copy-Item -LiteralPath $env:ComSpec -Destination (Join-Path $copy 'mf-target.exe') -ErrorAction SilentlyContinue
+    $leftover = Start-Process -FilePath (Join-Path $copy 'mf-target.exe') -ArgumentList '/c', 'ping -n 40 127.0.0.1 >nul' -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 800
+    $r = Invoke-Quality $copy @('-Only', 'Q-17')
+    $st = Get-Status $r.Out 'Q-17'
+    $ok = ($st -eq 'FAIL') -and ($r.Code -eq 1)
+    $rows.Add([pscustomobject]@{ id = 'N13'; defect = 'leftover test process'; check = 'Q-17'; expected = 'FAIL / exit 1'; observed = "$st / exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Write-Host ('[N13] {0,-4} leftover test process -> {1} / exit {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $st, $r.Code)
+} finally {
+    if ($leftover -and -not $leftover.HasExited) { Stop-Process -Id $leftover.Id -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---------- Task 003 (P01-0R) regression cases ----------
+# N14: missing auditor / policy tool pointed to by -ToolsDir must be BLOCKED (and fail under -Strict), never PASS.
+Test-Case 'N14' 'cargo-audit not found in the given -ToolsDir under -Strict' 'Q-13' 'BLOCKED' 2 { param($c) } @('-Mode', 'full', '-Only', 'Q-13', '-Strict', '-ToolsDir', 'tools/does-not-exist')
+Test-Case 'N15' 'cargo-deny not found in the given -ToolsDir under -Strict' 'Q-14' 'BLOCKED' 2 { param($c) } @('-Mode', 'full', '-Only', 'Q-14', '-Strict', '-ToolsDir', 'tools/does-not-exist')
+# N16: the P01-A dependency family must be registered as well (undocumented dependency).
+Test-Case 'N16' 'undocumented dependency (windows 0.62.2 removed from the register)' 'Q-12' 'FAIL' 1 { param($c) $p = Join-Path $c 'docs/DEPENDENCIES.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\|\s*`?windows`?\s*\|' }) -Encoding utf8 } @('-Mode', 'full', '-Only', 'Q-12')
+# N17: invalid measure argument.
+Test-Case 'N17' 'invalid measure scenario argument' 'Q-16' 'FAIL' 1 { param($c) } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'NOT-A-SCENARIO')
+# N18: nothing executed (unknown check id) must not be a pass: exit 2.
+$copy = New-Copy 'N18'
+try { $r = Invoke-Quality $copy @('-Only', 'Q-99'); $ok = ($r.Code -eq 2) -and ($r.Out -match 'NO CHECK WAS EXECUTED'); $rows.Add([pscustomobject]@{ id = 'N18'; defect = 'zero checks executed'; check = 'summary'; expected = 'exit 2 + warning'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) }); Write-Host ('[N18] {0,-4} zero checks executed -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code) } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+# N19/N20: orchestrator that exits 0 without producing a real result, or with an empty result, is a FAIL.
+Test-Case 'N19' 'orchestrator exits 0 but writes no result file' 'Q-16' 'FAIL' 1 { param($c) Set-Content -LiteralPath (Join-Path $c 'scripts/run-p010-measurements.ps1') -Value 'param([string]$ResultsFile, [string]$Scenarios) exit 0' -Encoding utf8 } @('-Mode', 'measure', '-Only', 'Q-16')
+Test-Case 'N20' 'orchestrator exits 0 with a result file that has zero executed scenarios' 'Q-16' 'FAIL' 1 { param($c) Set-Content -LiteralPath (Join-Path $c 'scripts/run-p010-measurements.ps1') -Value 'param([string]$ResultsFile, [string]$Scenarios) New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot ''../perf-results/p010'') | Out-Null; ''{"results":[]}'' | Set-Content (Join-Path $PSScriptRoot "../perf-results/p010/$ResultsFile"); exit 0' -Encoding utf8 } @('-Mode', 'measure', '-Only', 'Q-16')
+
+# Harness-level negative cases (run on the real release binary; no files are written outside a scratch dir).
+$harness = Join-Path $Root 'target/release/mf-harness.exe'
+function Test-Cmd([string]$id, [string]$desc, [scriptblock]$body, [scriptblock]$check) {
+    try { $o = & $body 2>&1 | Out-String; $c = $LASTEXITCODE; $ok = & $check $c $o } catch { $o = "EXCEPTION $($_.Exception.Message)"; $c = -1; $ok = $false }
+    $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'mf-harness'; expected = 'see case'; observed = "exit $c"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Write-Host ('[{0}] {1,-4} {2} -> exit {3}' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $c)
+    if (-not $ok) { Write-Host ($o -split "`r?`n" | Select-Object -Last 8 | Out-String) }
+}
+if (Test-Path -LiteralPath $harness) {
+    Test-Cmd 'N21' 'bad limits config: sampling interval below the minimum is rejected (exit 2)' { & $harness run --interval-ms 1 --duration-s 5 -- cmd /c exit 0 } { param($c, $o) $c -eq 2 -and $o -match 'invalid configuration' }
+    Test-Cmd 'N22' 'bad limits config: thread cadence faster than sampling is rejected (exit 2)' { & $harness run --interval-ms 1000 --threads-interval-ms 100 --duration-s 5 -- cmd /c exit 0 } { param($c, $o) $c -eq 2 -and $o -match 'invalid configuration' }
+    Test-Cmd 'N23' 'bad limits config: duration above the cap without --allow-long is rejected (exit 2)' { & $harness run --duration-s 5000 -- cmd /c exit 0 } { param($c, $o) $c -eq 2 -and $o -match 'invalid configuration' }
+    # Corrupted measurement data: a truncated last row must make the analysis INCOMPLETE and withhold any verdict.
+    $srcCsv = Get-ChildItem (Join-Path $Root 'perf-results/p010') -Recurse -Filter samples.csv -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 20000 } | Select-Object -First 1
+    if ($srcCsv) {
+        $tmp = Join-Path $work '_corrupt'; New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        $lines = Get-Content -LiteralPath $srcCsv.FullName; $bad = Join-Path $tmp 'truncated.csv'
+        (@($lines[0..($lines.Count - 2)]) + $lines[-1].Substring(0, 40)) | Set-Content -LiteralPath $bad -Encoding utf8
+        Test-Cmd 'N24' 'corrupted data: truncated last row -> INCOMPLETE and INSUFFICIENT_DATA (never STABLE)' { & $harness analyze --in $bad --warmup-s 10 } { param($c, $o) ($o -match '"status": "INCOMPLETE"') -and ($o -match 'INSUFFICIENT_DATA') -and ($o -notmatch '"verdict": "STABLE"') }
+        $hdrOnly = Join-Path $tmp 'header-only.csv'; Set-Content -LiteralPath $hdrOnly -Value $lines[0] -Encoding utf8
+        Test-Cmd 'N25' 'bad data format: header only -> no verdict, no crash' { & $harness analyze --in $hdrOnly --warmup-s 10 } { param($c, $o) ($o -notmatch '"verdict": "STABLE"') -and ($o -notmatch 'panicked') }
+        Set-Content -LiteralPath (Join-Path $tmp 'garbage.csv') -Value "not,a,csv`n1,2,3" -Encoding utf8
+        Test-Cmd 'N26' 'bad data format: foreign file -> clean error, no crash' { & $harness analyze --in (Join-Path $tmp 'garbage.csv') } { param($c, $o) ($c -ne 0 -or $o -match 'INCOMPLETE|INSUFFICIENT') -and ($o -notmatch 'panicked') }
+    } else { $rows.Add([pscustomobject]@{ id = 'N24'; defect = 'corrupted data cases'; check = 'mf-harness'; expected = 'run'; observed = 'NOT RUN: no sample file in perf-results'; result = 'NOT RUN' }); Write-Host '[N24] NOT RUN no sample file available' }
+} else { $rows.Add([pscustomobject]@{ id = 'N21'; defect = 'harness-level cases'; check = 'mf-harness'; expected = 'run'; observed = 'NOT RUN: release binary missing'; result = 'NOT RUN' }); Write-Host '[N21] NOT RUN release binary missing' }
+
+# ---------- documentation gate behaviour AFTER Rust code exists (task 4.4) ----------
+$cd = Join-Path $Root 'scripts/check-docs.ps1'
+function Test-Docs([string]$id, [string]$desc, [string]$root, [string[]]$dargs, [int]$expectExit, [string]$expectLine) {
+    $out = & pwsh -NoProfile -File $cd -Root $root @dargs 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $ok = ($code -eq $expectExit) -and ($out -match [regex]::Escape($expectLine))
+    $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'check-docs'; expected = "exit $expectExit & '$expectLine'"; observed = "exit $code"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $code, $expectExit)
+    if (-not $ok) { Write-Host ($out -split "`r?`n" | Select-Object -Last 14 | Out-String) }
+}
+$hasBaseline = Test-Path -LiteralPath (Join-Path $Root 'docs/BASELINES.md')
+Test-Docs 'D1' 'Current mode with Rust code present passes (code under poc/ is allowed)' $Root @('-Mode', 'Current') 0 'DOC-06'
+if ($hasBaseline) { Test-Docs 'D2' 'Historical mode still passes although code exists now (checks the baseline commit, not the tree)' $Root @('-Mode', 'Historical') 0 'G0-06   PASS' }
+$copy = New-Copy 'D3'
+try { New-Item -ItemType Directory -Force -Path (Join-Path $copy 'src') | Out-Null; Set-Content -LiteralPath (Join-Path $copy 'src/main.rs') -Value 'fn main() {}'; Test-Docs 'D3' 'Current mode rejects Rust code outside poc/' $copy @('-Mode', 'Current') 1 'DOC-06  FAIL' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+if ($hasBaseline) {
+    $copy = New-Copy 'D4'
+    try { Set-Content -LiteralPath (Join-Path $copy 'docs/BASELINES.md') -Value "Phase 00 baseline commit: 0000000000000000000000000000000000000000`n" -Encoding utf8; Test-Docs 'D4' 'Historical mode rejects a baseline hash that is not a commit' $copy @('-Mode', 'Historical') 1 'G0-07   FAIL' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+}
+$copy = New-Copy 'D5'
+try { $p = Join-Path $copy 'docs/MANUAL_REVIEWS.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\| G0-09 ' }) -Encoding utf8; Test-Docs 'D5' 'missing manual review record is NOT RUN, not PASS' $copy @('-Mode', 'Historical') 2 'G0-09   NOT RUN' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---------- report ----------
+if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutJson) | Out-Null
+[pscustomobject]@{ generated = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); cases = $rows } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $OutJson -Encoding utf8
+$bad = @($rows | Where-Object result -ne 'PASS').Count
+Write-Host ("NEGATIVE TESTS: {0} cases, {1} not as expected. Details: {2}" -f $rows.Count, $bad, $OutJson)
+if ($bad -gt 0) { exit 1 }
+exit 0

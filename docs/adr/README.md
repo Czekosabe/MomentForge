@@ -17,3 +17,5 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0002](0002-rust-anything.md) | Rust Anything — nie wykorzystywać | **Accepted** (koordynator, 2026-11-30) |
 | [0003](0003-licensing-policy.md) | Polityka licencyjna FFmpeg/kodeków/UI | **Accepted** jako kierunek polityki (konfiguracja i zgodność prawna niezatwierdzone; licencja aplikacji otwarta) |
 | [0004](0004-technology-direction.md) | Kierunek technologiczny do weryfikacji PoC | **Proposed** (zatwierdzony wyłącznie jako plan badawczy Phase 01) |
+| [0005](0005-process-control-and-thread-metric.md) | Kontrola drzewa procesów testowych i metryka wątków (P01-0R) | **Accepted** dla poc/measurement-harness |
+| [0006](0006-windows-bindings-p01-a.md) | Wiązania Windows dla PoC P01-A (windows vs windows-sys) | **Proposed** (decyzja badawcza) |

@@ -74,6 +74,25 @@ Cel: odróżnić **rozgrzewanie cache** (ograniczony wzrost do plateau) od **nie
 7. **Natywne wycieki (FFmpeg/COM):** porównanie *Private Bytes* z licznikami własnymi — rozjazd sugeruje wyciek natywny; uzupełniająco Debug Heap/UMDH/ETW heap (Phase 08).
 8. **Artefakty:** surowe CSV poza repo; w repo: wykres/tabela, parametry, werdykt.
 
+### 5.1. Implementacja metodologii w P01-0 (zarejestrowane parametry)
+
+Metodologia powyżej została zaimplementowana w `poc/measurement-harness` (`mf-harness`, `mf-target`; kod EKSPERYMENTALNY, nie produkcyjny). Parametry klasyfikacji trendu zostały **ustalone przed pierwszym pomiarem** i nie są dostrajane po fakcie (kod: `poc/measurement-harness/src/stats.rs`; testy: H09):
+
+| Element | Wartość zarejestrowana |
+|---|---|
+| Wyłączenie rozgrzewki | jawny parametr `--warmup-s` (domyślnie 60 s); próbki z `t < warmup_s` są pomijane |
+| Okno minimalne / liczba próbek | ≥ 120 s i ≥ 20 próbek; krócej = `INSUFFICIENT_DATA` (**to nie jest zaliczenie**) |
+| Estymator nachylenia | Theil–Sen (mediana nachyleń par), po decymacji do ≤ 600 punktów medianami bloków |
+| Istotność | z-score Mann–Kendalla z korektą remisów; próg z ≥ 3,0 |
+| Ogon | ostatnie 50% okna (po czasie) |
+| Trwały wzrost (`GROWING`) | ogon: z ≥ 3,0 **i** nachylenie ≥ próg **i** szacowany wzrost w ogonie ≥ minimalny; pamięć: 0,5 MiB/min i 1 MiB; liczniki (uchwyty, wątki): 1/min i 4 jednostki |
+| Rozgrzewanie (`WARMUP_THEN_STABLE`) | brak trwałego wzrostu w ogonie, ale dolna obwiednia (10. percentyl) ogona ≥ obwiednia głowy (pierwsze 10% okna) + minimalny wzrost; obwiednia zamiast mediany, żeby cykle alokacja/zwolnienie nie były mylone z rozgrzewaniem |
+| Minimalna wykrywalna szybkość | zależy od progów: poniżej 0,5 MiB/min (pamięć) i 1/min (uchwyty) harness **nie zgłosi** wzrostu — to udokumentowane ograniczenie, nie dowód braku wycieku. Wolniejsze wycieki wymagają dłuższych pomiarów i niższych progów (decyzja per scenariusz, z zapisem przed pomiarem) |
+| Braki danych | niedostępna metryka = `NA` w CSV i `null` w JSON; **nigdy zero**; próbki `NA` są pomijane w analizie |
+| Granice zasobów harnessu | ≤ 20 000 próbek w pamięci (domyślnie, `--max-samples`), `samples.csv` ≤ 16 MiB (`--max-bytes`), czas ≤ 1200 s bez `--allow-long`, interwał 50–60 000 ms; sprzątanie wyłącznie plików wymienionych w manifeście przebiegu (`mf-harness clean`) |
+
+Kryteria akceptacji konkretnych scenariuszy (H01–H05, H10, GPU) są zapisane na początku `scripts/run-p010-measurements.ps1` (z hashem skryptu w wynikach).
+
 ## 6. Scenariusze
 
 Docelowe scenariusze wydajnościowe i odpornościowe (implementacja stopniowa: od Phase 01 — te oznaczone PoC; pozostałe w miarę powstawania funkcji; pełne w Phase 08). Mapowanie do testów: [TESTING.md §5](TESTING.md#5-scenariusze-odpornościowe).
@@ -101,7 +120,42 @@ Docelowe scenariusze wydajnościowe i odpornościowe (implementacja stopniowa: o
 
 ## 7. Wyniki pomiarów
 
-**Brak pomiarów.** Na dzień 2026-11-30 (Phase 00) nie wykonano żadnych benchmarków aplikacji. Jedyne wyniki techniczne uzyskane w Phase 00 to syntetyczne testy możliwości enkoderów/dekoderów FFmpeg (możliwość otwarcia, **nie** wydajność) w [ENVIRONMENT.md §3.1](ENVIRONMENT.md#31-wyniki-syntetycznych-testów-kodowaniadekodowania-ffmpeg-81-1080p60-testsrc2-2-s--null).
+**Brak pomiarów aplikacji MomentForge** — aplikacja nie istnieje. Poniżej wyłącznie wyniki **walidacji harnessu pomiarowego na kontrolowanych procesach testowych** (P01-0, 2026-11-30); **nie wolno ich przypisywać przyszłej aplikacji**. Pełne tabele, kryteria zarejestrowane przed pomiarami, ograniczenia i przyczyny niepowodzeń: [phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md §5–§7](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md#5-wyniki-testów-h01h10). Syntetyczne testy możliwości enkoderów/dekoderów FFmpeg z Phase 00 (poziomy V1–V3, **nie** wydajność): [ENVIRONMENT.md §3.1](ENVIRONMENT.md#31-wyniki-syntetycznych-testów-kodowaniadekodowania-ffmpeg-81-1080p60-testsrc2-2-s--null).
+
+### 7.1. Walidacja harnessu (proces testowy `mf-target`; Windows 11; Ryzen 5 5600H; plan Ultimate Performance; binaria release)
+
+| ID pomiaru | Data | Scenariusz | Wynik | Status | Dowód (lokalnie, poza Git) |
+|---|---|---|---|---|---|
+| H01 | 2026-11-30 | stabilny proces 64 MiB, 240 s, interwał 1 s, rozgrzewka 60 s | private/handles/threads `STABLE`; mediana 64,7 MiB; 240 próbek (przebieg 1 i powtórzony na finalnym buildzie) | PASS | `perf-results/p010/h01-*` |
+| H02 | 2026-11-30 | celowy wzrost 1 MiB/min, 600 s | `GROWING`, nachylenie ogona **1,004 MiB/min** (z = 24,5) | PASS | `h02-*` |
+| H03 | 2026-11-30 | rozgrzewanie 64 MiB w 60 s, 300 s | `WARMUP_THEN_STABLE` (rozgrzewka 0) / `STABLE` (rozgrzewka 60) | PASS | `h03-*` |
+| H04 | 2026-11-30 | cykl alokacja/zwolnienie 32 MiB, 240 s | `STABLE`; amplituda 32,2 MiB (alokator zwracał pamięć) | PASS | `h04-*` |
+| H05 | 2026-11-30 | +20 uchwytów/min do 128, 300 s | uchwyty `GROWING` **20,00/min** (z = 17), 63 → 162 | PASS | `h05-*` |
+| H06–H08 | 2026-11-30 | zakończenie celu / błędne wejścia / anulowanie | testy end-to-end, `cargo test` | PASS | `poc/measurement-harness/tests/e2e.rs` |
+| H09 | 2026-11-30 | statystyki na danych syntetycznych | 11 przypadków | PASS | `cargo test` |
+| H10 przebieg 1 | 2026-11-30 | narzut harnessu 1 s / 100 ms | 1 s: CPU 0,154% rdzenia, WS 4,9 MiB, **koszt próbki p95 10,6 ms**; 100 ms: CPU 1,65% | **FAIL** (koszt > 5 ms) | `results-run1.json` |
+| H10 przebieg 2 | 2026-11-30 | po zamianie Toolhelp → `NtQuerySystemInformation` | 1 s: CPU **0,126%** rdzenia, WS 5,9 MiB, koszt p95 **4,89 ms** (margines 0,1 ms), błąd interwału p95 0,33 ms; 100 ms: CPU 0,383%, koszt p95 5,10 ms | PASS (marginalnie) | `results-run2-h10.json` |
+| GPUPROBE | 2026-11-30 | odczyt liczników GPU dla `dwm.exe` (tylko weryfikacja instalacji liczników) | 46 wierszy silników, 4 pamięci, 2 adaptery | PASS | `gpuprobe-dwm.txt` |
+
+**Interpretacja i ograniczenia:** przeszły scenariusze odtwarzające *zaprogramowane* zachowanie procesów testowych; dowodzą, że harness odróżnia wzrost od stabilizacji **powyżej progów** 0,5 MiB/min (pamięć) i 1/min (liczniki) w oknie ≥ 120 s. Nie dowodzą niczego o zachowaniu przyszłej aplikacji, innych maszyn ani wolniejszych wycieków. Kryteria H10 (CPU < 1% rdzenia, WS < 20 MiB, p95 kosztu < 5 ms) są **propozycjami budżetu narzutu**, potwierdzonymi tylko dla tej maszyny przy ok. 320 procesach w systemie.
+
+### 7.2. Rewalidacja harnessu na finalnym buildzie (P01-0R, 2026-11-30; binaria `mf-harness` SHA-256 `BB0F199B…`, `mf-target` `7447885B…`)
+
+Pojęcia (obowiązują od P01-0R): **czas ścienny** — czas trwania operacji (np. jednego ticku próbkowania); **zużycie CPU** — czas procesora zużyty przez proces; **% jednego logicznego procesora** (`cpu_pct_core`; 100 = jeden logiczny CPU w pełni zajęty — w tej jednostce wyrażone są kryteria H10); **% całkowitej mocy CPU** (`cpu_pct_total` = `cpu_pct_core` / 12 logicznych CPU); **margines** — limit minus wartość zmierzona; **p95** — 95. percentyl rozkładu (koszt p95 to czas ścienny ticku, nie CPU).
+
+| ID pomiaru | Data | Scenariusz | Wynik | Status | Dowód (lokalnie, poza Git) |
+|---|---|---|---|---|---|
+| H01 | 2026-11-30 | stabilny 64 MiB, 240 s | STABLE (private/handles/threads), mediana 64,7 MiB | PASS | `perf-results/p010/results-measure-full-run-1422.json` |
+| H02 | 2026-11-30 | wzrost 1 MiB/min, 600 s | GROWING, 1,004 MiB/min (z = 24,5) | PASS | j.w. |
+| H03 / H04 / H05 | 2026-11-30 | rozgrzewka / piła / wyciek uchwytów | WARMUP_THEN_STABLE→STABLE; STABLE (amplituda 32,1 MiB); handles GROWING 20/min | PASS | j.w. |
+| H10 #1 | 2026-11-30 | 1000 ms / 180 s, wątki co 5 s | CPU 0,036% jednego CPU; WS max 6 MiB; **koszt p95 4,306 ms** (margines 0,69 ms); błąd interwału p95 0,38 ms; 168 B/próbkę | PASS (kryterium < 5 ms); **cel < 3 ms niespełniony** | j.w. |
+| H10 #2 | 2026-11-30 | j.w. | CPU 0,036%; koszt p95 **4,25 ms** (margines 0,75 ms); interwał p95 0,39 ms | PASS; cel < 3 ms niespełniony | j.w. |
+| H10 #3 | 2026-11-30 | j.w. | CPU 0,054%; koszt p95 **4,529 ms** (margines **0,47 ms**); interwał p95 0,35 ms | PASS; cel < 3 ms niespełniony | j.w. |
+| H10 100 ms (wątki wył.) | 2026-11-30 | informacyjnie | CPU 0%; koszt p95 0,262 ms | PASS (informacyjnie) | j.w. |
+| H10 1000 ms (wątki wył.) | 2026-11-30 | informacyjnie | koszt p95 0,243 ms | PASS (informacyjnie) | j.w. |
+| TESTS | 2026-11-30 | 73 testy harnessu (release) | w pełnym przebiegu FAIL z przyczyny narzędziowej (dopasowanie nazw modułu `h09_*`), po poprawce PASS (`missing=[]`) | PASS po poprawce | `results-measure-20261130-150312.json` |
+
+**Interpretacja:** średni koszt próbki 1,08 ms; p95 wyznaczają odczyty wątków (~4,8 ms, co piąty tick), dlatego p95 mieści się w limicie z małym marginesem, a bez odczytu wątków wynosi 0,24–0,26 ms. Wyniki dotyczą **harnessu na procesie testowym**, nie aplikacji; wartość CPU z P01-0 (0,126%) pochodzi z wcześniejszego buildu i nie jest porównywalna 1:1. Aktywny pomiar: 40,1 min. Szczegóły: [raport P01-0R](phases/PHASE_01_P01_0R_HARNESS_HARDENING.md).
 
 Szablon wpisu wyniku (do użycia od Phase 01):
 

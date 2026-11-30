@@ -60,39 +60,50 @@ Historyczny baseline (G0-07) i bieżący stan repozytorium (DOC-07) to **różne
 
 Wyniki wykonania: Phase 00 — [phases/PHASE_00_FOUNDATION.md §Wyniki bramek](phases/PHASE_00_FOUNDATION.md#wyniki-bramek).
 
-## 3. Bramki kodu (docelowe, od Phase 01) — koncepcja `scripts/quality.ps1`
-
-Skrypt **nie jest implementowany w Phase 00** (brak Rust toolchain i kodu — samo napisanie skryptu bez możliwości jego uruchomienia byłoby pozorem weryfikacji). Poniżej specyfikacja do implementacji na początku Phase 01.
+## 3. Bramka kodu — `scripts/quality.ps1` (Quality Gate v1, zaimplementowana w P01-0)
 
 ```text
-scripts/quality.ps1 [-Scope <phase|crate>] [-Profile quick|full|nightly] [-Json <path>]
-Kontrakt:
-  • każda kontrola wypisuje jedną linię: "<ID> <STATUS> <czas> <polecenie/powód>"
-  • na końcu tabela zbiorcza i JSON (opcjonalnie) — bez ukrywania FAIL
-  • kod wyjścia: 0 = brak FAIL i brak nieuzasadnionych NOT RUN/BLOCKED w profilu;
-                 1 = co najmniej jeden FAIL;  2 = BLOCKED/NOT RUN w kontroli wymaganej
-  • brak narzędzia => BLOCKED (nigdy PASS); kontrola poza zakresem => N/A z powodem
-  • skrypt nie modyfikuje kodu (poza formatowaniem tylko w trybie -Fix, domyślnie wyłączonym)
+pwsh -File scripts/quality.ps1 [-Mode quick|full|measure] [-Strict] [-Skip <ids>] [-Only <ids>] [-Json <path>] [-ToolsDir <dir>] [-Scenarios H01,H02,...]
 ```
 
-| ID | Kontrola | Polecenie (docelowo) | Profil | Uwagi |
+Kontrakt (zaimplementowany i przetestowany testami negatywnymi — [raport P01-0](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md)):
+
+- każda kontrola wypisuje: `[ID] STATUS czas nazwa - szczegóły`; na końcu `SUMMARY` z liczbą każdego statusu;
+- statusy tylko: `PASS`, `FAIL`, `BLOCKED`, `NOT RUN`, `N/A`; brak narzędzia = `BLOCKED` (nigdy `PASS`); `cargo test`, który uruchomił 0 testów = `FAIL`;
+- kod wyjścia: **0** = każda *wymagana* kontrola trybu jest `PASS`; **1** = co najmniej jeden `FAIL`; **2** = brak `FAIL`, ale wymagana kontrola jest `BLOCKED`/`NOT RUN`;
+- od Task 003 `cargo-audit` i `cargo-deny` (zainstalowane lokalnie w `tools/cargo-tools`, [DEPENDENCIES.md](DEPENDENCIES.md)) są kontrolami **wymaganymi** w trybie `full`; brak narzędzia = `BLOCKED` i kod 2; bramka **niczego nie instaluje**; zero wykonanych kontroli (np. nieznane `-Only`) = kod 2, nie „zielone”;
+- `-Skip` oznacza kontrolę jako `NOT RUN` (wymagana → kod 2); `-Only` to wygoda deweloperska (pozostałe `N/A (not selected)`) — **końcowa bramka zadania jest zawsze uruchamiana bez `-Only`**;
+- skrypt niczego nie instaluje i nie modyfikuje plików źródłowych.
+
+Tryby: **quick** (domyślny; deterministyczny i szybki) · **full** (quick + bramka historyczna + build/testy release + narzędzia łańcucha dostaw) · **measure** (długie scenariusze pomiarowe `scripts/run-p010-measurements.ps1`, ok. 40 min aktywnego pomiaru — nigdy w quick/full; wyniki zapisywane pod unikalną nazwą z datą, bez nadpisywania wcześniejszych dowodów).
+
+| ID | Kontrola | Polecenie | Tryby | Wymagana |
 |---|---|---|---|---|
-| Q-01 | Format | `cargo fmt --all -- --check` | quick | |
-| Q-02 | Kompilacja | `cargo check --workspace --all-targets --locked` | quick | MSVC |
-| Q-03 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | quick | zero ostrzeżeń |
-| Q-04 | Testy jednostkowe | `cargo nextest run --workspace` lub `cargo test --workspace` | quick | |
-| Q-05 | Testy integracyjne | `cargo test --workspace --test '*'` (+ pliki multimedialne) | full | wymaga fixture'ów |
-| Q-06 | Regresje | zestaw golden/zachowań z wcześniejszych defektów | full | każdy naprawiony błąd = test |
-| Q-07 | Property-based | `proptest` w crate'ach parsujących/czasowych/EDL | full | |
-| Q-08 | Fuzzing | `cargo fuzz` dla parserów i planera eksportu | nightly | wsparcie Windows do potwierdzenia |
-| Q-09 | Audyt zależności | `cargo audit` (RustSec) | full | wymaga dostępu do bazy advisories |
-| Q-10 | Licencje/źródła | `cargo deny check` (licenses, bans, sources, advisories) | full | allow-lista licencji (ADR 0003) |
-| Q-11 | Inwentarz `unsafe` | `#![forbid(unsafe_code)]` w domenowych + raport bloków `unsafe` w adapterach, każdy z `SAFETY:` | quick | brak nowych `unsafe` bez ADR |
-| Q-12 | Poprawność plików wynikowych | `ffprobe` + weryfikacja (czas, strumienie, rozmiar, brak błędów dekodowania `-xerror`) na artefaktach testów nagrywania/eksportu | full | |
-| Q-13 | Obsługa błędów | testy uszkodzonych plików / utraty źródeł / pełnego dysku (symulowane) | full | |
-| Q-14 | Wydajność | benchmarki + progi z [PERFORMANCE.md](PERFORMANCE.md) | nightly | pomiar na laptopie referencyjnym; wyniki zapisywane |
-| Q-15 | Wycieki | test długotrwały z trendem (metodologia w PERFORMANCE §5) | nightly | |
-| Q-16 | Dokumentacja | `scripts/check-docs.ps1` + sprawdzenie, że zmiany kodu aktualizują `CHANGELOG`/`PROJECT_STATE` | quick | |
+| Q-00 | Toolchain obecny, **dokładnie** zgodny z `rust-toolchain.toml` (wersja nie może być kanałem typu `stable`) | `rustc -V` | quick, full, measure | tak |
+| Q-01 | Bramka dokumentacyjna — reguły aktualne | `scripts/check-docs.ps1 -Mode Current` | quick, full | tak |
+| Q-02 | Bramka dokumentacyjna — baseline Phase 00 (historyczna) | `scripts/check-docs.ps1 -Mode Historical` | full | tak |
+| Q-03 | Integralność logo | SHA-256 | quick, full, measure | tak |
+| Q-04 | Konfiguracja Cargo: `Cargo.lock` istnieje, aktualny i nieignorowany; metadane workspace poprawne | `cargo metadata --locked --no-deps` | quick, full | tak |
+| Q-05 | Formatowanie | `cargo fmt --all -- --check` | quick, full | tak |
+| Q-06 | Clippy (polityka `-D warnings`, `undocumented_unsafe_blocks`, `unwrap_used`) | `cargo clippy --workspace --all-targets --locked -- -D warnings` | quick, full | tak |
+| Q-07 | Testy (jednostkowe H09, integracyjne, end-to-end harnessu H06–H08), debug | `cargo test --workspace --locked` | quick, full | tak |
+| Q-08 | Build debug | `cargo build --workspace --locked` | quick, full | tak |
+| Q-09 | Build release | `cargo build --workspace --release --locked` | full | tak |
+| Q-10 | Testy release | `cargo test --workspace --release --locked` | full | tak |
+| Q-11 | Inwentarz `unsafe`/FFI: `SAFETY:` przy każdym bloku, pliki z `unsafe` wymienione w [UNSAFE_INVENTORY.md](UNSAFE_INVENTORY.md), pozostałe pliki wejściowe z `forbid/deny(unsafe_code)` | skan `poc/**/*.rs` | quick, full | tak |
+| Q-12 | Rejestr zależności: każdy pakiet zewnętrzny z `Cargo.lock` ma wiersz (wersja + licencja) w [DEPENDENCIES.md](DEPENDENCIES.md) | `Cargo.lock` vs dokument | quick, full | tak |
+| Q-13 | Podatności zależności | `cargo audit` (baza `tools/advisory-db`) | full | **tak** (brak narzędzia → `BLOCKED`, kod 2) |
+| Q-14 | Licencje/zakazy/źródła/podatności wg `deny.toml` | `cargo deny check` | full | **tak** (brak narzędzia → `BLOCKED`, kod 2) |
+| Q-16 | Długie pomiary H01–H05, H10, GPUPROBE, TESTS — wymagane **rzeczywiste** wyniki (plik wyników musi istnieć i zawierać wykonane scenariusze; niepoprawny argument `-Scenarios` = `FAIL`) | `scripts/run-p010-measurements.ps1` | measure | tak |
+| Q-17 | Brak pozostawionych procesów testowych (`mf-target`, `mf-harness`) | `Get-Process` | quick, full, measure | tak |
+
+**Kontrole docelowe jeszcze niezaimplementowane** (powstaną wraz z odpowiednim kodem/narzędziami): testy regresyjne i property-based dla kodu produkcyjnego, fuzzing parserów (wsparcie MSVC/Windows do potwierdzenia), weryfikacja poprawności plików multimedialnych `ffprobe` (Phase 01 P01-D/E, Phase 05), testy obsługi błędów dla utraty źródeł/pełnego dysku (Phase 06/07), testy wydajnościowe względem budżetów [PERFORMANCE.md](PERFORMANCE.md) (Phase 08), sprawdzenie, że zmiany kodu aktualizują `CHANGELOG`/`PROJECT_STATE`. Status każdej z nich do tego czasu: `NOT RUN` (nie `PASS`).
+
+### 3.1. Testy negatywne bramek
+
+`scripts/test-gates.ps1` wstrzykuje po jednym defekcie do **kopii** repozytorium (w `target/gatetest`, usuwanej po teście) i sprawdza, że bramka go wykrywa: błąd formatowania, błąd kompilacji, niezaliczona asercja, ostrzeżenie Clippy, `unsafe` bez `SAFETY:`, błąd dokumentacji, zmienione logo, niezarejestrowana zależność, brak obowiązkowego narzędzia (`BLOCKED`), jawne pominięcie obowiązkowej kontroli (`NOT RUN`), pozostawiony proces testowy, a także zachowanie bramki dokumentacyjnej po pojawieniu się kodu Rust. Wyniki: [raport P01-0](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md#testy-negatywne-bramek).
+
+**Rozszerzenie P01-0R (Task 003):** przypadki N14–N26 (brak audytora/cargo-deny w podanym `-ToolsDir` pod `-Strict` → `BLOCKED`/2; niezarejestrowana zależność; niepoprawny argument pomiaru; zero wykonanych kontroli → exit 2; orchestrator kończący się 0 bez pliku wyników albo z pustym wynikiem → `FAIL`; błędne limity harnessu (interwał, kadencja wątków, czas) → exit 2; uszkodzone/ucięte dane → `INCOMPLETE`/`INSUFFICIENT_DATA`, nigdy `STABLE`; obcy plik → błąd bez awarii). Oczekiwanie N11 zmieniono **zgodnie z zaostrzeniem polityki** (brak audytora w `full` = exit 2, wcześniej exit 0). Wynik: 32 przypadki (P0, N1–N26, D1–D5), 0 odstępstw. Test „pozostawiony proces potomny” po stronie harnessu: `tests/process_control.rs` (PC1–PC8).
 
 ## 4. Warunki przechodzenia między fazami
 

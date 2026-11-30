@@ -1,0 +1,24 @@
+# MomentForge experimental workspace (Phase 01 / P01-0).
+# Everything under poc/ is EXPERIMENTAL, non-production code (docs/ROADMAP.md, docs/QUALITY_GATES.md DOC-06).
+# Production crates (per docs/ARCHITECTURE.md) do not exist yet and must not be created without an approved task.
+[workspace]
+resolver = "3"
+members = ["poc/toolchain-smoke", "poc/measurement-harness"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+# No `license` key on purpose: the application license is an open owner decision (D-011); no LICENSE file is created.
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# Every unsafe block needs a SAFETY comment (docs/UNSAFE_INVENTORY.md).
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"

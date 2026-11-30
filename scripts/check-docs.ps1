@@ -43,7 +43,7 @@ $Phase00Dirs = @('docs/adr', 'docs/phases')
 $ActiveDocFiles = @('docs/MANUAL_REVIEWS.md', 'docs/DEPENDENCIES.md', 'docs/UNSAFE_INVENTORY.md')
 # Required once Rust code exists (any *.rs / Cargo.toml in the tree).
 $CodeStageFiles = @('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/quality.ps1',
-    'docs/phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md')
+    'docs/phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md', 'docs/phases/PHASE_01_P01_0R_HARNESS_HARDENING.md', 'deny.toml', 'scripts/install-cargo-tools.ps1')
 
 $ExcludedDirs = '[\\/](\.git|target|perf-results)[\\/]'
 
@@ -64,8 +64,12 @@ function Get-Slug([string]$heading) {
 }
 
 function Get-RelFiles([string]$TreeRoot) {
-    @(Get-ChildItem -LiteralPath $TreeRoot -Recurse -File -Force |
-        Where-Object { $_.FullName -notmatch $ExcludedDirs })
+    # Exclusions are evaluated on the path RELATIVE to the tree root (the extracted baseline itself lives
+    # under perf-results/, so an absolute-path filter would drop every file).
+    @(Get-ChildItem -LiteralPath $TreeRoot -Recurse -File -Force | Where-Object {
+            $rel = [System.IO.Path]::GetRelativePath($TreeRoot, $_.FullName).Replace('\', '/')
+            $rel -notmatch '(^|/)(\.git|target|perf-results|tools)/'
+        })
 }
 
 # ------------------------------------------------------------------------------------------------
@@ -227,11 +231,11 @@ function Test-ManualRecords([string[]]$Ids, [string]$Desc) {
     if (Test-Path -LiteralPath $path) {
         $raw = Get-Content -LiteralPath $path -Raw -Encoding utf8
         foreach ($m in [regex]::Matches($raw, '(?m)^\|\s*([A-Z0-9\-]+)\s*\|\s*(\d{4}-\d{2}-\d{2})\s*\|\s*([^|]+?)\s*\|\s*(PASS|FAIL|BLOCKED)\s*\|\s*(.+?)\s*\|\s*$')) {
-            $rows += [pscustomobject]@{ Id = $m.Groups[1].Value; Date = $m.Groups[2].Value; By = $m.Groups[3].Value; Result = $m.Groups[4].Value; Evidence = $m.Groups[5].Value }
+            $rows += [pscustomobject]@{ Id = $m.Groups[1].Value; Date = $m.Groups[2].Value; By = $m.Groups[3].Value; Result = $m.Groups[4].Value; Evidence = $m.Groups[5].Value; Idx = $rows.Count }
         }
     }
     foreach ($id in $Ids) {
-        $latest = $rows | Where-Object Id -eq $id | Sort-Object Date | Select-Object -Last 1
+        $latest = $rows | Where-Object Id -eq $id | Sort-Object Date, Idx | Select-Object -Last 1   # newest date; later row wins on the same date
         $d = $Desc
         if (-not $latest) { $out.Add((New-Result $id 'MANUAL' 'NOT RUN' "$d - no review record in docs/MANUAL_REVIEWS.md" '')) }
         elseif ($latest.Evidence.Length -lt 80) { $out.Add((New-Result $id 'MANUAL' 'FAIL' "$d - record has no real evidence (<80 chars)" "date=$($latest.Date)")) }

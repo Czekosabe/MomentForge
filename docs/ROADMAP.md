@@ -11,7 +11,7 @@
 | Faza | Nazwa | Zależy od | Status |
 |---|---|---|---|
 | 00 | Project Foundation | — | **ZAMKNIĘTA 2026-11-30 (zatwierdzona przez koordynatora)** — zob. [phases/PHASE_00_FOUNDATION.md](phases/PHASE_00_FOUNDATION.md#zamknięcie-phase-00) |
-| 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — wyłącznie P01-0** (toolchain + measurement harness + quality gate v1); P01-A…P01-Z NOT STARTED |
+| 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — P01-0 wykonane** (toolchain + measurement harness + quality gate v1; raport: [phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md), oczekuje na przegląd koordynatora); **P01-A…P01-Z NOT STARTED** |
 | 02 | Media Core & Library | 01 | NOT STARTED |
 | 03 | Media Player | 02 (probe/media-core), 01-G | NOT STARTED |
 | 04 | Clip Editor | 03 | NOT STARTED |
@@ -40,6 +40,7 @@
 - **Kryteria akceptacji:** każde PoC ma zdefiniowane mierzalne kryteria PASS/FAIL (w propozycji); wyniki zapisane z datą/sprzętem/poleceniem; niewiadome R-xx oznaczone jako rozstrzygnięte lub nadal otwarte z uzasadnieniem.
 - **Ryzyka:** R-01…R-08 (zob. [KNOWN_ISSUES.md](KNOWN_ISSUES.md#rejestr-ryzyk-i-niewiadomych)).
 - **Start:** zadanie zatwierdzone + toolchain. **Koniec:** raport, ADR, decyzje architektoniczne gotowe do zatwierdzenia przez koordynatora.
+- **Stan (2026-11-30):** P01-0 ✔ (toolchain, harness, Quality Gate v1) · **P01-0R ✔** (hardening harnessu: [raport](phases/PHASE_01_P01_0R_HARNESS_HARDENING.md)) · **P01-A w toku** (capture obrazu na własnym oknie testowym: [raport](phases/PHASE_01_P01_A_VIDEO_CAPTURE.md)) · P01-B…P01-Z NIE rozpoczęte. Phase 01 nie jest ukończona.
 
 ## Phase 02 — Media Core & Library
 

@@ -48,6 +48,26 @@ W Phase 00 puste (nie ma testów); wypełniana od Phase 01. Format:
 | REQ-NFR-10 (dokumentacja aktualna) | `check-docs.ps1` | G0-01…G0-08 | 00 | zob. [raport fazy](phases/PHASE_00_FOUNDATION.md#wyniki-bramek) |
 | pozostałe REQ-* | *do zdefiniowania w fazie realizacji* | — | 01+ | NOT RUN |
 
+## 6a. Stan implementacji (P01-0 + P01-0R, 2026-11-30)
+
+Testy kodu istnieją wyłącznie dla kodu eksperymentalnego w `poc/` (nie dla przyszłej aplikacji). Uruchamia je `cargo test --workspace --locked` (bramka Q-07).
+
+| Zestaw | Plik | Zakres | Typ |
+|---|---|---|---|
+| Toolchain smoke | `poc/toolchain-smoke/src/lib.rs`, `tests/smoke.rs` | parser nagłówka PE, architektura x64/MSVC binarium, propagacja kodów wyjścia, błędne argumenty | jednostkowe + integracyjne (prawdziwe binarium) |
+| Statystyki i trendy (**H09**) | `poc/measurement-harness/src/stats.rs` | mediana/percentyl, Theil–Sen, Mann–Kendall, decymacja; płaski+szum, wzrost 1 MiB/min, rampa→plateau, outliery, braki próbek i nieregularne odstępy, zbyt krótkie dane (`INSUFFICIENT_DATA`), liczniki schodkowe, cykl piłokształtny, wzrost poniżej progu | jednostkowe, deterministyczne dane syntetyczne (LCG, bez losowości) |
+| CSV/JSON | `csvio.rs`, `json.rs` | `NA` ≠ 0, wiersze uszkodzone, ograniczenie liczby wierszy, escape'owanie | jednostkowe |
+| Windows API | `win.rs`, `gpu.rs` | próbkowanie własnego procesu, wzrost pamięci po dotknięciu, nieistniejący PID, snapshot, wolne miejsce, job object (zabicie drzewa), brakujący licznik GPU, parsowanie nazw instancji | jednostkowe (prawdziwe wywołania systemowe) |
+| CLI / konfiguracja | `cli.rs`, `sampler.rs`, `scenarios.rs` | walidacja wejścia, kody wyjścia, twarde limity procesu testowego (256 MiB / 256 uchwytów / 1300 s) | jednostkowe |
+| End-to-end (**H06, H07, H08** i pomocnicze) | `poc/measurement-harness/tests/e2e.rs` | normalne i nieoczekiwane zakończenie celu, błędne wejścia (PID, interwał, czas, etykieta, nieistniejący/niedostępny proces, niezapisywalne wyjście, niedostępne dane GPU), anulowanie plikiem, tryb PID (bez zabijania celu), monitorowanie drzewa i jego sprzątanie, limity próbek/bajtów, `clean` tylko własnych plików, `analyze` | integracyjne na prawdziwych binariach, każdy ≤ kilka sekund |
+| Długie pomiary (**H01–H05, H10, GPU**) | `scripts/run-p010-measurements.ps1` | scenariusze z kryteriami zarejestrowanymi przed pomiarem | pomiarowe, jawnie wywoływane (`quality.ps1 -Mode measure`, ok. 40 min) |
+| Kontrola procesów (**PC1–PC8**, P01-0R) | `poc/measurement-harness/tests/process_control.rs` | start wstrzymany → job → wznowienie; wstrzyknięte błędy; tryb `legacy` jako eksperyment; anulowanie; zabicie harnessu; oszczędzenie niezwiązanych procesów | integracyjne (prawdziwe procesy) |
+| Ograniczona analiza trendów (P01-0R) | `tests/analysis_limits.rs` | czas i pamięć dla 600…20 000 punktów i 200 000 wierszy, wolny wzrost 8 h, uszkodzone pliki, remisy, nieregularne znaczniki czasu | integracyjne |
+| Kadencja wątków (P01-0R) | `tests/threads_cadence.rs` | rzadki odczyt, świeżość, zapas Toolhelp, walidacja NtQuery, wyłączenie | integracyjne |
+| Testy negatywne bramek | `scripts/test-gates.ps1` | wstrzyknięte defekty w kopiach repozytorium (P0, N1–N26, D1–D5: 32 przypadki) | meta-testy bramek |
+
+Zasady zachowane: testy nie są wyłączane (`#[ignore]` brak), asercje nie były osłabiane (test `peak_working_set >= working_set` bywa niestabilny — [L-13](KNOWN_ISSUES.md), nie zmieniony); testy zależne od sprzętu/maszyny (np. `csrss.exe` dla scenariusza uprawnień) jawnie zgłaszają ograniczenie zamiast cicho przechodzić.
+
 ## 7. Środowiska testowe
 
 Laptop referencyjny: [ENVIRONMENT.md](ENVIRONMENT.md) (AMD Ryzen 5 5600H + RTX 3060 Laptop, Windows 11). Ograniczenia: jedna konfiguracja sprzętowa (brak Intel QSV, brak AMD dGPU, brak Windows 10) — zakres wsparcia w dokumentacji musi to odzwierciedlać (R-12). CI zdalne: nie ustalono (brak zdalnego repo; wymaga zgody właściciela).

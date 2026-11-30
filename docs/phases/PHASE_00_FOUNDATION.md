@@ -53,7 +53,7 @@ Wykonanie: `pwsh -NoProfile -File scripts/check-docs.ps1` (2026-11-30) → **kod
 
 **Weryfikacja samej bramki (test negatywny):** na kopii w katalogu roboczym wstrzyknięto: zepsutą kotwicę, marker pustego szablonu, odwołania do niezdefiniowanych identyfikatorów ryzyka i decyzji, zmienione logo, plik `.rs` → skrypt zwrócił FAIL dla G0-02/03/04/06/08 (kod wyjścia 1). Kopię usunięto. W trakcie pracy bramka wykryła też 2 realne defekty (link do logo z `%20` — błąd checkera; zbyt krótki CHANGELOG — próg doprecyzowano), poprawione bez osłabiania pozostałych kontroli.
 
-Bramki kodu Q-01…Q-16 ([QUALITY_GATES.md §3](../QUALITY_GATES.md#3-bramki-kodu-docelowe-od-phase-01--koncepcja-scriptsqualityps1)): **N/A w Phase 00** (brak kodu); dodatkowo **BLOCKED** do czasu instalacji Rust (brak `cargo`) — to nie jest zaliczenie.
+Bramki kodu Q-01…Q-16 ([QUALITY_GATES.md §3](../QUALITY_GATES.md#3-bramka-kodu--scriptsqualityps1-quality-gate-v1-zaimplementowana-w-p01-0)): **N/A w Phase 00** (brak kodu); dodatkowo **BLOCKED** do czasu instalacji Rust (brak `cargo`) — to nie jest zaliczenie.
 
 ## Decyzje
 

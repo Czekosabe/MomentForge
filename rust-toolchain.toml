@@ -1,0 +1,9 @@
+# MomentForge pinned Rust toolchain (decision D-015).
+# Version verified on 2026-11-30 with `rustc -Vv` (see docs/phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md).
+# Changing this file is a deliberate act: re-run scripts/quality.ps1 -Mode full and update the P01-0 report/ENVIRONMENT.md.
+# Note: no global default toolchain is configured on the dev machine; this file is the only thing selecting the compiler.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
