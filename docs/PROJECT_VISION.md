@@ -65,3 +65,9 @@ Skrót: ciemny grafit, pomarańczowe akcenty, minimalizm, brak zbędnych animacj
 ## 6. Sposób rozwoju
 
 Fazy 00–09 z bramkami jakości ([ROADMAP.md](ROADMAP.md), [QUALITY_GATES.md](QUALITY_GATES.md)). Testy wydajności i odporności od Phase 01. Kolejna faza startuje wyłącznie na osobne zadanie właściciela/koordynatora.
+
+## 7. Priorytety produktowe właściciela (Task 007, 2026-12-01)
+
+Precyzuje cel z §1 — nie zmienia zasad z §4. MomentForge jest **przede wszystkim**: wydajnym menedżerem lokalnych klipów i nagrań, szybkim odtwarzaczem multimediów, lekkim edytorem wyspecjalizowanym w wycinaniu interesujących momentów oraz elastycznym systemem eksportu. **Nagrywanie gier i Instant Replay są istotnym, ale opcjonalnym modułem** ([REQ-MOD-01…04](REQUIREMENTS.md#k-moduł-nagrywania-opcjonalny-mod)): aplikacja ma być przydatna także komuś, kto nigdy nie użyje nagrywania MomentForge. Właściciel ma dużą kolekcję klipów SteelSeries GG i chce je wygodnie przeglądać, porządkować, skracać (także z wielu fragmentów) i eksportować — **bez kopiowania i bez zacinania przy dużej liczbie plików**. Optymalizacja jest podstawowym wymaganiem: MomentForge nie ma być bardziej zasobożernym zamiennikiem GG; cele liczbowe są **proponowanymi celami badawczymi**, nie osiągniętymi wynikami ([PERFORMANCE §3a](PERFORMANCE.md#3a-budżety-stanów-aplikacji-task-007--propozycje)).
+
+Rozdział źródeł wymagań (wypowiedź właściciela / propozycja koordynatora / do decyzji / eksperyment / zatwierdzone) i pełna lista: [FEATURE_BACKLOG.md](FEATURE_BACKLOG.md). Kolejność PoC Phase 01 potwierdzona przez właściciela: P01-G (odtwarzanie i mikser) i P01-H (UI/biblioteka) przed P01-B/C/E ([D-036](DECISIONS.md)).

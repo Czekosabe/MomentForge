@@ -316,3 +316,7 @@ Logi: `perf-results/task006/a-final-*`, podsumowanie `a-final-gates-summary.txt`
 | Procesy / logo | `Get-Process mf-*`, Q-03 | — | brak procesów; logo `DCB6871F…` bez zmian |
 
 Uwaga: linia „Liczba commitów” w `PROJECT_STATE.md` zmieniana jest z 3 na 4 dopiero w chwili commita fundamentu (bramki uruchomiono dla stanu przed commitem); `check-docs.ps1 -Mode All` po commicie potwierdza zgodność (zapis niżej w raporcie P01-D)
+
+## R. Dopisek Task 006, część B: rozliczenie A10F (macierz adapterów)
+
+A10F (weryfikacja kombinacji adapterów render/capture na finalnym buildzie) miał w Task 005 status **NOT RUN** (budżet). Decyzja koordynatora (D-031): weryfikację adapterów przenieść do P01-D. Wykonano ją jako **D05** (macierz render → capture+encode: NVIDIA→NVIDIA, AMD→NVIDIA, NVIDIA→AMD, AMD→AMD, 20 s każdy, kodowanie H.264 przez worker; [raport P01-D §6](PHASE_01_P01_D_HARDWARE_ENCODING.md#6-d05--macierz-adapterów-render--captureencode-20-s-vbr-2030-mbs)): wszystkie cztery kombinacje przechwytują i kodują (czyste strumienie); pominięte sloty 0 / 1 / 3 / 88 (88 tylko w układzie AMD→AMD z kodowaniem — D04 FAIL, L-32). **Status A10F pozostaje NOT RUN** (D05 to inny scenariusz, inne kryteria); D05 zastępuje go zgodnie z decyzją koordynatora, bez przepisywania historycznego statusu.

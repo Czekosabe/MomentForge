@@ -89,6 +89,36 @@ Zasady zachowane: testy nie są wyłączane (`#[ignore]` brak), asercje nie był
 - `phases`: `SkipPolicy::{STRICT, A04R3}`; testy `a04r3_tolerates_isolated_skips_but_not_runs_or_too_many` (jeden pominięty slot dopuszczony przez A04R3 i odrzucony przez A04R2; seria 3 odrzucona; > 0,1% odrzucone), `a04r3_reports_age_drift_but_judges_the_output_timeline_drift` (wiek klatki raportowany, dryf osi wyjściowej oceniany). `mf-capture a04r2 --policy a04r3`.
 - `scripts/run-task005.ps1`: scenariusze `A04R3`, `H10R` (profil Standard z `scripts/harness-profiles.ps1`).
 
+## 6e. Stan implementacji (Task 006, część B — P01-D)
+
+- Testy jednostkowe (bez GPU): `mfenc::tests` (parsowanie rate control: poprawne i 11 niepoprawnych wejść; okno bitrate; pakowanie LUID; nazwy), `scene::tests` (nazwy scen, oś czasu zamrożenia), `probe::tests`. Ścieżki GPU/enkodera **nie mają testów jednostkowych** — są ćwiczone scenariuszami D01–D15 (`scripts/run-p01d.ps1`, z kryteriami w nagłówku) i walidacją strumieni (`ffmpeg`/`ffprobe`, PSNR/SSIM).
+- Przypadki negatywne: D15 (11 niepoprawnych konfiguracji, exit 2/64, brak strumienia), D13 (brak sprzętowego enkodera → `worker_init_error`, brak ścieżki programowej), D14 (limit rozmiaru), testy ręczne `measure-manifest-ext.ps1` (zmieniony fakt → exit 1; puste klucze → exit 2; brak pliku → exit 2). **Luka:** brak automatycznych negatywnych testów bramek dla manifestu rozszerzonego i dla skryptów P01-D w `scripts/test-gates.ps1` (58 przypadków bez zmian).
+- Bramka kodu po dodaniu P01-D: **169 testów** (Q-07 debug i Q-10 release, workspace; w tej sumie nowe testy `mfenc`/`scene`/`probe`).
+
+## 6e2. Stan implementacji (Task 007, część B — domknięcie P01-D)
+
+- Nowe testy jednostkowe: `mfenc::tests::size_gate_*` (twardy limit: równo z limitem, limit±1, zamknięta bramka nie otwiera się, brak dziury po większym pakiecie, zero, przepełnienie), `low_latency_default_is_off_only_for_amd`. Bramka kodu: **172 testy** (debug i release).
+- Scenariusze: `run-p01d.ps1` generacji 2 — D16 (diagnostyka AMD: etapy pętli i enkodera), D17 (twardy limit: feed i worker), D18 (oś czasu z lukami: sidecar, MP4 w stałych 60 fps vs `setts`), D14 (twardy limit), D04 po poprawce.
+- Testy procesów i skryptów: `scripts/test-p01d-parallel.ps1` (dwa przebiegi jednocześnie, jeden kończy się w trakcie drugiego); `scripts/check-ps-scripts.ps1` + bramka Q-19; `scripts/test-gates.ps1` **74 przypadki** (nowe N53–N68: manifest rozszerzony i checker skryptów).
+
+## 6f. Planowane testy i benchmarki wynikające z wymagań (Task 007)
+
+Plan (nie implementacja). Wymagania: [REQUIREMENTS K–T](REQUIREMENTS.md#dodatek-task-007-2026-12-01-wymagania-produktowe-właściciela).
+
+| Obszar | Planowany test | Wymagania | Faza |
+|---|---|---|---|
+| Moduł nagrywania wyłączony | po starcie z wyłączonym nagrywaniem: brak procesów `capture/worker/supervisor`, brak uchwytów audio/capture, brak zasobów GPU enkodera; włącz → wyłącz → zasoby zwolnione | REQ-MOD-01…03 | 06 |
+| Biblioteka: foldery | wiele folderów/dysków, nakładające się foldery (jeden plik = jeden wpis), niedostępny dysk, usunięty/zmieniony/nowy plik, podfoldery on/off, oryginały niezmienione (hash przed/po) | REQ-LIB-10…14 | 02 |
+| Biblioteka: sortowanie/filtry | gra, data (3 rodzaje dat), rozmiar, pola dodatkowe, tagi, wyszukiwanie, filtry łączone, zbiorcze przypisanie | REQ-LIB-17…23 | 02 |
+| Skalowalność | 100/1000/5000/10 000/50 000 wpisów: czas otwarcia, przewijanie, wyszukiwanie, filtrowanie, czas klatki UI, pamięć, długie przeglądanie, anulowanie zadań po przewinięciu | REQ-SCL-01…08 | 01 (P01-H), 02, 08 |
+| Edytor wielofragmentowy | 1, 2, N przedziałów; nakładające się, puste, anulowanie, błąd zapisu; połączenie vs osobne pliki; A/V po połączeniu (dryf ≤ progu) | REQ-EDT-08…13 | 04 |
+| Tryb A | stream copy na granicach keyframe; zachowanie ścieżek audio i parametrów; nazwa bezkolizyjna; oryginał niezmieniony (hash); nowy klip widoczny w bibliotece | REQ-SAV-01, 02, SAF | 05 |
+| Tryb B | wybór parametrów; **limit rozmiaru weryfikowany na pliku** (wideo + wszystkie audio + narzut kontenera) | REQ-SAV-04…06, EXP-06 | 05 |
+| Bezpieczeństwo | przerwanie i brak miejsca w trakcie zapisu: brak plików częściowych, oryginał nietknięty; usunięcie oryginału tylko po weryfikacji i zgodzie | REQ-SAF-01…04 | 05 |
+| Kompresja | porównanie enkoderów przy **porównywalnej jakości** (PSNR/SSIM/VMAF), nie przy identycznym bitrate; brak dopełniania | REQ-STO-02, 05, 06 | 01 → 06 |
+| Audio | niezależne ścieżki przy przycinaniu; głośność/mute po nagraniu; eksport miksu/ścieżek | REQ-AUD-09…11 | 03–05 |
+| Wydajność | budżety stanów ([PERFORMANCE §3a](PERFORMANCE.md#3a-budżety-stanów-aplikacji-task-007--propozycje)); testy 8–24 h; MomentForge vs GG ([PERFORMANCE §8](PERFORMANCE.md#8-przyszłe-benchmarki-task-007)) | REQ-PERF-01…05 | 08 |
+
 ## 7. Środowiska testowe
 
 Laptop referencyjny: [ENVIRONMENT.md](ENVIRONMENT.md) (AMD Ryzen 5 5600H + RTX 3060 Laptop, Windows 11). Ograniczenia: jedna konfiguracja sprzętowa (brak Intel QSV, brak AMD dGPU, brak Windows 10) — zakres wsparcia w dokumentacji musi to odzwierciedlać (R-12). CI zdalne: nie ustalono (brak zdalnego repo; wymaga zgody właściciela).

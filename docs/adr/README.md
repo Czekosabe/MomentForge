@@ -21,3 +21,4 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0006](0006-windows-bindings-p01-a.md) | Wiązania Windows dla PoC P01-A (windows vs windows-sys) | **Proposed** (decyzja badawcza) |
 | [0007](0007-capture-lifecycle-scheduling-time.md) | Cykl życia źródła capture, scheduler klatek i podstawa czasu (P01-AR) | **Proposed** (reguły z PoC; izolacja procesowa = propozycja) |
 | [0008](0008-capture-process-isolation.md) | Izolacja procesowa przechwytywania: Supervisor + Capture Worker (D-022) | **Accepted** jako kierunek ograniczonego PoC (nie ostateczna architektura; pierwotna przyczyna ALPC nadal niewyjaśniona) |
+| [0009](0009-hardware-encoding-path.md) | Ścieżka kodowania sprzętowego w PoC P01-D: Media Foundation (asynchroniczne sprzętowe MFT) (D-034) | **Accepted** jako ścieżka badawcza PoC (D-036); nie ostateczna architektura kodowania — natywne NVENC/AMF pozostają kandydatami |

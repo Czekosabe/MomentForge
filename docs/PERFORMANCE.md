@@ -46,6 +46,24 @@
 | Cache miniaturek | domyślnie ≤ 1 GiB na dysku, konfigurowalny | Phase 02 |
 | Uchwyty/wątki | brak trendu wzrostu po rozgrzewce | Phase 01+ |
 
+## 3a. Budżety stanów aplikacji (Task 007 — PROPOZYCJE)
+
+Wynika z [REQ-PERF-01…05](REQUIREMENTS.md#s-wydajność-produktowa-perf). **Wszystkie wartości to propozycje/cele badawcze; żadna nie została osiągnięta ani zmierzona na właściwej aplikacji** (aplikacja nie istnieje; PoC są syntetyczne). Dla każdego stanu zapisano **co mierzymy**; progi liczbowe zapisano tylko tam, gdzie padły (właściciel/koordynator), pozostałe zostaną zaproponowane po pomiarach.
+
+| Stan | Mierzone (wszystkie procesy aplikacji) | Propozycja / cel badawczy | Faza weryfikacji |
+|---|---|---|---|
+| Bezczynność (okno otwarte, brak operacji) | CPU, RAM (private), uchwyty, wątki, GPU, wybudzenia | CPU < 1% całkowitej mocy maszyny; reszta po pomiarze | 01 (P01-H), 08 |
+| Tryb zasobnika (tray) | CPU, RAM, brak renderowania UI | RAM bez nagrywania < 100 MB; brak renderowania ukrytego UI | 08 |
+| Nagrywanie wyłączone (REQ-MOD-02) | procesy, uchwyty, VRAM, GPU engines | brak capture/enkodera/audio capture; zero zasobów modułu | 06, 08 |
+| Instant Replay | CPU, RAM/dysk bufora, Video Encode, wpływ na FPS gry | wg wcześniejszych propozycji §3 (do potwierdzenia) | 07, 08 |
+| Aktywne nagrywanie | CPU, RAM, VRAM, 3D/Copy/Video Encode, 1% low gry, rozmiar | wg §3 (do potwierdzenia); CPU łączne < 10% (próg PoC P01-D, zmierzony tylko syntetycznie) | 06, 08 |
+| Przeglądanie biblioteki | czas klatki UI, opóźnienie reakcji, RAM/VRAM cache, I/O | płynność przy dziesiątkach tysięcy wpisów (cel badawczy), UI 60 FPS | 01 (P01-H), 02, 08 |
+| Odtwarzanie | CPU, RAM, VRAM, Video Decode, czas prezentacji klatki, utrata klatek | 1080p60 płynnie; pierwsza klatka ≤ 1 s, P95 dokładnego seek < 250 ms (cele PoC P01-G, [raport](phases/PHASE_01_P01_G_PLAYBACK.md)) | 01-G, 03 |
+| Edycja | CPU/RAM, opóźnienie podglądu, seek między fragmentami | do zdefiniowania po P01-G | 04 |
+| Eksport | CPU/GPU, przepustowość, precyzja limitu rozmiaru, zasoby po zakończeniu | do zdefiniowania; limit rozmiaru weryfikowany na pliku | 05 |
+
+Testy wielogodzinne **8–24 h** i brak niekontrolowanego wzrostu zasobów są warunkami przed wydaniem (Phase 08).
+
 ## 4. Narzędzia pomiarowe
 
 | Narzędzie | Do czego | Status lokalny |
@@ -224,3 +242,43 @@ Zastrzeżenia: jedno urządzenie, własne okno (nie gra), n = 1 na scenariusz, p
 | A04R3 (90 s animacja – 120 s statyk – 90 s animacja, 720p60, CFR 60) | **PASS**: 0 z 18 000 pominiętych slotów, statyk 7 140/7 140 slotów z poprawnym id, PTS i oś czasu dokładne, brak fałszywej utraty źródła, prywatna pamięć workera −0,14 MiB, opóźnienie ticku p95 1,72 ms |
 | H10R (profil Standard, 3 × 180 s) | **PASS**: p95 całkowitego kosztu próbki 0,30–0,32 ms (< 5), CPU 0–0,009% (< 1%), working set 5,5 MiB (< 20), błąd interwału p95 0,375 ms (< 20), 0 spóźnionych ticków |
 
+### 7.7. Task 006, część B — P01-D: sprzętowe kodowanie (2026-12-01; zamrożony build, manifesty `manifest-b*.json`; własne okno/generator syntetyczny; Windows 11; RTX 3060 Laptop + AMD iGPU; n = 1 na konfigurację)
+
+Pełne tabele, definicje i zastrzeżenia: [raport P01-D](phases/PHASE_01_P01_D_HARDWARE_ENCODING.md). Skrót wyników:
+
+| Wskaźnik | NVIDIA (NVENC, MF) | AMD (VCN, MF) |
+|---|---|---|
+| D04, 60 s, 1080p60 VBR 20/30: klatki zaakceptowane/zaoferowane; pominięte sloty | 3587/3589; 0 | 3365/3365; **236 (6,6%) — FAIL** |
+| Opóźnienie submit→pakiet p50 / p95 (D04) | 10,5 / 15,5 ms | 16,2 / 32,1 ms |
+| V4: silnik kodowania (średnia, baseline 0%) | `VideoEncode` 21,998% | `Video Codec 0` 16,888% |
+| D11, 10 min: CPU worker+supervisor+harness | **0,049% mocy maszyny** (próg 10%) | nie mierzono |
+| D11: klatki 35 935/35 966, pominięte sloty 23, max w locie 1, pamięć +3,09 MiB (STABLE), uchwyty STABLE | PASS | — |
+| Koszt CPU `ProcessInput` p95 / konwersja p95 (D04) | 0,91 / 0,09 ms | 0,47 / 0,28 ms |
+| Macierz 240 s (DYNAMIC, 20 Mb/s): średni bitrate VBR / CBR | 19,94 / 20,05 Mb/s | 20,01 / 20,00 Mb/s |
+| Rozmiar DYNAMIC CQP 23 (240 s) | 1,80 GB (60,0 Mb/s) | 2,92 GB (97,4 Mb/s) |
+| Rozmiar SIMPLE CBR 20 (240 s) | 24,7 MB (0,82 Mb/s) | 600 MB (dopełnia do 20,0 Mb/s) |
+
+Czas GPU konwersji i HEVC przez worker: **NOT MEASURED / NOT RUN**. Szybkości kodowania w macierzy nie są wynikami wydajności (tory równoległe, wspólne zasoby).
+
+## 8. Przyszłe benchmarki (Task 007)
+
+Plan, **nie wyniki**. Obowiązują zasady z §1 (identyfikowalność, manifest, brak wymyślonych liczb).
+
+**Biblioteka (REQ-SCL-07):** korpus syntetyczny o rozmiarach **100, 1000, 5000, 10 000, 50 000** wpisów; mierzone: czas otwarcia biblioteki, przewijanie (czas klatki UI, p95/p99), wyszukiwanie, filtrowanie (wiele filtrów), opóźnienie reakcji na wejście, pamięć (RAM/VRAM, trend), zachowanie w długim przeglądaniu (≥ 30 min), zachowanie przy zmianie jednego pliku (brak pełnego odświeżenia). Cele badawcze: UI 60 FPS i 50 000 wpisów — **niezmierzone**.
+
+**MomentForge vs SteelSeries GG (REQ-PERF-05):** ten sam komputer, ta sama gra i scena, porównywalne ustawienia i jakość obrazu (zmierzona metryką, nie deklarowana), na zmianę uruchamiane (nie jednocześnie). Mierzone **wszystkie procesy obu aplikacji** (drzewa procesów, nie tylko okno główne): CPU, RAM (private bytes), VRAM, osobne silniki GPU (3D, Copy, Video Encode/Decode), I/O dysku, średni FPS gry, **1% low**, stabilność (utrata klatek, błędy), rozmiary filmów, płynność biblioteki dla tej samej kolekcji. Wymaga **osobnej zgody właściciela** (uruchomienie gry/GG, przechwytywanie). Do czasu istnienia aplikacji MomentForge zadanie jest tylko zaplanowane.
+
+### 7.8. Task 007, część B — domknięcie P01-D (2026-12-01; zamrożony build `task007-partB-1`, `manifest-c.json`; n = 1 na konfigurację)
+
+Szczegóły: [raport P01-D §15](phases/PHASE_01_P01_D_HARDWARE_ENCODING.md#15-task-007--ograniczone-domknięcie-p01-d-2026-12-01).
+
+| Wskaźnik (D04, 60 s, 1080p60 VBR 20/30) | NVIDIA | AMD (tryb niskich opóźnień wyłączony — domyślnie) |
+|---|---|---|
+| Klatki zaakceptowane / zaoferowane | 3587 / 3590 (3 odrzucone, 0,083%) | 3599 / 3599 |
+| Pominięte sloty | 0 z 3590 | 2 z 3601 (0,056%) — Task 006: 236 (6,55%) |
+| Opóźnienie submit→pakiet p50 / p95 | 10,3 / 15,1 ms | 32,0 / 49,0 ms |
+| V4 (silnik kodowania, baseline 0%) | `VideoEncode` 21,995% | `Video Codec 0` 17,73% |
+| Max klatek w locie | 1 | 4 |
+| CPU workera (% maszyny) | 0,054% | 0,100% |
+
+D16 (20 s): AMD→AMD z wymuszonym trybem niskich opóźnień 5,58% pominiętych slotów (`ProcessOutput` średnio 16,0 ms w wątku przechwytywania); domyślnie 0,167% (2 z 1200), warianty z oczekiwaniem submit 0/8 ms 0,083%. D17: twardy limit — pliki 3 992 962 / 1 493 639 / 3 986 148 B przy limitach 4 000 000 / 1 500 000 / 4 000 000 B. D18: MP4 w stałych 60 fps 9,000 s vs oś slotów 9,983 s. **Nie zmierzono:** czas GPU konwersji; test 10 min na tym buildzie.

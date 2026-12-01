@@ -53,6 +53,7 @@ fn main() {
         log_file: PathBuf::from(log),
         close_after_s: arg(&args, "--close-after-s").and_then(|v| v.parse().ok()),
         borderless_on_monitor: arg(&args, "--borderless-monitor"),
+        scene: arg(&args, "--scene").and_then(|v| capture_poc::scene::Scene::parse(&v)),
         phases: arg(&args, "--phases")
             .map(|v| {
                 v.split(',')

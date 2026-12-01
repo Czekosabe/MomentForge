@@ -4,6 +4,24 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-01 — Task 007, część A+B — wymagania właściciela i ograniczone domknięcie P01-D
+**Dodano**
+- `docs/FEATURE_BACKLOG.md` (wymagania właściciela [W], propozycje koordynatora [K], do decyzji [D], eksperymenty [E], zatwierdzone [Z]; tabela śledzenia), REQUIREMENTS sekcje K–T (REQ-MOD, LIB-10…23, SCL, PLY-07…10, EDT-08…13, SAV, SAF, STO, AUD-09…12, PERF, RES), PROJECT_VISION §7, ARCHITECTURE §11, PERFORMANCE §3a i §8, TESTING §6f, QUALITY_GATES §8; D-036, D-037, D-038.
+- Kod P01-D: `SizeGate` (twardy limit zapisu), wybór `LowLatencyMode` per dostawca (`default_low_latency`), pomiar etapów pętli i enkodera (`loop_stage_ms`, `stage_ms`), haki `--skip-every`, `--enc-submit-wait-ms`, `--enc-low-latency`.
+- `scripts/check-ps-scripts.ps1` + bramka **Q-19**, `scripts/test-p01d-parallel.ps1`, `run-p01d.ps1` generacji 2 (D16–D18, sprzątanie po PID, katalog i dziennik na przebieg), 16 nowych negatywnych testów bramek (N53–N68; razem 74).
+**Wyniki (zamrożony build, manifest generacji 2, ok. 14 min pomiarów):** D01, D02, D14, D15, D16, D17, D18, D04 (oba GPU), D06, test równoległy — PASS; **przyczyna pominiętych slotów AMD→AMD zmierzona i naprawiona** (D04 AMD 60 s: 0,056% zamiast 6,55%); AMD→AMD pozostaje niekwalifikowane do automatycznego wyboru. Historyczne FAIL zachowane.
+**Zmieniono:** ADR 0009 → Accepted jako ścieżka badawcza; KNOWN_ISSUES L-32, L-33, nowe L-35, L-36.
+**Brak zmian:** `Cargo.lock`, zależności zewnętrzne, `unsafe` (17 plików / 192 miejsca), logo.
+
+### 2026-12-01 — Task 006, część B — P01-D: sprzętowe kodowanie wideo (PoC; kod niezacommitowany)
+**Dodano**
+- `poc/capture-poc`: `mfenc.rs` (asynchroniczny sprzętowy MFT, ICodecAPI z odczytem zastosowanych wartości), `nv12.rs` (BGRA→NV12 na GPU, D3D11 Video Processor), `scene.rs` (deterministyczne sceny SIMPLE/DYNAMIC na GPU), `encode_pipeline.rs` (pierścień NV12, limity, drain, plik boczny PTS), `probe.rs` (wersje NVENC/AMF bez SDK), `build.rs`; binaria `mf-encode`, `mf-encode-dgpu`, `mf-worker-dgpu`; integracja w `wgc.rs`/`worker.rs` (`--encode/--rc/--gop/--enc-*`), `source.rs` (`--scene`), `texpool.rs` (bind RENDER_TARGET); features `windows`: Media Foundation, Direct3D10, Fxc, Variant/Ole (bez nowych pakietów).
+- `scripts/run-p01d.ps1` (D01–D15, kryteria w nagłówku), `scripts/run-p01d-supplement.ps1` (jakość PSNR/SSIM), `scripts/measure-manifest-ext.ps1` (manifest rozszerzony: sterowniki, biblioteki, moduły, narzędzia, LUID-y); Q-17 obejmuje nowe procesy.
+- ADR 0009 (Proposed), D-033, D-034; L-31…L-34; wpisy w `UNSAFE_INVENTORY.md`, `DEPENDENCIES.md`, `RESEARCH.md`, `QUALITY_GATES.md` §7, `TESTING.md` §6e, `PERFORMANCE.md` §7.7; raport [PHASE_01_P01_D_HARDWARE_ENCODING.md](docs/phases/PHASE_01_P01_D_HARDWARE_ENCODING.md).
+**Wyniki (ok. 77 min pomiarów ścianowo; zamrożony build; manifesty podstawowy i rozszerzony PASS przed i po):** PASS — D01, D02, D03, D05, D06 (V4: NVIDIA `VideoEncode` 22,0%, AMD `Video Codec 0` 16,9%), D11 (10 min, CPU łączne 0,049% maszyny), D12, D13, D14, D15; **FAIL — D04** (AMD→AMD: 236 pominiętych slotów, 6,6%), **D07–D10 formalnie** (usterka skryptu: nadpisana zmienna; dane rozmiarów poprawne; PSNR/SSIM uzupełnione pomiarem próbek 30 s: 14/14 PASS). Nie zmierzono: czas GPU konwersji, HEVC przez worker, VMAF.
+**Zmieniono:** `UNSAFE_INVENTORY` (po P01-D: 17 plików z unsafe/FFI, 192 miejsca; wcześniej 10 plików, 137 miejsc), `quality.ps1` (Q-17).
+**Brak zmian:** `Cargo.lock`, logo, historia Git (brak commita w tej części).
+
 ### 2026-12-01 — Task 006, część A — formalne domknięcie capture (A04R3, H10R)
 **Dodano**
 - `phases::SkipPolicy::A04R3` (≤ 0,1% pominiętych slotów, ≤ 2 kolejne, dryf osi wyjściowej ≤ 1 ms; wiek klatki tylko raportowany), `mf-capture a04r2 --policy a04r3`, scenariusze `A04R3` i `H10R` w `scripts/run-task005.ps1`, `scripts/harness-profiles.ps1` (profile Standard/Gpu/Diagnostic jako zapisane konfiguracje istniejących opcji), D-031…D-033.

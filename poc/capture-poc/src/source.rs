@@ -74,6 +74,8 @@ pub struct SourceConfig {
     /// Optional timeline of phases (animate?, seconds): while a phase is not animating nothing is presented (the window keeps
     /// its last frame, like a static application). Empty = the mode decides.
     pub phases: Vec<(bool, f64)>,
+    /// Deterministic scene drawn instead of the flat colour (Task 006, P01-D); the id strip is still painted on top.
+    pub scene: Option<crate::scene::Scene>,
 }
 
 /// What the source did.
@@ -300,6 +302,12 @@ pub fn run(cfg: &SourceConfig) -> Result<SourceSummary, String> {
         unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None) }
             .map_err(|e| format!("swap chain: {e}"))?;
 
+    let scene_renderer = match cfg.scene {
+        Some(_) => {
+            Some(crate::scene::SceneRenderer::new(&device).map_err(|e| format!("scene: {e}"))?)
+        }
+        None => None,
+    };
     let freq = qpc_freq();
     let period_qpc = (freq as f64 / f64::from(cfg.fps.max(1))) as i64;
     let max_log = (f64::from(cfg.fps) * cfg.duration_s) as usize + 2000;
@@ -421,7 +429,19 @@ pub fn run(cfg: &SourceConfig) -> Result<SourceSummary, String> {
             // SAFETY: valid context, view and texture; the strip buffer holds STRIP_H rows of STRIP_W*4 bytes; when the
             // window is narrower than the strip the box is clipped but the row pitch stays that of the source buffer.
             unsafe {
-                ctx.ClearRenderTargetView(view, &[r, g, b, 1.0]);
+                match (cfg.scene, scene_renderer.as_ref()) {
+                    (Some(sc), Some(rd)) => {
+                        rd.render(
+                            &ctx,
+                            view,
+                            w,
+                            h,
+                            sc,
+                            crate::scene::scene_time(sc, u64::from(frame_id), f64::from(cfg.fps)),
+                        );
+                    }
+                    _ => ctx.ClearRenderTargetView(view, &[r, g, b, 1.0]),
+                }
                 ctx.UpdateSubresource(
                     &back,
                     0,

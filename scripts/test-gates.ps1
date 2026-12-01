@@ -280,6 +280,56 @@ $q18 = {
 Test-Case 'N51' 'Q-18 positive control: manifest matches the files' 'Q-18' 'PASS' 0 { param($c) & $q18 $c $false } @('-Mode', 'measure', '-Only', 'Q-18', '-ManifestPath', 'm.json')
 Test-Case 'N52' 'Q-18: a source changed after the manifest was written' 'Q-18' 'FAIL' 1 { param($c) & $q18 $c $true } @('-Mode', 'measure', '-Only', 'Q-18', '-ManifestPath', 'm.json')
 
+# ---------- Task 007: extension manifest (P01-D) and static script checks ----------
+function Test-Script([string]$id, [string]$what, [string]$checkLabel, [int]$expectExit, [scriptblock]$body) {
+    try { $o = & $body 2>&1 | Out-String; $c = $LASTEXITCODE } catch { $o = "EXCEPTION $($_.Exception.Message)"; $c = -1 }
+    $ok = ($c -eq $expectExit)
+    $rows.Add([pscustomobject]@{ id = $id; defect = $what; check = $checkLabel; expected = "exit $expectExit"; observed = "exit $c"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $what, $c, $expectExit)
+    if (-not $ok) { Write-Host ($o -split "`r?`n" | Select-Object -Last 8 | Out-String) }
+}
+$extScript = Join-Path $Root 'scripts/measure-manifest-ext.ps1'
+$chkScript = Join-Path $Root 'scripts/check-ps-scripts.ps1'
+$tx = Join-Path $work '_task007'; New-Item -ItemType Directory -Force -Path $tx | Out-Null
+$extOk = (Test-Path -LiteralPath (Join-Path $Root 'target/release/mf-encode.exe')) -and (Test-Path -LiteralPath (Join-Path $Root 'target/release/mf-encode-dgpu.exe')) -and (Test-Path -LiteralPath (Join-Path $Root 'target/release/mf-capture.exe'))
+Test-Script 'N53' 'ext manifest: file missing is BLOCKED (exit 2), not a pass' 'manifest-ext' 2 { & pwsh -NoProfile -File $extScript -Action Verify -Path (Join-Path $tx 'does-not-exist.json') }
+Set-Content -LiteralPath (Join-Path $tx 'bad.json') -Value '{ not json' -Encoding utf8
+Test-Script 'N54' 'ext manifest: unreadable file is BLOCKED (exit 2)' 'manifest-ext' 2 { & pwsh -NoProfile -File $extScript -Action Verify -Path (Join-Path $tx 'bad.json') }
+Set-Content -LiteralPath (Join-Path $tx 'empty.json') -Value '{"keys":[]}' -Encoding utf8
+Test-Script 'N55' 'ext manifest: a manifest without any recorded fact is incomplete (exit 2)' 'manifest-ext' 2 { & pwsh -NoProfile -File $extScript -Action Verify -Path (Join-Path $tx 'empty.json') }
+if ($extOk) {
+    $extGood = Join-Path $tx 'ext-good.json'
+    Test-Script 'N56' 'ext manifest positive control: Create then Verify on unchanged system -> exit 0' 'manifest-ext' 0 { & pwsh -NoProfile -File $extScript -Action Create -Path $extGood | Out-Null; & pwsh -NoProfile -File $extScript -Action Verify -Path $extGood }
+    $mutateExt = {
+        param([string]$prefix, [string]$name)
+        $j = Get-Content -LiteralPath $extGood -Raw | ConvertFrom-Json
+        $keys = @($j.keys); $i = 0; for (; $i -lt $keys.Count; $i++) { if ($keys[$i].StartsWith($prefix)) { break } }
+        $keys[$i] = $keys[$i] + 'X'; $j.keys = $keys
+        $f = Join-Path $tx $name; $j | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $f -Encoding utf8; $f
+    }
+    $fDriver = & $mutateExt 'driver:' 'ext-driver.json'; $fAdapter = & $mutateExt 'adapter:' 'ext-adapter.json'; $fLib = & $mutateExt 'lib:' 'ext-lib.json'; $fMod = & $mutateExt 'nvmod:' 'ext-mod.json'
+    Test-Script 'N57' 'ext manifest: GPU driver version changed after the measurement -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fDriver }
+    Test-Script 'N58' 'ext manifest: adapter LUID/identity changed (reboot or other GPU) -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fAdapter }
+    Test-Script 'N59' 'ext manifest: vendor library hash changed -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fLib }
+    Test-Script 'N60' 'ext manifest: loaded encoder module hash changed -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fMod }
+} else { $rows.Add([pscustomobject]@{ id = 'N56'; defect = 'ext manifest positive/mutation cases'; check = 'manifest-ext'; expected = 'run'; observed = 'NOT RUN: release binaries missing'; result = 'NOT RUN' }); Write-Host '[N56] NOT RUN release binaries missing' }
+function New-PsFixture([string]$name, [string]$text) { $f = Join-Path $tx $name; Set-Content -LiteralPath $f -Value $text -Encoding utf8; $f }
+$fClean = New-PsFixture 'clean.ps1' "function Get-MfOne([string]`$Alpha) { `$Alpha }`nGet-MfOne -Alpha 1`n"
+$fCase = New-PsFixture 'case.ps1' "`$p = 1`n`$P = 2`n"
+$fKill1 = New-PsFixture 'kill1.ps1' "Get-Process -Name foo -ErrorAction SilentlyContinue | Stop-Process -Force`n"
+$fKill2 = New-PsFixture 'kill2.ps1' "Stop-Process -Name foo -Force`n"
+$fUndef = New-PsFixture 'undef.ps1' "Get-MfMissing 1`n"
+$fParam = New-PsFixture 'param.ps1' "function Get-MfOne([string]`$Alpha) { `$Alpha }`nGet-MfOne -Beta 1`n"
+$fBroken = New-PsFixture 'broken.ps1' "function ( {`n"
+Test-Script 'N61' 'script check positive control: a clean script passes (exit 0)' 'check-ps-scripts' 0 { & pwsh -NoProfile -File $chkScript -Path $fClean }
+Test-Script 'N62' 'script check: variables differing only by case ($p / $P) are a finding (exit 1)' 'check-ps-scripts' 1 { & pwsh -NoProfile -File $chkScript -Path $fCase }
+Test-Script 'N63' 'script check: Get-Process -Name ... | Stop-Process (kill by name) is a finding (exit 1)' 'check-ps-scripts' 1 { & pwsh -NoProfile -File $chkScript -Path $fKill1 }
+Test-Script 'N64' 'script check: Stop-Process -Name (kill by name) is a finding (exit 1)' 'check-ps-scripts' 1 { & pwsh -NoProfile -File $chkScript -Path $fKill2 }
+Test-Script 'N65' 'script check: call of an undefined project function is a finding (exit 1)' 'check-ps-scripts' 1 { & pwsh -NoProfile -File $chkScript -Path $fUndef }
+Test-Script 'N66' 'script check: named parameter that the project function does not have is a finding (exit 1)' 'check-ps-scripts' 1 { & pwsh -NoProfile -File $chkScript -Path $fParam }
+Test-Script 'N67' 'script check: a script that does not parse is BLOCKED (exit 2), not a pass' 'check-ps-scripts' 2 { & pwsh -NoProfile -File $chkScript -Path $fBroken }
+Test-Script 'N68' 'script check: historical (frozen) scripts may keep R4 only as a NOTE when explicitly allowed (exit 0)' 'check-ps-scripts' 0 { & pwsh -NoProfile -File $chkScript -Path $fKill1 -AllowRules R4 }
+
 # ---------- report ----------
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutJson) | Out-Null

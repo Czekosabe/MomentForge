@@ -67,6 +67,9 @@ Konkretne reguły, bez nowego systemu zabezpieczeń:
 6. **Nigdy** nie usuwaj istniejących plików użytkownika ani plików śledzonych przez Git; brak `Remove-Item` na ścieżkach z repozytorium poza katalogiem tymczasowym zadania.
 7. **Kopia bezpieczeństwa nie jest zgodą** na operację destrukcyjną: najpierw sprawdź, co zostanie usunięte (`Get-ChildItem` na dokładnie tej ścieżce), dopiero potem usuwaj.
 
+- **Nazwy zmiennych** (po P01-D): PowerShell nie rozróżnia wielkości liter — `$p` i `$P`, `$v` i `$V` to **ta sama** zmienna; w jednym zakresie nie używaj nazw różniących się tylko wielkością liter (macierz D07–D09 straciła parametry przez `foreach ($p …)` nadpisujące `$P`).
+- **Sprzątanie procesów:** skrypt, który może działać równolegle z innym torem pomiarowym, kończy wyłącznie **własne** procesy (po PID); nigdy `Get-Process -Name mf-* | Stop-Process`.
+
 ### 4b. Identyfikowalność pomiarów (po Task 004: wynik pomiaru nie dał się przypisać do źródeł i binariów)
 
 1. Kolejność końcowych pomiarów: zakończ implementację → `cargo fmt` → `quality.ps1 -Mode full -Strict` + testy negatywne → **zamroź** kod i konfigurację → build release → **manifest** (`scripts/measure-manifest.ps1 -Action Create`) → pomiary → **weryfikacja manifestu po pomiarach** (`-Action Verify`, w trybie `measure` kontrola Q-18).

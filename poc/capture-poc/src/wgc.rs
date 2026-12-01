@@ -120,6 +120,8 @@ pub struct WgcConfig {
     /// Test-only fault (Task 005, "worker does not respond"): the capture loop stops iterating, ignoring cancellation,
     /// this many milliseconds after the capture started. Never set in normal operation.
     pub test_hang_after_ms: Option<u64>,
+    /// Hardware encoding of the scheduler output (Task 006, P01-D); requires the scheduler. `None` = capture only.
+    pub encode: Option<crate::encode_pipeline::EncodeSpec>,
 }
 
 impl WgcConfig {
@@ -145,6 +147,7 @@ impl WgcConfig {
             slot_log: None,
             progress: None,
             test_hang_after_ms: None,
+            encode: None,
         }
     }
 }
@@ -726,6 +729,24 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
         return Ok(early_report(cfg, "start"));
     }
 
+    // hardware encoder (no software fallback: a failure here ends the session before the capture starts)
+    let mut encoder = match cfg.encode.clone() {
+        Some(mut spec) => {
+            if sched.is_none() {
+                return Err("encoding requires the frame scheduler (--sched-fps)".into());
+            }
+            spec.vendor_id = adesc.VendorId;
+            spec.luid = Some((adesc.AdapterLuid.HighPart, adesc.AdapterLuid.LowPart));
+            Some(crate::encode_pipeline::EncodePipeline::new(
+                spec,
+                &device,
+                &ctx,
+                (size.Width.max(0) as u32, size.Height.max(0) as u32),
+            )?)
+        }
+        None => None,
+    };
+
     let t0 = Instant::now();
     session
         .StartCapture()
@@ -745,6 +766,12 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
     let mut ids_selected = IdTracker::default();
     let mut slot_age = Hist::millis();
     let mut tick_late = Hist::millis();
+    // per-iteration stage costs (Task 007, AMD diagnosis): wait for a frame / frame handling / encoder poll / scheduler tick + encode
+    let mut st_recv = Hist::millis();
+    let mut st_poll = Hist::millis();
+    let mut st_tick = Hist::millis();
+    let mut st_busy = Hist::millis();
+    let (mut long_total, mut long_handle, mut long_poll, mut long_tick) = (0u64, 0u64, 0u64, 0u64);
     let mut prev_arr: Option<i64> = None;
     let mut prev_sys: Option<i64> = None;
     let mut last_pts: Option<u64> = None;
@@ -822,7 +849,11 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
             Some(dl) => Duration::from_secs_f64((ms(dl - qpc()) / 1000.0).clamp(0.0, 0.02)),
             None => Duration::from_millis(if cfg.sta { 20 } else { 50 }),
         };
-        match rx.recv_timeout(wait) {
+        let mut seg_handle = 0.0f64;
+        let r0 = Instant::now();
+        let recv_res = rx.recv_timeout(wait);
+        st_recv.add(r0.elapsed().as_secs_f64() * 1e3);
+        match recv_res {
             Ok(it) => {
                 let h0 = Instant::now();
                 first_frame_ms.get_or_insert(t0.elapsed().as_secs_f64() * 1000.0);
@@ -941,12 +972,20 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
                 let _ = it.frame.Close();
                 live.fetch_sub(1, Ordering::Relaxed);
                 handle_ms.add(h0.elapsed().as_secs_f64() * 1e3);
+                seg_handle = h0.elapsed().as_secs_f64() * 1e3;
             }
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
         if let Some(t) = copy_timer.as_mut() {
             t.poll(&ctx);
         }
+        let p0 = Instant::now();
+        if let Some(e) = encoder.as_mut() {
+            e.poll();
+        }
+        let seg_poll = p0.elapsed().as_secs_f64() * 1e3;
+        st_poll.add(seg_poll);
+        let tick0 = Instant::now();
         if let Some(s) = sched.as_mut() {
             let now = qpc();
             for out in s.tick(now) {
@@ -961,6 +1000,9 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
                             tick_late.add(ms(now - st));
                         }
                         ids_selected.record(sel.frame.id);
+                        if let Some(e) = encoder.as_mut() {
+                            e.on_frame(sel.frame.texture(), sel.pts_ns, sel.size);
+                        }
                         slot_log.line(&format!(
                             "F,{},{},{},{},{},{}",
                             sel.slot,
@@ -989,9 +1031,26 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
                 }
             }
         }
+        let seg_tick = tick0.elapsed().as_secs_f64() * 1e3;
+        st_tick.add(seg_tick);
+        let busy = seg_handle + seg_poll + seg_tick;
+        st_busy.add(busy);
+        if busy > 8.0 {
+            long_total += 1;
+            if seg_handle >= seg_poll && seg_handle >= seg_tick {
+                long_handle += 1;
+            } else if seg_poll >= seg_tick {
+                long_poll += 1;
+            } else {
+                long_tick += 1;
+            }
+        }
     }
     let stop_qpc = qpc();
     let shutdown_t0 = Instant::now();
+    if let Some(e) = encoder.as_mut() {
+        e.finish(); // drain: every accepted frame yields its packet before the resources are released
+    }
 
     // controlled stop: end the scheduler, then release callbacks/session/pool exactly once, then drain the queue
     if let Some(s) = sched.as_mut() {
@@ -1191,6 +1250,9 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
             ]),
         ),
     ];
+    if let Some(e) = encoder.as_ref() {
+        fields.push(("encoder".into(), e.report()));
+    }
     if let Some(sj) = sched_json {
         fields.push(("scheduler".into(), sj));
         fields.push((
@@ -1200,6 +1262,29 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
                 ("max_skipped_run_slots", Json::UInt(max_skip_run)),
                 ("frame_age_at_slot_start_ms", slot_age.to_json()),
                 ("tick_lateness_ms", tick_late.to_json()),
+                (
+                    "loop_stage_ms",
+                    Json::obj([
+                        ("wait_for_frame_or_deadline", st_recv.to_json()),
+                        ("frame_handling_copy_and_push", handle_ms.to_json()),
+                        ("encoder_poll", st_poll.to_json()),
+                        ("scheduler_tick_and_encode", st_tick.to_json()),
+                        ("busy_total_per_iteration", st_busy.to_json()),
+                        ("iterations_busy_over_8ms", Json::UInt(long_total)),
+                        (
+                            "long_iterations_dominated_by_frame_handling",
+                            Json::UInt(long_handle),
+                        ),
+                        (
+                            "long_iterations_dominated_by_encoder_poll",
+                            Json::UInt(long_poll),
+                        ),
+                        (
+                            "long_iterations_dominated_by_scheduler_tick_and_encode",
+                            Json::UInt(long_tick),
+                        ),
+                    ]),
+                ),
                 ("selected_ids", ids_selected.to_json()),
                 ("pool_exhausted_frames", Json::UInt(pool_exhausted_frames)),
             ]),

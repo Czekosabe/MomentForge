@@ -126,3 +126,26 @@ Wyłączanie/pomijanie testów lub kontroli, `#[ignore]` bez uzasadnienia i wpis
 - Testy negatywne manifestu i Q-18: **N39–N52** w `scripts/test-gates.ps1` (zmiana binarium/źródła/dodanie pliku/`Cargo.lock`/skryptu z kryteriami/konfiguracji toolchaina/usunięcie binarium → exit 1; brak wymaganego binarium przy tworzeniu, niepełny lub nieczytelny manifest → exit 2; zmiana wyłącznie Markdowna → PASS; Q-18 bez manifestu → `BLOCKED`; po zmianie źródła → `FAIL`).
 - **Zasada commita (korekta Task 005):** commit wymaga zgody właściciela **i** spełnienia warunków tej zgody (np. zaliczone bramki). `9bc7493` (Task 004) powstał przy niezaliczonych kryteriach (A04R, A07R `same-item`, A11R, AR-03, AR-08) — jest **lokalnym checkpointem nieukończonej pracy, nie zweryfikowanym baseline'em**; historia nie jest przepisywana.
 - **Task 006 (część A):** kryteria **A04R3** i **H10R** (zatwierdzone przez koordynatora, D-031) są zapisane w nagłówku `scripts/run-task005.ps1` i w `poc/capture-poc/src/phases.rs` (`SkipPolicy::A04R3`); profile harnessu: `scripts/harness-profiles.ps1` (D-032). Historyczne A04R2/H10 nie są zmieniane.
+
+## 7. Task 006 — P01-D: orkiestrator, manifest rozszerzony, kontrola procesów
+
+- **Orkiestrator P01-D:** `scripts/run-p01d.ps1` (scenariusze D01–D15). Kryteria są zarejestrowane w **nagłówku skryptu przed pomiarami**; skrypt jest haszowany w manifeście, więc zmiana kryteriów po pomiarze powoduje FAIL kontroli manifestu. Kod wyjścia: 0 = wszystkie wykonane scenariusze PASS, 1 = co najmniej jeden FAIL lub niezgodny manifest po pomiarze, 2 = nic nie wykonano / niezgodny manifest przed pomiarem. Scenariusz niewykonany nie ma statusu PASS.
+- **Manifest rozszerzony:** `scripts/measure-manifest-ext.ps1` (`Create`/`Verify`) zapisuje sterowniki GPU (wersja, data), adaptery i LUID-y bieżącego uruchomienia, wersje i hashe bibliotek producentów (`nvEncodeAPI64.dll`, `amfrt64.dll`), hashe modułów enkodera **faktycznie załadowanych** przez procesy kodujące (NVIDIA: `mf-encode-dgpu`, AMD: `mf-encode`), wersje i hashe `ffmpeg`/`ffprobe`, stwierdzenie „brak SDK”. Kody wyjścia: 0 identyczny, 1 różnice, 2 nieczytelny/niepełny. Orkiestrator weryfikuje manifest podstawowy i rozszerzony **przed** i **po** pomiarach. Ustawienia enkodera (odczytane ze sterownika), konfiguracje źródeł, parametry nagrań i hashe plików wynikowych zapisuje plik wyników scenariuszy.
+- **Q-17** (brak procesów pozostałych po testach) obejmuje także `mf-worker-dgpu`, `mf-encode`, `mf-encode-dgpu`.
+- **Q-11** (unsafe/FFI): wpisy P01-D w [UNSAFE_INVENTORY](UNSAFE_INVENTORY.md); eksportowane statyki GPU-preference mają komentarze `SAFETY`.
+- Kontrole manifestu rozszerzonego sprawdzono ręcznie przypadkami negatywnymi (zmieniony fakt → exit 1; puste klucze → exit 2; brak pliku → exit 2) — wynik w [raporcie P01-D](phases/PHASE_01_P01_D_HARDWARE_ENCODING.md).
+
+## 8. Bramki wynikające z wymagań produktowych (Task 007)
+
+- **Cele badawcze ≠ osiągnięcia:** wartości oznaczone w [REQUIREMENTS](REQUIREMENTS.md) jako „cel badawczy”/[K] (np. REQ-PERF-04, REQ-SCL-08) **nie mogą** być wpisane do raportu jako PASS ani „osiągnięte” na podstawie syntetycznych PoC; wymagają pomiaru na właściwej aplikacji z manifestem.
+- **Zapis ≠ implementacja:** wymaganie ze statusem `ZAPISANE` w [FEATURE_BACKLOG](FEATURE_BACKLOG.md) nie jest dowodem żadnej funkcji; faza może zamknąć tylko wymagania, dla których istnieje test i wynik.
+- **Śledzenie:** każda faza aktualizuje status wymagań w FEATURE_BACKLOG §14 i macierz [TESTING §6/§6f](TESTING.md#6f-planowane-testy-i-benchmarki-wynikające-z-wymagań-task-007); wymaganie [W] nie może zostać usunięte ani osłabione bez zgody właściciela.
+- **Przyszłe bramki (Phase 02–08):** wyłączone nagrywanie nie uruchamia procesów/zasobów (REQ-MOD-02); oryginały niezmienione po każdej operacji biblioteki/edycji/eksportu (hash); limit rozmiaru eksportu weryfikowany na pliku (REQ-EXP-06); benchmark biblioteki dla rozmiarów 100…50 000; porównanie z GG tylko za zgodą i z manifestem obejmującym oba produkty.
+
+## 9. Task 007 — bramka Q-19 i kontrola przed kosztownym pomiarem
+
+- **Q-19** (`scripts/quality.ps1`, tryby quick/full): `scripts/check-ps-scripts.ps1` na wszystkich `scripts/*.ps1` — R1 kolizja nazw zmiennych różniących się wielkością liter, R2 niezdefiniowana funkcja projektu (`Verb-MfNoun`), R3 nieistniejący parametr wywołania, R4 sprzątanie po nazwie procesu (`Get-Process -Name … | Stop-Process`, `Stop-Process -Name`). Skrypty historyczne zamrożone manifestami (`run-task005`, `run-p01a`, `run-p01ar`, `run-p010-measurements`) są sprawdzane z `-AllowRules R4` (R4 jako NOTE). Negatywne testy: N61–N68.
+- **Kontrola wstępna:** `run-p01d.ps1` uruchamia checker przed jakimkolwiek pomiarem (znalezisko = exit 2, nic nie zmierzono).
+- **Manifest rozszerzony:** negatywne testy N53–N60 (brak pliku, nieczytelny, bez faktów, kontrola pozytywna, zmieniony sterownik / LUID / biblioteka / moduł).
+- **Niezależność przebiegów równoległych:** `scripts/test-p01d-parallel.ps1` (nie jest częścią `quality.ps1`; uruchamiany przed pomiarami równoległymi i po zmianach orkiestratora).
+- **Twardy limit zapisu** jest egzekwowany w kodzie (`SizeGate`) i sprawdzany scenariuszami D14/D17; **bramka kodu** `-Strict`: PASS=17, 172 testy.

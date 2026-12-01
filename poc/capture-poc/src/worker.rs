@@ -205,6 +205,37 @@ pub fn main(args: &[String]) -> i32 {
         return 64;
     }
 
+    // hardware encoding (P01-D): --encode h264|hevc --rc cqp:Q|vbr:MEAN:MAX|cbr:BPS [--gop N --enc-dir D --enc-label L --enc-max-bytes N]
+    if let Some(c) = arg(args, "--encode") {
+        let (Some(codec), Some(rc), Some(rate)) = (
+            crate::mfenc::Codec::parse(&c),
+            arg(args, "--rc").and_then(|v| crate::mfenc::RateControl::parse(&v)),
+            cfg.sched.map(|s| (s.rate.num, s.rate.den)),
+        ) else {
+            send(&WorkerMsg::Error(
+                "invalid --encode/--rc (or --sched-fps missing)".into(),
+            ));
+            return 64;
+        };
+        cfg.encode = Some(crate::encode_pipeline::EncodeSpec {
+            codec,
+            rc,
+            gop: num("--gop", 120.0) as u32,
+            dir: PathBuf::from(
+                arg(args, "--enc-dir").unwrap_or_else(|| "perf-results/task006/encode".into()),
+            ),
+            label: arg(args, "--enc-label").unwrap_or_else(|| "worker".into()),
+            fps: rate,
+            max_bytes: num("--enc-max-bytes", 3.0 * 1024.0 * 1024.0 * 1024.0) as u64,
+            vendor_id: 0,
+            luid: None,
+            submit_wait_ms: num("--enc-submit-wait-ms", 2.0) as u64,
+            low_latency: arg(args, "--enc-low-latency").map(|v| v != "0"),
+            test_vendor_override: arg(args, "--enc-test-vendor")
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
+            test_stall_ms: num("--enc-test-stall-ms", 0.0) as u64,
+        });
+    }
     let result = run(&cfg);
     finished.store(true, Ordering::SeqCst);
     match result {

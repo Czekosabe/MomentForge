@@ -123,3 +123,132 @@ Terminologia (obowiązuje w całym projekcie): **źródło** (source: urządzeni
 ## J. Śledzenie
 
 Mapowanie wymagań → fazy → testy będzie utrzymywane w [TESTING.md](TESTING.md#6-macierz-wymagań-i-testów) (w Phase 00 pusta macierz z planowanymi typami testów — bez implementacji).
+
+---
+
+## Dodatek Task 007 (2026-12-01): wymagania produktowe właściciela
+
+Źródło uzasadnień, priorytetów, zależności i stanu: [FEATURE_BACKLOG.md](FEATURE_BACKLOG.md) (tam też tabela śledzenia „pomysł → ID → dokument → faza → status”). **Znaczniki źródła w treści:** **[W]** wymaganie wynikające bezpośrednio z wypowiedzi właściciela · **[K]** propozycja koordynatora · **[D]** wymaga przyszłej decyzji · **[E]** rozwiązanie eksperymentalne (kandydat) · **[Z]** decyzja zatwierdzona. Zapis wymagania **nie oznacza implementacji**. Liczbowe „cele badawcze” to propozycje do zweryfikowania pomiarem, nie osiągnięcia.
+
+## K. Moduł nagrywania opcjonalny (MOD)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-MOD-01 | [W] Klipowanie i nagrywanie można całkowicie wyłączyć; biblioteka, odtwarzacz, edytor i eksport działają niezależnie od nagrywania | MUST | 02 → 06 |
+| REQ-MOD-02 | [W] Wyłączony moduł nie uruchamia capture workera, sesji przechwytywania, mikrofonu, loopbacku audio, enkodera ani bufora Instant Replay (weryfikowane brakiem procesów, uchwytów i zasobów GPU) | MUST | 06 |
+| REQ-MOD-03 | [W] Zasoby nagrywania są przydzielane na żądanie; wyłączenie funkcji rzeczywiście je zwalnia (mierzone) | MUST | 06/08 |
+| REQ-MOD-04 | [W] Tryb „tylko biblioteka i edytor” jest pełnoprawnym sposobem użycia | MUST | 02–05 |
+| NO-MOD-01 | Wyłączone nagrywanie nie jest tożsame z ukryciem przycisków | — | — |
+
+## L. Biblioteka — rozszerzenia (LIB-10…)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-LIB-10 | [W] Wiele folderów z różnych dysków; widok wszystkich nagrań oraz widoki poszczególnych folderów | MUST | 02 |
+| REQ-LIB-11 | [W] Pliki z folderów SteelSeries GG, OBS i innych aplikacji obsługiwane bez kopiowania, przenoszenia i ponownego kodowania | MUST | 02 |
+| REQ-LIB-12 | [W] Bezpieczna obsługa niedostępnych dysków i katalogów (wpis oznaczony jako niedostępny; metadane nie są tracone) | MUST | 02 |
+| REQ-LIB-13 | [W] Brak wielokrotnego indeksowania tego samego pliku przy nakładających się folderach | MUST | 02 |
+| REQ-LIB-14 | [W] Indeksowanie wyłącznie do odczytu; oryginalne pliki użytkownika nietknięte | MUST | 02 |
+| REQ-LIB-15 | [W] Wygodne otwieranie pojedynczych plików spoza biblioteki | SHOULD | 03 |
+| REQ-LIB-16 | [E]/[D] Magazyn metadanych: kandydat SQLite z indeksami, aktualizacją inkrementalną i ograniczonymi zasobowo skanami (decyzja po PoC) | SHOULD | 02 |
+| REQ-LIB-17 | [W] Sortowanie i filtrowanie po grze, dacie i rozmiarze pliku | MUST | 02 |
+| REQ-LIB-18 | [K] Dodatkowe pola sortowania/filtrowania: nazwa, folder źródłowy, długość, rozdzielczość, FPS, kodek, kontener, liczba ścieżek audio | SHOULD | 02 |
+| REQ-LIB-19 | [K] Tagi; ulubione; klipy edytowane i nieedytowane | SHOULD | 02/04 |
+| REQ-LIB-20 | [K] Wyszukiwanie tekstowe; łączenie wielu filtrów; sortowanie rosnące i malejące | SHOULD | 02 |
+| REQ-LIB-21 | [K] Ręczne przypisanie gry; zbiorcze przypisywanie tagów i gier | SHOULD | 02 |
+| REQ-LIB-22 | [K] Zapamiętywanie wybranych filtrów i sposobu sortowania | MAY | 02 |
+| REQ-LIB-23 | [W]/[K] Rozróżnienie daty utworzenia pliku, daty modyfikacji i rzeczywistej daty nagrania (jeśli dostępna) | MUST | 02 |
+| NO-LIB-01 | Nie zakładamy automatycznego rozpoznania gry dla każdego starszego pliku | — | — |
+
+## M. Skalowalność biblioteki (SCL)
+
+Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie klipów; MomentForge nie może powielać problemu.
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-SCL-01 | [W] Wirtualizacja listy i siatki klipów | MUST | 01 PoC (P01-H) → 02 |
+| REQ-SCL-02 | [W] Miniaturki ładowane na żądanie; brak dekodowania każdego filmu przy wejściu do biblioteki; brak jednoczesnego otwierania wszystkich filmów | MUST | 02 |
+| REQ-SCL-03 | [W] Ograniczone cache RAM, VRAM i dyskowy (jawne limity i metryki) | MUST | 02 |
+| REQ-SCL-04 | [W] Asynchroniczne indeksowanie i generowanie miniaturek; ograniczona liczba równoległych operacji; anulowanie zadań niepotrzebnych po przewinięciu | MUST | 02 |
+| REQ-SCL-05 | [W] Brak blokującego I/O w wątku UI; brak odświeżania całej biblioteki przy zmianie jednego pliku | MUST | 02 |
+| REQ-SCL-06 | [W] Priorytet rozgrywki i aktywnego odtwarzania nad zadaniami pomocniczymi | MUST | 02/06 |
+| REQ-SCL-07 | [K] Benchmarki dla 100, 1000, 5000, 10 000 i 50 000 klipów: czas otwarcia biblioteki, przewijanie, wyszukiwanie, filtrowanie, czas klatki UI, opóźnienie reakcji, pamięć, zachowanie w długim przeglądaniu | MUST | 01 (P01-H), 02, 08 |
+| REQ-SCL-08 | [K] **Cel badawczy:** 60 FPS UI przy przewijaniu i obsługa 50 000 klipów — niezmierzone, nieosiągnięte | SHOULD | 01–02 |
+
+## N. Odtwarzacz i edytor — rozszerzenia (PLY-07…, EDT-08…)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-PLY-07 | [W] Szybkie otwieranie istniejących lokalnych nagrań | MUST | 01-G → 03 |
+| REQ-PLY-08 | [K] Seek do klatki kluczowej i seek dokładny rozróżnione i mierzone osobno; nieaktualne żądania seek anulowane, nie kolejkowane | MUST | 01-G → 03 |
+| REQ-PLY-09 | [K] Podstawa pod podgląd wielu zaznaczonych fragmentów (pomijanie niezaznaczonych części) | SHOULD | 03/04 |
+| REQ-PLY-10 | [K] Niezależne miksowanie ścieżek (por. PLY-04) z jawną polityką clippingu i headroomu | MUST | 01-G → 03 |
+| REQ-EDT-08 | [W] Wiele niezależnych przedziałów czasowych na osi filmu; liczba przedziałów nie jest ograniczona modelem danych (np. 0:00–1:00 i 4:00–5:00 z 5-minutowego filmu) | MUST | 04 |
+| REQ-EDT-09 | [W] Dodawanie i usuwanie zaznaczonych fragmentów; edycja początku i końca każdego | MUST | 04 |
+| REQ-EDT-10 | [W] Podgląd zaznaczonych momentów i pomijanie niezaznaczonych części w podglądzie | MUST | 04 |
+| REQ-EDT-11 | [W] Zapis wybranych fragmentów jako jeden połączony film albo jako osobne filmy | MUST | 04/05 |
+| REQ-EDT-12 | [W] Zachowanie poprawnej synchronizacji A/V; niezależne operacje na ścieżkach audio | MUST | 04 |
+| REQ-EDT-13 | [K]/[D] Zdefiniowane zachowanie: nakładające się zakresy (propozycja: scalanie z informacją), puste zakresy (odrzucane), anulowanie, błędy zapisu (brak plików częściowych) | MUST | 04 |
+
+## O. Tryby zapisu (SAV)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-SAV-01 | [W] **Tryb A „Wytnij i zapisz”:** nowy plik w folderze źródłowym; zachowanie kontenera, kodeków, rozdzielczości, FPS i ścieżek audio, jeśli technicznie możliwe; bez zbędnego przekodowania; jeden połączony klip lub wiele osobnych; automatyczna bezkolizyjna nazwa; nowy klip pojawia się w bibliotece; oryginał nigdy nie jest nadpisany | MUST | 05 |
+| REQ-SAV-02 | [W] Preferowanie stream copy tam, gdzie pozwalają granice klatek kluczowych, kontener i parametry strumienia; użytkownik jest informowany o granicach cięcia | MUST | 05 |
+| REQ-SAV-03 | [W]/[D] Smart Rendering (ponowne kodowanie tylko fragmentów, które tego wymagają) — wyłącznie badanie, później | MAY | po 05 |
+| NO-SAV-01 | Nie obiecujemy cięcia z dokładnością do klatki bez ponownego kodowania | — | — |
+| REQ-SAV-04 | [W] **Tryb B „Eksportuj”:** lokalizacja, nazwa, kontener, kodek, rozdzielczość, FPS, jakość i bitrate, maksymalny rozmiar pliku, zachowywane ścieżki audio, połączenie lub rozdzielenie fragmentów | MUST | 05 |
+| REQ-SAV-05 | [W] Eksport dostosowany do platform internetowych (presety; por. EXP-04, EXP-09) | SHOULD | 05 |
+| REQ-SAV-06 | [W] Ścisły limit rozmiaru uwzględnia rzeczywiste dane wideo, wszystkie ścieżki audio i narzut kontenera; gotowy plik jest sprawdzany (por. EXP-06) | MUST | 05 |
+
+## P. Bezpieczeństwo oryginalnych nagrań (SAF)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-SAF-01 | [W] Domyślnie edycja niedestrukcyjna (por. EDT-07); brak nadpisywania istniejących plików | MUST | 04/05 |
+| REQ-SAF-02 | [W] Brak automatycznego usuwania oryginałów | MUST | 05 |
+| REQ-SAF-03 | [W] Nowy film jest weryfikowany przed zaoferowaniem usunięcia oryginału; usunięcie wyłącznie po jawnej zgodzie; preferowany Kosz tam, gdzie dostępny i właściwy | MUST | 05 |
+| REQ-SAF-04 | [W] Bezpieczna obsługa przerwanej operacji i braku miejsca; możliwość anulowania | MUST | 05 |
+| NO-SAF-01 | Brak automatycznego masowego usuwania lub zastępowania plików | — | — |
+
+## Q. Przechowywanie i kompresja klipów (STO)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-STO-01 | [W] Wewnętrzny format przechowywania jest niezależny od formatu eksportu | MUST | 06 |
+| REQ-STO-02 | [W] Preferowanie efektywnych sprzętowych enkoderów; H.264, HEVC i AV1 zależnie od rzeczywistych możliwości sprzętu; brak ograniczenia do jednego producenta GPU | MUST | 01 → 06 |
+| REQ-STO-03 | [W] Wybór FPS i rozdzielczości nagrywania; wybór priorytetu jakość/rozmiar/kompatybilność; profile dostosowane do możliwości urządzenia | MUST | 06 |
+| REQ-STO-04 | [W] Brak ukrytego przełączenia nagrywania na kosztowny enkoder programowy | MUST | 06 |
+| REQ-STO-05 | [K] Efektywność kompresji badana przy porównywalnej jakości, nie wyłącznie przy identycznym bitrate | SHOULD | 01 → 06 |
+| REQ-STO-06 | [Z] Brak niepotrzebnego dopełniania strumienia w nagrywaniu lokalnym; CBR nie jest preferowanym trybem lokalnego przechowywania ([D-036](DECISIONS.md)) | MUST | 06 |
+| REQ-STO-07 | [K] Limit bitrate oddzielony od ścisłego limitu pliku (limit pliku dotyczy eksportu — SAV-06) | MUST | 05/06 |
+| REQ-STO-08 | [W] Zarządzanie limitem bufora Instant Replay i rezerwą wolnego miejsca | MUST | 07 |
+| REQ-STO-09 | [K]/[D] Profile: Automatyczny, Oszczędzanie miejsca, Zbalansowany, Wysoka jakość, Maksymalna jakość, Kompatybilność, Niestandardowy (bez wyboru parametrów produkcyjnych przed pomiarami) | SHOULD | 06 |
+| REQ-STO-10 | [E]/[D] Wewnętrzny kontener: MKV kandydatem, **niezatwierdzony przed P01-E**; porównać MKV, fMP4 i inne uzasadnione pod kątem odporności na awarię, wielu ścieżek audio, przewijania, rozmiaru i edycji; WebM kandydatem do eksportu/przechowywania kompatybilnych strumieni | SHOULD | 01-E |
+
+## R. Audio wielościeżkowe — uzupełnienia (AUD-09…)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-AUD-09 | [W] Niezależna regulacja głośności i wyciszanie ścieżek po nagraniu | MUST | 03/04 |
+| REQ-AUD-10 | [W] Zachowanie niezależnych ścieżek przy zwykłym przycinaniu | MUST | 04/05 |
+| REQ-AUD-11 | [W] Wybór ścieżek przy eksporcie; eksport miksu albo niezależnych ścieżek zależnie od kontenera | MUST | 05 |
+| REQ-AUD-12 | [W] Wybór źródeł audio bez obowiązkowego SteelSeries Sonar | MUST | 01-B → 06 |
+
+## S. Wydajność produktowa (PERF)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-PERF-01 | [W] Osobne budżety wydajności dla: bezczynności, trybu zasobnika, wyłączonego nagrywania, Instant Replay, aktywnego nagrywania, przeglądania biblioteki, odtwarzania, edycji i eksportu ([PERFORMANCE §3a](PERFORMANCE.md#3a-budżety-stanów-aplikacji-task-007--propozycje)) | MUST | 01–02 (definicja), 08 |
+| REQ-PERF-02 | [W] Preferowanie sprzętowego kodowania i dekodowania; ograniczone kolejki i cache; zwalnianie niepotrzebnych zasobów; brak renderowania ukrytego UI bez potrzeby; brak zbędnych usług i procesów; kontrola zużycia podczas grania | MUST | wszystkie |
+| REQ-PERF-03 | [W] Brak obowiązkowej telemetrii, konta i usług chmurowych (por. NFR-08) | MUST | zawsze |
+| REQ-PERF-04 | [K] **Cele badawcze (nieosiągnięte):** CPU bezczynności < 1% całkowitej mocy maszyny; RAM trybu zasobnika bez nagrywania < 100 MB; płynna biblioteka przy dziesiątkach tysięcy wpisów; testy wielogodzinne 8–24 h przed wydaniem; brak niekontrolowanego wzrostu zasobów | SHOULD | 08 |
+| REQ-PERF-05 | [W] Przyszły benchmark MomentForge kontra SteelSeries GG: ten sam komputer, porównywalne warunki i jakość obrazu; wszystkie procesy obu aplikacji; CPU, RAM, VRAM, silniki GPU, I/O, średni FPS gry, 1% low, stabilność, rozmiary filmów, płynność biblioteki ([PERFORMANCE §8](PERFORMANCE.md#8-przyszłe-benchmarki-task-007)) | MUST | 08 |
+
+## T. Badania (RES)
+
+| ID | Wymaganie | Pri | Faza |
+|---|---|---|---|
+| REQ-RES-01 | [W] Analiza funkcji SteelSeries GG Moments: publiczna dokumentacja, inwentaryzacja funkcji (biblioteka, sortowanie, filtry, odtwarzacz, edytor, eksport), wygoda obsługi, porównanie z MomentForge, wykrycie braków w wymaganiach; opcjonalnie lokalna instalacja i metadane klipów **wyłącznie po wyraźnej zgodzie właściciela** | SHOULD | przed finalizacją wymagań 02/04 |
+| NO-RES-01 | Nie przeglądamy prywatnych nagrań właściciela; nie modyfikujemy katalogów ani konfiguracji SteelSeries; nie kopiujemy zamkniętego kodu ani zasobów graficznych | — | — |

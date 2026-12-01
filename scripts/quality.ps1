@@ -271,9 +271,23 @@ Add-Check 'Q-18' 'measurement manifest: sources, configuration, scripts and ALL 
     $mo = & pwsh -NoProfile -File (Join-Path $Root 'scripts/measure-manifest.ps1') -Action Verify -Path $ManifestPath 2>&1 | Out-String
     switch ($LASTEXITCODE) { 0 { @{ Status = 'PASS'; Detail = (Tail $mo 1) } } 1 { @{ Status = 'FAIL'; Detail = (Tail $mo 5) } } default { @{ Status = 'BLOCKED'; Detail = "manifest incomplete or unreadable: $(Tail $mo 3)" } } }
 } 'scripts/measure-manifest.ps1 -Action Verify'
+# ---- Q-19 static checks of PowerShell scripts ----------------------------------------------------------------------
+# Task 007: case-colliding variables ($p/$P destroyed the D07-D09 matrix), undefined project functions/parameters and kill-by-name
+# cleanup are rejected BEFORE an expensive measurement. Historical scripts that are frozen by earlier manifests may keep R4 (note only).
+Add-Check 'Q-19' 'PowerShell scripts: no case-colliding variables, no undefined project functions/parameters, no kill-by-name (scripts/check-ps-scripts.ps1)' $codeModes $true {
+    $historical = @('run-p010-measurements.ps1', 'run-p01a.ps1', 'run-p01ar.ps1', 'run-task005.ps1')
+    $all = @(Get-ChildItem -LiteralPath 'scripts' -Filter '*.ps1' | Where-Object { $_.Name -ne 'check-ps-scripts.ps1' } | ForEach-Object { $_.FullName })
+    $strictScripts = @($all | Where-Object { $historical -notcontains (Split-Path -Leaf $_) })
+    $frozenScripts = @($all | Where-Object { $historical -contains (Split-Path -Leaf $_) })
+    $o1 = & pwsh -NoProfile -File 'scripts/check-ps-scripts.ps1' -Path ($strictScripts -join ',') 2>&1 | Out-String; $c1 = $LASTEXITCODE
+    $o2 = & pwsh -NoProfile -File 'scripts/check-ps-scripts.ps1' -Path ($frozenScripts -join ',') -AllowRules R4 2>&1 | Out-String; $c2 = $LASTEXITCODE
+    if ($c1 -eq 0 -and $c2 -eq 0) { @{ Status = 'PASS'; Detail = "$($strictScripts.Count) scripts strict + $($frozenScripts.Count) historical (R4 as note): no findings" } }
+    else { @{ Status = 'FAIL'; Detail = (($o1 + $o2) -split "`r?`n" | Where-Object { $_ -match 'FINDING|ERROR' } | Select-Object -First 4) -join ' | ' } }
+} 'scripts/*.ps1'
+
 # ---- Q-17 no leftover test processes ------------------------------------------------------------------------------
-Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness / mf-source / mf-capture / mf-worker / mf-supervisor)' $true $true {
-    $left = @(Get-Process -Name 'mf-target', 'mf-harness', 'mf-source', 'mf-capture', 'mf-worker', 'mf-supervisor', 'mf-fake-worker' -ErrorAction SilentlyContinue)
+Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness / mf-source / mf-capture / mf-worker(-dgpu) / mf-supervisor / mf-encode(-dgpu))' $true $true {
+    $left = @(Get-Process -Name 'mf-target', 'mf-harness', 'mf-source', 'mf-capture', 'mf-worker', 'mf-worker-dgpu', 'mf-supervisor', 'mf-fake-worker', 'mf-encode', 'mf-encode-dgpu' -ErrorAction SilentlyContinue)
     if ($left.Count -eq 0) { @{ Status = 'PASS'; Detail = 'none running' } } else { @{ Status = 'FAIL'; Detail = "still running: $(($left | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ', ')" } }
 } 'Get-Process'
 

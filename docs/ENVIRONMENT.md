@@ -44,7 +44,7 @@ Legenda statusu: **[ZWERYFIKOWANE]** — potwierdzone poleceniem tego dnia · **
 | **V4 — potwierdzone użycie właściwego silnika GPU** | liczniki „GPU Engine” (`engtype_VideoEncode`/`VideoDecode`) lub równoważne pokazują obciążenie właściwego silnika **właściwego adaptera** podczas testu | rzeczywistej wydajności w nagrywaniu gry |
 | **V5 — rzeczywista wydajność w nagrywaniu gry** | pomiar FPS/frametime gry, utraty klatek, CPU/GPU podczas realnego nagrywania | — |
 
-**Stan na 2026-11-30: wszystkie wyniki poniżej to V1–V3. Poziomu V4 i V5 nie osiągnięto dla żadnego enkodera/dekodera.** V4 przewidziano w P01-D/P01-G (z użyciem harnessu z P01-0 lub liczników GPU), V5 w P01-A/P01-D i Phase 08. Kod zakończenia 0 przy `-hwaccel` **nie jest** dowodem sprzętowego dekodowania.
+**Stan na 2026-12-01 (Task 006, P01-D): V4 osiągnięto dla sprzętowego kodowania H.264 przez Media Foundation na obu GPU (zintegrowane z workerem, liczniki silników per PID i LUID: NVIDIA `VideoEncode`, AMD `Video Codec 0`); V5 (gra) nie osiągnięto dla żadnego enkodera/dekodera. HEVC (MF): V3 (kodowanie 240 s kończy się poprawnie, liczniki silników nie zbierane); AV1: tylko rozpoznanie. Tabela poniżej to wyniki FFmpeg z 2026-11-30 (V1–V3).** V4 przewidziano w P01-D/P01-G (z użyciem harnessu z P01-0 lub liczników GPU), V5 w P01-A/P01-D i Phase 08. Kod zakończenia 0 przy `-hwaccel` **nie jest** dowodem sprzętowego dekodowania.
 
 Tylko to, co faktycznie uruchomiono. Wszystkie testy: kod wyjścia i komunikat jak niżej (kolumna „Poziom”: najwyższy osiągnięty).
 
