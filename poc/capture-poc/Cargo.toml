@@ -19,6 +19,18 @@ path = "src/bin/mf-source.rs"
 name = "mf-capture"
 path = "src/bin/mf-capture.rs"
 
+[[bin]]
+name = "mf-worker"
+path = "src/bin/mf-worker.rs"
+
+[[bin]]
+name = "mf-fake-worker"
+path = "src/bin/mf-fake-worker.rs"
+
+[[bin]]
+name = "mf-supervisor"
+path = "src/bin/mf-supervisor.rs"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"

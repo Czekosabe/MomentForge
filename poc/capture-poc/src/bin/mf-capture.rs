@@ -414,6 +414,49 @@ fn main() {
                 }
             }
         }
+        "a04r2" => {
+            // Offline A04R2 analysis (static image and timeline) from the source log, the slot log and the delivery log.
+            let need = |n: &str| match arg(&args, n) {
+                Some(v) => v,
+                None => {
+                    eprintln!("mf-capture: {n} required");
+                    std::process::exit(64);
+                }
+            };
+            let read = |n: &str| match std::fs::read_to_string(need(n)) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("mf-capture: {n}: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let (rn, rd) = arg(&args, "--rate")
+                .and_then(|v| {
+                    let (n, d) = v.split_once('/').unwrap_or((v.as_str(), "1"));
+                    Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?))
+                })
+                .unwrap_or((60, 1));
+            let params = capture_poc::phases::Params {
+                freq: need("--qpc-freq").parse().unwrap_or(10_000_000),
+                num: rn.max(1),
+                den: rd.max(1),
+            };
+            let src = capture_poc::phases::parse_source_log(&read("--source-log"));
+            let slots = capture_poc::phases::parse_slot_log(&read("--slot-log"));
+            let deliveries = capture_poc::phases::parse_frame_log(&read("--frame-log"));
+            // `--policy a04r3` = Task 006 rule (<= 0.1 % skipped slots, runs <= 2, bounded frame-age drift); default = A04R2 strict
+            let policy = match arg(&args, "--policy").as_deref() {
+                Some("a04r3") => capture_poc::phases::SkipPolicy::A04R3,
+                _ => capture_poc::phases::SkipPolicy::STRICT,
+            };
+            match capture_poc::phases::analyze_with(&src, &slots, &deliveries, params, policy) {
+                Ok(r) => emit(out, &r.to_json()),
+                Err(e) => {
+                    eprintln!("mf-capture: a04r2: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         "compare" => {
             // Offline comparison after the source has exited (its per-frame log is written when it ends).
             let need = |n: &str| match arg(&args, n) {

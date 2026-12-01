@@ -95,7 +95,8 @@ Tryby: **quick** (domyślny; deterministyczny i szybki) · **full** (quick + bra
 | Q-13 | Podatności zależności | `cargo audit` (baza `tools/advisory-db`) | full | **tak** (brak narzędzia → `BLOCKED`, kod 2) |
 | Q-14 | Licencje/zakazy/źródła/podatności wg `deny.toml` | `cargo deny check` | full | **tak** (brak narzędzia → `BLOCKED`, kod 2) |
 | Q-16 | Długie pomiary H01–H05, H10, GPUPROBE, TESTS — wymagane **rzeczywiste** wyniki (plik wyników musi istnieć i zawierać wykonane scenariusze; niepoprawny argument `-Scenarios` = `FAIL`) | `scripts/run-p010-measurements.ps1` | measure | tak |
-| Q-17 | Brak pozostawionych procesów testowych (`mf-target`, `mf-harness`) | `Get-Process` | quick, full, measure | tak |
+| Q-17 | Brak pozostawionych procesów testowych (`mf-target`, `mf-harness`, `mf-source`, `mf-capture`, `mf-worker`, `mf-supervisor`, `mf-fake-worker`) — poszerzone w Task 005 | `Get-Process` | quick, full, measure | tak |
+| Q-18 | **Manifest pomiarowy** (Task 005): źródła `poc/**/*.rs`+`Cargo.toml`, `Cargo.lock`, konfiguracja Cargo/toolchaina/lintów, skrypty pomiarowe (zawierają kryteria) i **wszystkie** uruchamiane binaria (harness, target, source, capture, worker, supervisor) mają po pomiarze te same SHA-256 co w manifeście; brak wymaganego komponentu w manifeście = `BLOCKED`; brak `-ManifestPath` w trybie `measure` = `BLOCKED` | `scripts/measure-manifest.ps1 -Action Verify` (opcja `-ManifestPath` bramki) | measure | tak |
 
 **Kontrole docelowe jeszcze niezaimplementowane** (powstaną wraz z odpowiednim kodem/narzędziami): testy regresyjne i property-based dla kodu produkcyjnego, fuzzing parserów (wsparcie MSVC/Windows do potwierdzenia), weryfikacja poprawności plików multimedialnych `ffprobe` (Phase 01 P01-D/E, Phase 05), testy obsługi błędów dla utraty źródeł/pełnego dysku (Phase 06/07), testy wydajnościowe względem budżetów [PERFORMANCE.md](PERFORMANCE.md) (Phase 08), sprawdzenie, że zmiany kodu aktualizują `CHANGELOG`/`PROJECT_STATE`. Status każdej z nich do tego czasu: `NOT RUN` (nie `PASS`).
 
@@ -118,3 +119,10 @@ Faza N → N+1 wymaga **łącznie**: (1) wszystkie kontrole przypisane fazie maj
 ## 5. Zakazane praktyki
 
 Wyłączanie/pomijanie testów lub kontroli, `#[ignore]` bez uzasadnienia i wpisu w KNOWN_ISSUES, rozluźnianie asercji/progów w celu „zazielenienia”, `allow(...)` Clippy bez uzasadnienia w kodzie, raportowanie wyników bez uruchomienia.
+
+## 6. Task 005 — manifest pomiarowy i zasada commita
+
+- **Kolejność końcowych pomiarów** (wiążąca od Task 005; [AGENTS.md §4b](../AGENTS.md)): implementacja → `cargo fmt` → `quality.ps1 -Mode full -Strict` + `test-gates.ps1` → **zamrożenie** → build release → `scripts/measure-manifest.ps1 -Action Create` → pomiary (`quality.ps1 -Mode measure -ManifestPath …`, `scripts/run-task005.ps1 -ManifestPath …`) → weryfikacja po pomiarach (Q-18). Przebudowa/formatowanie po starcie benchmarków = nowa generacja builda i nowy manifest; aktualizacja raportów Markdown nie unieważnia pomiarów.
+- Testy negatywne manifestu i Q-18: **N39–N52** w `scripts/test-gates.ps1` (zmiana binarium/źródła/dodanie pliku/`Cargo.lock`/skryptu z kryteriami/konfiguracji toolchaina/usunięcie binarium → exit 1; brak wymaganego binarium przy tworzeniu, niepełny lub nieczytelny manifest → exit 2; zmiana wyłącznie Markdowna → PASS; Q-18 bez manifestu → `BLOCKED`; po zmianie źródła → `FAIL`).
+- **Zasada commita (korekta Task 005):** commit wymaga zgody właściciela **i** spełnienia warunków tej zgody (np. zaliczone bramki). `9bc7493` (Task 004) powstał przy niezaliczonych kryteriach (A04R, A07R `same-item`, A11R, AR-03, AR-08) — jest **lokalnym checkpointem nieukończonej pracy, nie zweryfikowanym baseline'em**; historia nie jest przepisywana.
+- **Task 006 (część A):** kryteria **A04R3** i **H10R** (zatwierdzone przez koordynatora, D-031) są zapisane w nagłówku `scripts/run-task005.ps1` i w `poc/capture-poc/src/phases.rs` (`SkipPolicy::A04R3`); profile harnessu: `scripts/harness-profiles.ps1` (D-032). Historyczne A04R2/H10 nie są zmieniane.

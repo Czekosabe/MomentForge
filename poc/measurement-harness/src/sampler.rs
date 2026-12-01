@@ -338,6 +338,24 @@ impl RunDir {
     }
 }
 
+/// n / mean / p50 / p95 / p99 / max of a (bounded) series; `Null` when empty.
+fn series_summary(v: &[f64]) -> Json {
+    if v.is_empty() {
+        return Json::Null;
+    }
+    let mut w = v.to_vec();
+    w.sort_by(f64::total_cmp);
+    let q = |p: f64| Json::opt(crate::stats::percentile_sorted(&w, p));
+    Json::obj([
+        ("n", Json::UInt(w.len() as u64)),
+        ("mean", Json::Num(w.iter().sum::<f64>() / w.len() as f64)),
+        ("p50", q(50.0)),
+        ("p95", q(95.0)),
+        ("p99", q(99.0)),
+        ("max", Json::Num(w[w.len() - 1])),
+    ])
+}
+
 /// Formats one GPU reading as `gpu.csv` rows (`t_mono_ms,pid,kind,luid,name,value`). Unavailable values are `NA`.
 pub fn format_gpu_rows(
     t_ms: f64,
@@ -526,6 +544,7 @@ fn run_inner(
 
     let mut gpu: Option<GpuCounters> = None;
     let mut gpu_csv: Option<BufWriter<File>> = None;
+    let mut gpu_reads_csv: Option<BufWriter<File>> = None;
     let mut availability: BTreeMap<String, String> = BTreeMap::new();
     if cfg.gpu {
         match GpuCounters::open() {
@@ -537,6 +556,18 @@ fn run_inner(
                         let _ = writeln!(w, "t_mono_ms,pid,kind,luid,name,value");
                         gpu_csv = Some(w);
                         dir.files.push("gpu.csv".into());
+                        // Task 005 (A11R2): explicit time stamps of every GPU read (start/end on the run clock), so a row
+                        // of gpu.csv is never mistaken for a fresh observation of another tick.
+                        let rp = dir.path.join("gpu_reads.csv");
+                        if let Ok(rf) = File::create(&rp) {
+                            let mut rw = BufWriter::new(rf);
+                            let _ = writeln!(
+                                rw,
+                                "read_index,tick_index,read_start_ms,read_end_ms,cost_us,rows_written"
+                            );
+                            gpu_reads_csv = Some(rw);
+                            dir.files.push("gpu_reads.csv".into());
+                        }
                         gpu = Some(g);
                     }
                     Err(e) => {
@@ -579,6 +610,11 @@ fn run_inner(
     let mut gpu_cost_window_capped = false;
     let (mut gpu_reads, mut gpu_cost_sum, mut gpu_cost_max) = (0u64, 0.0f64, 0.0f64);
     let mut written = 0u64;
+    // Per-tick cost series (bounded by `max_samples`): total cost INCLUDING the GPU read, split by whether the tick read GPU.
+    let mut tick_total_us: Vec<f64> = Vec::new();
+    let mut tick_total_gpu_us: Vec<f64> = Vec::new();
+    let mut tick_total_nogpu_us: Vec<f64> = Vec::new();
+    let mut interval_abs_err_ms: Vec<f64> = Vec::new();
     let empty_threads: HashMap<u32, u32> = HashMap::new();
 
     'outer: loop {
@@ -710,6 +746,8 @@ fn run_inner(
         let gpu_due = cfg.gpu_interval_ms == 0 || Instant::now() >= next_gpu;
         if gpu_due && let (Some(g), Some(w)) = (gpu.as_mut(), gpu_csv.as_mut()) {
             let gpu_t0 = Instant::now();
+            let gpu_read_start_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let rows_before = gpu_rows;
             if cfg.gpu_interval_ms > 0 {
                 next_gpu += gpu_interval;
                 if next_gpu < Instant::now() {
@@ -742,6 +780,18 @@ fn run_inner(
             }
             let us = gpu_t0.elapsed().as_secs_f64() * 1e6;
             gpu_read_us = Some(us);
+            if let Some(w) = gpu_reads_csv.as_mut() {
+                let _ = writeln!(
+                    w,
+                    "{},{},{:.3},{:.3},{:.1},{}",
+                    gpu_reads,
+                    written,
+                    gpu_read_start_ms,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    us,
+                    gpu_rows - rows_before
+                );
+            }
             if gpu_cost_window.len() < GPU_COST_WINDOW {
                 gpu_cost_window.push(us);
             } else {
@@ -762,6 +812,16 @@ fn run_inner(
         bytes_written += row.len() as u64 + 1;
         analyzer.push(&s);
         written += 1;
+        let total_us = tick_began.elapsed().as_secs_f64() * 1e6;
+        tick_total_us.push(total_us);
+        if gpu_read_us.is_some() {
+            tick_total_gpu_us.push(total_us);
+        } else {
+            tick_total_nogpu_us.push(total_us);
+        }
+        if let Some(e) = s.v[idx::INTERVAL_ERR] {
+            interval_abs_err_ms.push(e.abs());
+        }
 
         next_tick += interval;
         let now = Instant::now();
@@ -772,6 +832,9 @@ fn run_inner(
     }
     let _ = csv.flush();
     if let Some(w) = gpu_csv.as_mut() {
+        let _ = w.flush();
+    }
+    if let Some(w) = gpu_reads_csv.as_mut() {
         let _ = w.flush();
     }
 
@@ -884,6 +947,30 @@ fn run_inner(
                 ),
                 ("threads_read_cost_us", sj(analyzer.threads_cost())),
                 ("late_ticks_skipped", Json::UInt(late_ticks)),
+                (
+                    "tick_total_cost_us_incl_gpu_read",
+                    series_summary(&tick_total_us),
+                ),
+                (
+                    "tick_total_cost_us_ticks_with_gpu_read",
+                    series_summary(&tick_total_gpu_us),
+                ),
+                (
+                    "tick_total_cost_us_ticks_without_gpu_read",
+                    series_summary(&tick_total_nogpu_us),
+                ),
+                (
+                    "tick_total_cost_us_first_half",
+                    series_summary(&tick_total_us[..tick_total_us.len() / 2]),
+                ),
+                (
+                    "tick_total_cost_us_second_half",
+                    series_summary(&tick_total_us[tick_total_us.len() / 2..]),
+                ),
+                (
+                    "interval_error_abs_ms",
+                    series_summary(&interval_abs_err_ms),
+                ),
                 ("gpu_interval_ms", Json::UInt(cfg.gpu_interval_ms)),
                 ("gpu_reads", Json::UInt(gpu_reads)),
                 (

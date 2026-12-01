@@ -111,6 +111,15 @@ pub struct WgcConfig {
     /// Test-only: behave as if cancellation arrived when this initialisation stage is reached
     /// (`device`, `item`, `pool`, `session`, `handlers`, `start`).
     pub cancel_at_stage: Option<String>,
+    /// Optional per-output-slot CSV (Task 005, A04R2): one row per selected frame and per skipped interval, streamed to
+    /// disk and capped by `frame_log_max_lines` (diagnostic mode; the synthetic id is a test aid only).
+    pub slot_log: Option<std::path::PathBuf>,
+    /// Optional progress counter incremented on every iteration of the capture loop (at least every 50 ms while the loop
+    /// runs); a supervisor uses it to tell a busy worker from a hung one.
+    pub progress: Option<Arc<AtomicU64>>,
+    /// Test-only fault (Task 005, "worker does not respond"): the capture loop stops iterating, ignoring cancellation,
+    /// this many milliseconds after the capture started. Never set in normal operation.
+    pub test_hang_after_ms: Option<u64>,
 }
 
 impl WgcConfig {
@@ -133,6 +142,9 @@ impl WgcConfig {
             sched: None,
             cancel: None,
             cancel_at_stage: None,
+            slot_log: None,
+            progress: None,
+            test_hang_after_ms: None,
         }
     }
 }
@@ -475,16 +487,12 @@ struct FrameLog {
 }
 
 impl FrameLog {
-    fn open(path: Option<&std::path::Path>, max_lines: u64) -> Result<Self, String> {
+    fn open(path: Option<&std::path::Path>, max_lines: u64, header: &str) -> Result<Self, String> {
         let w = match path {
             Some(p) => {
                 let f = std::fs::File::create(p).map_err(|e| format!("frame log: {e}"))?;
                 let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
-                writeln!(
-                    w,
-                    "arrival_qpc,system_relative_qpc,frame_id,sys_raw_100ns,pre_sys_qpc,post_sys_qpc,content_w,content_h"
-                )
-                .map_err(|e| format!("frame log: {e}"))?;
+                writeln!(w, "{header}").map_err(|e| format!("frame log: {e}"))?;
                 Some(w)
             }
             None => None,
@@ -751,13 +759,34 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
     let mut loss: Option<(Loss, f64, i64)> = None; // (kind, ms since start, qpc at detection)
     let mut event_detect_qpc: Option<i64> = None;
     let mut wrong_size = 0u64;
-    let mut log = FrameLog::open(cfg.frame_log.as_deref(), cfg.frame_log_max_lines)?;
+    let mut log = FrameLog::open(
+        cfg.frame_log.as_deref(),
+        cfg.frame_log_max_lines,
+        "arrival_qpc,system_relative_qpc,frame_id,sys_raw_100ns,pre_sys_qpc,post_sys_qpc,content_w,content_h",
+    )?;
+    let mut slot_log = FrameLog::open(
+        cfg.slot_log.as_deref(),
+        cfg.frame_log_max_lines,
+        "rec,slot,pts_ns,slot_start_qpc,kind,id,aux",
+    )?;
     let deadline = Duration::from_secs_f64(cfg.duration_s);
     let mut last_watch = Instant::now();
     let mut stop_reason = "duration_elapsed".to_string();
     let stop_detect_qpc: i64; // assigned on every path that leaves the loop
 
     loop {
+        if let Some(p) = cfg.progress.as_ref() {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
+        if cfg
+            .test_hang_after_ms
+            .is_some_and(|ms| t0.elapsed() >= Duration::from_millis(ms))
+        {
+            // injected fault: the loop is stuck (no progress, cancellation ignored) until the process is terminated
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         if cancelled(cfg) {
             stop_reason = "cancelled".into();
             stop_detect_qpc = qpc();
@@ -932,11 +961,30 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
                             tick_late.add(ms(now - st));
                         }
                         ids_selected.record(sel.frame.id);
+                        slot_log.line(&format!(
+                            "F,{},{},{},{},{},{}",
+                            sel.slot,
+                            sel.pts_ns,
+                            s.slot_start_qpc(sel.slot).unwrap_or(0),
+                            if sel.kind == crate::scheduler::Kind::New {
+                                'N'
+                            } else {
+                                'R'
+                            },
+                            sel.frame.id.map_or("NA".into(), |v| v.to_string()),
+                            sel.age_ticks
+                        ));
                         if cfg.sink_delay_ms > 0 {
                             std::thread::sleep(Duration::from_millis(cfg.sink_delay_ms));
                         }
                     }
-                    Output::Skipped { count, .. } => max_skip_run = max_skip_run.max(count),
+                    Output::Skipped { first_slot, count } => {
+                        max_skip_run = max_skip_run.max(count);
+                        slot_log.line(&format!(
+                            "S,{first_slot},0,{},-,NA,{count}",
+                            s.slot_start_qpc(first_slot).unwrap_or(0)
+                        ));
+                    }
                     Output::Ended(_) => {}
                 }
             }
@@ -971,6 +1019,7 @@ pub fn run(cfg: &WgcConfig) -> Result<Json, String> {
         .map_or((None, 0, 0), |p| (Some(p.stats()), p.alive(), p.leased()));
     let shutdown_ms = shutdown_t0.elapsed().as_secs_f64() * 1e3;
     log.finish()?;
+    slot_log.finish()?;
     let live_at_end = live.load(Ordering::Relaxed);
     let measured_s = ms(stop_qpc - start_qpc) / 1000.0;
 

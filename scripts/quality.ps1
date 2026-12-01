@@ -26,7 +26,8 @@ param(
     [switch]$Strict,
     [string]$Json = '',
     [string]$ToolsDir = 'tools/cargo-tools',
-    [string[]]$Scenarios = @()
+    [string[]]$Scenarios = @(),
+    [string]$ManifestPath = ''
 )
 $ErrorActionPreference = 'Stop'
 # pwsh -File delivers an array argument as ONE comma-joined string: split explicitly.
@@ -238,6 +239,11 @@ $knownScenarios = @('H01', 'H02', 'H03', 'H04', 'H05', 'H10', 'H10S', 'GPU', 'GP
 Add-Check 'Q-16' 'long measurement scenarios (real results required; about 40 min for the default set)' $measure $true {
     $bad = @($Scenarios | Where-Object { $knownScenarios -notcontains $_ })
     if ($bad.Count -gt 0) { return @{ Status = 'FAIL'; Detail = "invalid scenario argument(s): $($bad -join ', ') (known: $($knownScenarios -join ', '))" } }
+    if ($ManifestPath) {
+        # Task 005: the files must still be the ones the manifest describes BEFORE 40 minutes are spent on them
+        $mo = & pwsh -NoProfile -File (Join-Path $Root 'scripts/measure-manifest.ps1') -Action Verify -Path $ManifestPath 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { return @{ Status = 'FAIL'; Detail = "measurement manifest does not match the current files BEFORE the measurement (exit $LASTEXITCODE): $(Tail $mo 4)" } }
+    }
     $resultsName = 'results-measure-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'   # never overwrites earlier evidence
     $resultsPath = Join-Path $Root "perf-results/p010/$resultsName"
     $oargs = @('-NoProfile', '-File', (Join-Path $Root 'scripts/run-p010-measurements.ps1'), '-ResultsFile', $resultsName)
@@ -259,9 +265,15 @@ Add-Check 'Q-16' 'long measurement scenarios (real results required; about 40 mi
     $statuses = (@($r.results) | Group-Object status | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
     switch ($c) { 0 { @{ Status = 'PASS'; Detail = "$(@($r.results).Count) results ($statuses); active $($r.active_measurement_minutes) min" } } 1 { @{ Status = 'FAIL'; Detail = "results: $statuses" } } default { @{ Status = 'BLOCKED'; Detail = "results: $statuses (exit $c)" } } }
 } 'scripts/run-p010-measurements.ps1'
+# ---- Q-18 measurement manifest integrity (Task 005): results must be attributable to the files that were measured -----
+Add-Check 'Q-18' 'measurement manifest: sources, configuration, scripts and ALL executed binaries unchanged after the measurement' $measure $true {
+    if (-not $ManifestPath) { return @{ Status = 'BLOCKED'; Detail = 'no -ManifestPath: without a manifest a result cannot be attributed to the measured files (create one with scripts/measure-manifest.ps1 -Action Create). NOT a pass.' } }
+    $mo = & pwsh -NoProfile -File (Join-Path $Root 'scripts/measure-manifest.ps1') -Action Verify -Path $ManifestPath 2>&1 | Out-String
+    switch ($LASTEXITCODE) { 0 { @{ Status = 'PASS'; Detail = (Tail $mo 1) } } 1 { @{ Status = 'FAIL'; Detail = (Tail $mo 5) } } default { @{ Status = 'BLOCKED'; Detail = "manifest incomplete or unreadable: $(Tail $mo 3)" } } }
+} 'scripts/measure-manifest.ps1 -Action Verify'
 # ---- Q-17 no leftover test processes ------------------------------------------------------------------------------
-Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness)' $true $true {
-    $left = @(Get-Process -Name 'mf-target', 'mf-harness' -ErrorAction SilentlyContinue)
+Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness / mf-source / mf-capture / mf-worker / mf-supervisor)' $true $true {
+    $left = @(Get-Process -Name 'mf-target', 'mf-harness', 'mf-source', 'mf-capture', 'mf-worker', 'mf-supervisor', 'mf-fake-worker' -ErrorAction SilentlyContinue)
     if ($left.Count -eq 0) { @{ Status = 'PASS'; Detail = 'none running' } } else { @{ Status = 'FAIL'; Detail = "still running: $(($left | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ', ')" } }
 } 'Get-Process'
 

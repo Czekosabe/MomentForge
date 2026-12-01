@@ -314,3 +314,17 @@ Zarejestrowane FAIL scenariuszy (zachowane, nie zmienione na PASS): **A04R**, **
 **Rekomendacja:** zanim rozpocznie się P01-D (kodowanie sprzętowe + weryfikacja V4 silników Video Encode/Decode), koordynator rozstrzyga: (1) D-022 — izolacja procesowa sesji capture vs akceptacja +1 portu ALPC na nowe źródło; (2) redefinicja kryterium A04R na zawartość (powtórzone id wśród wybranych slotów) zamiast serii `Repeated`; (3) czy A07R/A11R mają zostać zastąpione bardziej odpornymi kryteriami (nachylenie na dłuższym oknie, p95 bez odczytu wątków) — jako **nowe** kryteria, bez zmiany historycznych FAIL.
 Zakres P01-D (po decyzjach): wejście enkodera = wyjście schedulera CFR (tekstura z puli `Lease`, PTS ze slotu, flaga zmiany rozmiaru), bez zmian modelu czasu; weryfikacja V4 liczników silników Video dla używanych adapterów (LUID `…11420` AMD vs `…1233B` NVIDIA — kopia między adapterami nieprzetestowana); testy na grze/trybie pełnoekranowym wymagają **osobnej zgody** i kontroli anty-cheat (R-03/R-04/R-08).
 **Nie rozpoczęto:** P01-B, P01-C, P01-D, enkodowania, audio, muxingu, Instant Replay, odtwarzacza ani UI. Szczegóły startu następnej sesji: [HANDOFF.md](../HANDOFF.md).
+
+
+## 18. Dopisek Task 005 (2026-12-01): nowe kryteria i rozliczenie AR-03/AR-08/AR-13
+
+Historyczne FAIL z tego raportu (**A04R, A07R `same-item`, A11R**) oraz wszystkie wartości z §6–§13 pozostają **bez zmian**. Task 005 dodał **nowe** kryteria zarejestrowane przed pomiarem i zmierzył je na zamrożonym buildzie z manifestem ([raport końcowy](PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md)); decyzje koordynatora: D-022 (izolacja procesowa jako kierunek ograniczonego PoC), A04R2, A07R2, A11R2 ([D-027](../DECISIONS.md)).
+
+| ID | Wynik historyczny (Task 004) | Podstawa zmiany | Wynik nowego testu (Task 005) |
+|---|---|---|---|
+| AR-03 | CZĘŚCIOWO (+1 port ALPC na nowy element) | D-022 + A07R2 (rozgrzewka, baseline, ograniczony cache, trwały wzrost, izolacja) | **A07R2-A PASS ×2**, **A07R2-B PASS ×2** (supervisor 118 uchwytów i 1 port ALPC stałe przy 2 × 20 zmianach źródła; worker kończy się z każdą sesją) → AR-03 spełnione jako **wymaganie ograniczenia zasobów w zatwierdzonym modelu procesowym**; ryzyko pierwotnej przyczyny (L-18) **otwarte** |
+| AR-08 | CZĘŚCIOWO (A04R FAIL: seria powtórzeń) | A04R2 (zawartość i oś czasu zamiast serii `Repeated`) | **A04R2 FAIL** — jedyny niespełniony warunek: 1 pominięty slot w fazie animowanej; statyk 14 339/14 339 slotów z poprawnym id, PTS i liczba slotów dokładne (L-29) |
+| AR-13 | PASS (zmierzony) / A11R FAIL (p95 ticku harnessu) | A11R2 (profil benchmarków: 1000/5000 ms, wątki wyłączone) | **A11R2 PASS ×3** (p95 całkowitego kosztu ticku 1,63–2,24 ms, CPU ≤ 0,05%, błąd interwału p95 ≤ 0,41 ms) |
+| AR-01 | PASS (Q-16 domknięte) | rewalidacja H01–H10 na finalnym buildzie (P010R-06/07) | Q-16 powiązane z binariami i manifestem; **H10 @1000 ms ×3 FAIL** (L-30) → AR-01 w pełnym zakresie nie spełnione |
+| AR-11 | PASS (A03R 100%, binaria sprzed `cargo fmt`) | A03F na finalnym buildzie z workerem | **PASS: 99,994%** (≥ 99,5%) |
+| AR-05, AR-06, AR-09, AR-10, AR-12 | PASS | powtórzone na finalnym buildzie w modelu Supervisor + Worker (A06F, A14F, A15F, A05F, A08F, A09F, A13F) | **PASS** (zob. raport końcowy §I) |

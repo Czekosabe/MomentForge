@@ -15,13 +15,19 @@ Set-Location $Root
 . (Join-Path $Root 'scripts/env.ps1') 3>$null
 
 $work = Join-Path $Root 'target/gatetest'
-if (-not $work.StartsWith($Root)) { throw 'unsafe work dir' }
+$targetRoot = [IO.Path]::GetFullPath((Join-Path $Root 'target'))
+if (-not [IO.Path]::GetFullPath($work).StartsWith($targetRoot + [IO.Path]::DirectorySeparatorChar)) { throw 'unsafe work dir' }   # every deletion below is confined to this task-owned scratch directory
+function Assert-GateScratch([string]$p) { if (-not [IO.Path]::GetFullPath($p).StartsWith([IO.Path]::GetFullPath($work) + [IO.Path]::DirectorySeparatorChar)) { throw "refusing to delete outside the gate scratch directory: $p" } }
 $env:CARGO_TARGET_DIR = Join-Path $work '_cargo-target'   # shared by all scratch copies so dependencies compile once
+# A leftover shared target directory from an earlier (interrupted or partly deleted) run can hold artifacts built from an
+# INJECTED defect; cargo would then judge the pristine copy "fresh" (robocopy keeps old modification times) and the positive
+# control P0 would run a stale failing test binary. Start every run from an empty scratch target (path checked first).
+if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) { Assert-GateScratch $env:CARGO_TARGET_DIR; Remove-Item -LiteralPath $env:CARGO_TARGET_DIR -Recurse -Force }
 $rows = [System.Collections.Generic.List[object]]::new()
 
 function New-Copy([string]$name) {
     $dst = Join-Path $work $name
-    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+    if (Test-Path -LiteralPath $dst) { Assert-GateScratch $dst; Remove-Item -LiteralPath $dst -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     robocopy $Root $dst /E /XD target target-poc perf-results tools /NFL /NDL /NJH /NJS /NP | Out-Null   # includes .git (a COPY)
     return $dst
@@ -211,6 +217,68 @@ if (Test-Path -LiteralPath (Join-Path $Root 'target/release/mf-harness.exe')) {
     $td = Join-Path $work 'orch-unknown'; New-Item -ItemType Directory -Force -Path $td | Out-Null
     Test-Cmd 'N38' 'real orchestrator: an unknown scenario name yields NOT RUN and exit 2 (no false PASS)' { & pwsh -NoProfile -File (Join-Path $Root 'scripts/run-p010-measurements.ps1') -Scenarios 'BOGUS' -SkipBuild -OutDir $td -ResultsFile 'r.json' } { param($c, $o) ($c -eq 2) -and ($o -match 'NOT RUN') -and ((Get-Content -LiteralPath (Join-Path $td 'r.json') -Raw) -match 'NOT RUN') }
 }
+
+# ---------- Task 005: measurement manifest (traceability of results to sources, configuration, scripts, binaries) ----------
+$mf = Join-Path $Root 'scripts/measure-manifest.ps1'
+$fixtureBins = @('mf-harness.exe', 'mf-target.exe', 'mf-source.exe', 'mf-capture.exe', 'mf-worker.exe', 'mf-supervisor.exe')
+function New-ManifestFixture([string]$name, [string[]]$bins = $fixtureBins) {
+    $dir = Join-Path $work "fx-$name"
+    if (-not $dir.StartsWith($work + [IO.Path]::DirectorySeparatorChar)) { throw 'unsafe fixture dir' }
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    foreach ($p in 'poc/a/src', 'scripts', 'target/release', 'docs') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $p) | Out-Null }
+    Set-Content -LiteralPath (Join-Path $dir 'poc/a/src/lib.rs') -Value 'pub fn a() {}'
+    Set-Content -LiteralPath (Join-Path $dir 'poc/a/Cargo.toml') -Value '[package]'
+    foreach ($f in 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') { Set-Content -LiteralPath (Join-Path $dir $f) -Value "fixture $f" }
+    foreach ($s in 'run-task005.ps1', 'run-p010-measurements.ps1', 'measure-lib.ps1', 'measure-manifest.ps1', 'quality.ps1') { Set-Content -LiteralPath (Join-Path $dir "scripts/$s") -Value "# $s" }
+    foreach ($b in $bins) { Set-Content -LiteralPath (Join-Path $dir "target/release/$b") -Value "binary $b" }
+    Set-Content -LiteralPath (Join-Path $dir 'docs/report.md') -Value 'report text'
+    $dir
+}
+function Invoke-Manifest([string]$action, [string]$dir) {
+    $o = & pwsh -NoProfile -File $mf -Action $action -Path (Join-Path $dir 'm.json') -Root $dir -NoEnvironment 2>&1 | Out-String
+    @{ Code = $LASTEXITCODE; Out = $o }
+}
+function Test-Manifest([string]$id, [string]$desc, [int]$expectExit, [scriptblock]$mutate, [string]$when = 'afterCreate') {
+    $dir = New-ManifestFixture $id
+    try {
+        if ($when -eq 'beforeCreate') { & $mutate $dir }
+        $c = Invoke-Manifest 'Create' $dir
+        if ($when -eq 'beforeCreate') { $r = $c }
+        elseif ($c.Code -ne 0) { $r = @{ Code = -9; Out = "precondition failed: Create returned $($c.Code): $($c.Out)" } }   # a vacuous pass is not a pass
+        else { & $mutate $dir; $r = Invoke-Manifest 'Verify' $dir }
+        $ok = $r.Code -eq $expectExit
+        $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-manifest'; expected = "exit $expectExit"; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+        Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $r.Code, $expectExit)
+        if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 8 | Out-String) }
+    } finally { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+Test-Manifest 'N39' 'manifest positive control: nothing changed, only a Markdown report was edited -> PASS' 0 { param($d) Add-Content -LiteralPath (Join-Path $d 'docs/report.md') -Value 'edited after the measurement' }
+Test-Manifest 'N40' 'an executed binary was rebuilt/changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'target/release/mf-worker.exe') -Value 'rebuilt' }
+Test-Manifest 'N41' 'a build-relevant source file changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'poc/a/src/lib.rs') -Value '// edit' }
+Test-Manifest 'N42' 'a new source file appeared after the measurement' 1 { param($d) Set-Content -LiteralPath (Join-Path $d 'poc/a/src/extra.rs') -Value 'pub fn b() {}' }
+Test-Manifest 'N43' 'Cargo.lock changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'Cargo.lock') -Value 'changed' }
+Test-Manifest 'N44' 'the acceptance-criteria script changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'scripts/run-task005.ps1') -Value '# criteria weakened' }
+Test-Manifest 'N45' 'toolchain configuration changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'rust-toolchain.toml') -Value 'channel = "other"' }
+Test-Manifest 'N46' 'an executed binary was removed after the measurement' 1 { param($d) Remove-Item -LiteralPath (Join-Path $d 'target/release/mf-supervisor.exe') }
+Test-Manifest 'N47' 'Create refuses when a required binary (supervisor) is missing' 2 { param($d) Remove-Item -LiteralPath (Join-Path $d 'target/release/mf-supervisor.exe') } 'beforeCreate'
+Test-Manifest 'N48' 'a manifest that does not list a required component is incomplete (exit 2, not a pass)' 2 {
+    param($d)
+    $p = Join-Path $d 'm.json'; $m = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    $m.binaries = @($m.binaries | Where-Object { $_.path -ne 'mf-worker.exe' })
+    $m | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $p -Encoding utf8
+}
+Test-Manifest 'N49' 'an unreadable manifest is BLOCKED (exit 2), not a pass' 2 { param($d) Set-Content -LiteralPath (Join-Path $d 'm.json') -Value '{ not json' }
+# Through the real gate: Q-18 needs a manifest in measure mode, and a changed file after the manifest fails it.
+Test-Case 'N50' 'Q-18: no manifest given in measure mode (measurement cannot be attributed)' 'Q-18' 'BLOCKED' 2 { param($c) } @('-Mode', 'measure', '-Only', 'Q-18')
+$q18 = {
+    param($c, [bool]$mutate)
+    New-Item -ItemType Directory -Force -Path (Join-Path $c 'target/release') | Out-Null
+    foreach ($b in $fixtureBins) { Set-Content -LiteralPath (Join-Path $c "target/release/$b") -Value "binary $b" }
+    & pwsh -NoProfile -File (Join-Path $c 'scripts/measure-manifest.ps1') -Action Create -Path (Join-Path $c 'm.json') -Root $c -NoEnvironment | Out-Null
+    if ($mutate) { Add-Content -LiteralPath (Join-Path $c 'poc/toolchain-smoke/src/lib.rs') -Value '// changed after the measurement' }
+}
+Test-Case 'N51' 'Q-18 positive control: manifest matches the files' 'Q-18' 'PASS' 0 { param($c) & $q18 $c $false } @('-Mode', 'measure', '-Only', 'Q-18', '-ManifestPath', 'm.json')
+Test-Case 'N52' 'Q-18: a source changed after the manifest was written' 'Q-18' 'FAIL' 1 { param($c) & $q18 $c $true } @('-Mode', 'measure', '-Only', 'Q-18', '-ManifestPath', 'm.json')
 
 # ---------- report ----------
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

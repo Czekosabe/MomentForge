@@ -20,7 +20,7 @@ Każdy NOWY element zostawia port `ALPC Port` do końca życia MTA procesu, cho�
 ### R4. Kotwica MTA
 Proces utrzymuje apartament MTA (`CoIncrementMTAUsage`). Bez niej zakończenie ostatniego wątku MTA niszczy apartament, a kolejna sesja (nowy wątek) kończy się naruszeniem ochrony pamięci (zbuforowane fabryki WinRT).
 
-### R5. Izolacja procesowa — PROPOZYCJA do decyzji koordynatora (nie przyjęta)
+### R5. Izolacja procesowa — **zatwierdzona jako kierunek ograniczonego PoC (D-022, Task 005; zob. [ADR 0008](0008-capture-process-isolation.md))**; treść poniżej to oryginalna propozycja z P01-AR
 Sesja przechwytywania w procesie potomnym na źródło usuwa wzrost uchwytów związany z nowymi elementami (A07R `switch-process`: stałe 117/117/117 uchwytów w procesie nadrzędnym przez 20 źródeł). To środek **ograniczenia**, nie usunięcia przyczyny; koszt: start procesu na źródło, IPC dla enkodera, złożoność. Nie wolno ukrywać wycieku restartami aplikacji.
 
 ### R6. Klatki i tekstury

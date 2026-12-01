@@ -105,6 +105,42 @@ pub fn read_generation(hwnd: isize) -> Option<u64> {
     parse_generation(&String::from_utf16_lossy(&buf[..n as usize]))
 }
 
+/// What the system reports about the source right now (separated from the rules so that they can be tested without a
+/// window, including the simulated reuse of a window handle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observed {
+    /// The process opened at the start has exited.
+    pub process_exited: bool,
+    /// `IsWindow(hwnd)`.
+    pub is_window: bool,
+    /// Owner PID of the window, `None` when it has no owner thread.
+    pub owner_pid: Option<u32>,
+    /// Generation read from the window title.
+    pub generation: Option<u64>,
+}
+
+/// The identity rules (1)–(4) of the module documentation, in order of precedence.
+pub fn judge(id: &SourceIdentity, o: &Observed) -> Result<(), Loss> {
+    if o.process_exited {
+        return Err(Loss::ProcessExited);
+    }
+    if !o.is_window {
+        return Err(Loss::WindowGone);
+    }
+    let Some(pid) = o.owner_pid else {
+        return Err(Loss::WindowGone);
+    };
+    if pid != id.pid {
+        return Err(Loss::PidMismatch(pid));
+    }
+    if let Some(g) = id.generation
+        && o.generation != Some(g)
+    {
+        return Err(Loss::GenerationMismatch(o.generation));
+    }
+    Ok(())
+}
+
 /// Holds an open handle to the source process (keeps its PID from being reused) and checks the identity rules.
 #[derive(Debug)]
 pub struct Watch {
@@ -131,30 +167,26 @@ impl Watch {
     /// Checks all identity rules now. Cheap (a few syscalls); intended for a 50–100 ms cadence.
     pub fn check(&self) -> Result<(), Loss> {
         // SAFETY: valid process handle owned by `self`; timeout 0 = non-blocking poll.
-        if unsafe { WaitForSingleObject(self.process, 0) } == WAIT_OBJECT_0 {
-            return Err(Loss::ProcessExited);
-        }
+        let process_exited = unsafe { WaitForSingleObject(self.process, 0) } == WAIT_OBJECT_0;
         let hwnd = HWND(self.id.hwnd as *mut core::ffi::c_void);
         // SAFETY: plain query; an invalid handle simply returns FALSE (a recycled one names some window: rules 3/4 below).
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            return Err(Loss::WindowGone);
-        }
+        let is_window = unsafe { IsWindow(Some(hwnd)) }.as_bool();
         let mut pid = 0u32;
         // SAFETY: `pid` is a live local.
         let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if tid == 0 {
-            return Err(Loss::WindowGone);
-        }
-        if pid != self.id.pid {
-            return Err(Loss::PidMismatch(pid));
-        }
-        if let Some(g) = self.id.generation {
-            let now = read_generation(self.id.hwnd);
-            if now != Some(g) {
-                return Err(Loss::GenerationMismatch(now));
-            }
-        }
-        Ok(())
+        judge(
+            &self.id,
+            &Observed {
+                process_exited,
+                is_window,
+                owner_pid: (is_window && tid != 0).then_some(pid),
+                generation: if is_window && self.id.generation.is_some() {
+                    read_generation(self.id.hwnd)
+                } else {
+                    None
+                },
+            },
+        )
     }
 
     /// The identity this watch verifies.
@@ -185,6 +217,84 @@ mod tests {
         // the LAST marker wins, so a window cannot spoof an older generation by prepending text
         let t = format!("{} g={:016X}", title_for(1), 2u64);
         assert_eq!(parse_generation(&t), Some(2));
+    }
+
+    fn ident(generation: Option<u64>) -> SourceIdentity {
+        SourceIdentity {
+            hwnd: 0x1234,
+            pid: 100,
+            generation,
+        }
+    }
+
+    fn live(pid: u32, generation: Option<u64>) -> Observed {
+        Observed {
+            process_exited: false,
+            is_window: true,
+            owner_pid: Some(pid),
+            generation,
+        }
+    }
+
+    /// Deterministic simulation of a recycled window handle (Task 005): the system cannot be forced to reuse an HWND, but
+    /// every way in which a reused value could look is a state the rules must reject.
+    #[test]
+    fn simulated_hwnd_reuse_is_always_detected() {
+        let id = ident(Some(0xAAAA));
+        // the original window
+        assert_eq!(judge(&id, &live(100, Some(0xAAAA))), Ok(()));
+        // the same handle value now names a window of ANOTHER process
+        assert_eq!(
+            judge(&id, &live(777, Some(0xAAAA))),
+            Err(Loss::PidMismatch(777))
+        );
+        // the same value, same PID (the source created a new window), another generation
+        assert_eq!(
+            judge(&id, &live(100, Some(0xBBBB))),
+            Err(Loss::GenerationMismatch(Some(0xBBBB)))
+        );
+        // a new window of the same process that carries no marker at all
+        assert_eq!(
+            judge(&id, &live(100, None)),
+            Err(Loss::GenerationMismatch(None))
+        );
+        // the handle no longer names any window
+        let gone = Observed {
+            is_window: false,
+            owner_pid: None,
+            generation: None,
+            process_exited: false,
+        };
+        assert_eq!(judge(&id, &gone), Err(Loss::WindowGone));
+        // a window without an owner thread is gone too
+        let orphan = Observed {
+            owner_pid: None,
+            ..live(100, Some(0xAAAA))
+        };
+        assert_eq!(judge(&id, &orphan), Err(Loss::WindowGone));
+    }
+
+    #[test]
+    fn precedence_and_unverified_foreign_windows() {
+        let id = ident(Some(1));
+        // the exited process wins over everything else
+        let all_bad = Observed {
+            process_exited: true,
+            is_window: false,
+            owner_pid: None,
+            generation: None,
+        };
+        assert_eq!(judge(&id, &all_bad), Err(Loss::ProcessExited));
+        // a foreign window without a published generation is judged by process/handle/PID only (documented limitation)
+        let foreign = ident(None);
+        assert_eq!(judge(&foreign, &live(100, None)), Ok(()));
+        assert_eq!(
+            judge(&foreign, &live(5, None)),
+            Err(Loss::PidMismatch(5)),
+            "a PID mismatch is still caught without a generation"
+        );
+        // a changing generation for an unverified identity cannot be noticed: this is exactly the limitation
+        assert_eq!(judge(&foreign, &live(100, Some(9))), Ok(()));
     }
 
     #[test]

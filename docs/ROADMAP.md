@@ -11,7 +11,7 @@
 | Faza | Nazwa | Zależy od | Status |
 |---|---|---|---|
 | 00 | Project Foundation | — | **ZAMKNIĘTA 2026-11-30 (zatwierdzona przez koordynatora)** — zob. [phases/PHASE_00_FOUNDATION.md](phases/PHASE_00_FOUNDATION.md#zamknięcie-phase-00) |
-| 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — P01-0 wykonane** (toolchain + measurement harness + quality gate v1; raport: [phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md), oczekuje na przegląd koordynatora); **P01-0R wykonane; P01-A wykonane (niezatwierdzone) i P01-AR wykonane (niezatwierdzone, [raport](phases/PHASE_01_P01_AR_CAPTURE_RELIABILITY.md)); P01-B…P01-Z NOT STARTED** |
+| 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — P01-0 wykonane** (toolchain + measurement harness + quality gate v1; raport: [phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md), oczekuje na przegląd koordynatora); **P01-0R wykonane; P01-A, P01-AR i Task 005 wykonane (niezatwierdzone; [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md)); P01-B…P01-Z NOT STARTED** |
 | 02 | Media Core & Library | 01 | NOT STARTED |
 | 03 | Media Player | 02 (probe/media-core), 01-G | NOT STARTED |
 | 04 | Clip Editor | 03 | NOT STARTED |
@@ -41,6 +41,7 @@
 - **Ryzyka:** R-01…R-08 (zob. [KNOWN_ISSUES.md](KNOWN_ISSUES.md#rejestr-ryzyk-i-niewiadomych)).
 - **Start:** zadanie zatwierdzone + toolchain. **Koniec:** raport, ADR, decyzje architektoniczne gotowe do zatwierdzenia przez koordynatora.
 - **P01-AR (Task 004) ✔ wykonane, niezatwierdzone:** [raport](phases/PHASE_01_P01_AR_CAPTURE_RELIABILITY.md) — fundament przechwytywania (scheduler, tożsamość źródła, ograniczona pamięć); FAIL zachowane: A04R, A07R `same-item`, A11R; AR-03 (uchwyty przy zmianie źródła) otwarte. Rekomendowane dalej: decyzje koordynatora (izolacja procesowa, kryteria A04R), potem P01-D.
+- **Task 005 (2026-12-01) ✔ wykonane, niezatwierdzone, bez commita:** [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md) — izolacja procesowa capture (Supervisor + Worker, [ADR 0008](adr/0008-capture-process-isolation.md), D-022 zatwierdzona jako kierunek PoC), nowe kryteria A04R2/A07R2/A11R2, manifest pomiarowy (Q-18), rewalidacja H01–H10 i capture na zamrożonym buildzie. **PASS:** A03F, A15F, A06F, A07R2-A/B, A08F, A09F, A11R2, A12, A13F, A14F, H01–H05; **FAIL (zachowane):** A04R2 (1 pominięty slot), H10@1000 ms ×3 (koszt odczytu wątków zależny od systemu); **NOT RUN:** A10F. AR-03 spełnione jako ograniczenie zasobów w zatwierdzonym modelu procesowym (ryzyko pierwotnej przyczyny L-18 otwarte). Domknięte w Task 006 część A: **A04R3 PASS, H10R PASS** (D-031), lokalny commit fundamentu; A10F przeniesione do P01-D.
 - **Stan (2026-11-30, przed P01-AR):** P01-0 ✔ (toolchain, harness, Quality Gate v1) · **P01-0R ✔** (hardening harnessu: [raport](phases/PHASE_01_P01_0R_HARNESS_HARDENING.md)) · **P01-A ✔ wykonane** (capture obrazu na własnym oknie testowym i jednym monitorze: [raport](phases/PHASE_01_P01_A_VIDEO_CAPTURE.md); A03 PASS, A04/A06/A07 FAIL zachowane; niezacommitowane) · P01-B…P01-Z NIE rozpoczęte. Phase 01 nie jest ukończona.
 
 ## Phase 02 — Media Core & Library

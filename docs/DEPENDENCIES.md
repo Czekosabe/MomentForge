@@ -38,3 +38,7 @@ Zasada ograniczania: minimalna liczba zależności; żadnych frameworków UI, bi
 | FFmpeg 8.1 (Gyan „full”, lokalnie) | referencja testowa i narzędzie deweloperskie | build GPL — **nie dystrybuować, nie wkładać do repo** (ADR 0003) |
 | rustup 1.29.3 / Rust 1.100.1 (MSVC) | kompilator i narzędzia (instalacja za zgodą D-010) | oficjalna dystrybucja rust-lang; toolchain niepodpisany Authenticode; przypięty w `rust-toolchain.toml` |
 | Visual Studio 2019 Community 16.11.43 (MSVC 14.29, linker 14.29.30158) i Windows SDK 10.0.19041.0 | linker i biblioteki systemowe dla targetu MSVC | istniejąca instalacja; Community — licencja VS (użycie indywidualne) |
+
+## Zmiany w Task 005 (2026-12-01)
+
+**Brak nowych zależności zewnętrznych** i brak zmian `Cargo.lock` (16 pakietów zewnętrznych, Q-12 PASS; audyt i `cargo deny` PASS — [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md)). Nowe moduły (`ipc`, `supervisor`, `worker`, `isolation`, `criteria`, `phases`) i binaria (`mf-supervisor`, `mf-worker`, `mf-fake-worker`) korzystają wyłącznie z biblioteki standardowej, istniejącego crate'a `measurement-harness` i już zarejestrowanego `windows`. Nie wprowadzono zewnętrznych bibliotek RPC, serializacji ani asynchroniczności (protokół sterujący to tekstowe linie, [ADR 0008](adr/0008-capture-process-isolation.md)).

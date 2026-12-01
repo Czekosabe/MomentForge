@@ -76,6 +76,19 @@ Zasady zachowane: testy nie są wyłączane (`#[ignore]` brak), asercje nie był
 - Scenariusze rzeczywiste: `scripts/run-p01ar.ps1` (A03R–A15; kryteria zarejestrowane w nagłówku); cykle życia: `mf-capture lifecycle --scenario …`; diagnostyka uchwytów: `mf-capture leakprobe` + spis typów.
 - Test niestabilny L-13 zastąpiony deterministycznym „spójne albo oznaczone”; 40/40 powtórzeń `win::tests` bez błędu.
 
+## 6c. Stan implementacji (Task 005, 2026-12-01)
+
+- **Nowe testy jednostkowe/integracyjne w `capture-poc`** (łącznie `cargo test --workspace`: 160 testów w pre-freeze): `ipc` (protokół workera: format/parsowanie, odrzucanie śmieci i zbyt długich linii), `supervisor` (klasyfikacja każdego zakończenia, ograniczony czytnik linii, limit jednego workera, śledzenie postępu), `criteria` (A07R2: progi zarejestrowane przed pomiarem, „nowe maksima”, Theil–Sen, przypadki skoku/trendu/ALPC), `phases` (A04R2: syntetyczny łańcuch idealny, błędne id, pominięty slot, błąd PTS, brak wiersza slotu, brak fazy statycznej, populacje liczników, dokładna oś czasu), `identity` (**deterministyczna symulacja ponownego użycia HWND**: inny PID, inna generacja, brak znacznika, okno zniknęło, pierwszeństwo reguł, ograniczenie okien obcych).
+- **`tests/supervisor_fake.rs` (13 testów, bez GPU i okna)** z `mf-fake-worker` (test double protokołu): normalny koniec, anulowanie (kontrolowane, bez terminacji), timeout, utrata źródła (bez restartu), awaria workera (kod wyjścia), błąd inicjalizacji, zawieszony worker (STOP → grace → terminacja jobu), worker ignorujący STOP, nagłe zabicie, **potomek workera ginie z jobem**, śmieci i zbyt długie linie w protokole, **limit jednego aktywnego workera**, domyślna specyfikacja weryfikuje źródło. Każdy test ma własne limity czasu; job gwarantuje brak pozostałości.
+- **Harness:** `a11r2_total_tick_cost_split_and_gpu_read_time_stamps_are_reported` (pełny koszt ticku, podział z/bez odczytu GPU, błąd interwału, `gpu_reads.csv` z jawnymi znacznikami).
+- **Testy negatywne bramek:** N39–N52 (manifest pomiarowy i Q-18; zob. [QUALITY_GATES §6](QUALITY_GATES.md#6-task-005--manifest-pomiarowy-i-zasada-commita)); `scripts/test-gates.ps1` ma teraz ścisłą kontrolę katalogu tymczasowego przed każdym usunięciem (`Assert-GateScratch`).
+- **Scenariusze rzeczywiste:** `scripts/run-task005.ps1` (A03F, A04R2+A15F, A05F, A06F, A07R2-A/B, A08F, A09F, A10F, A11R2, A13F, A14F; kryteria w nagłówku, tryb `-Mini` tylko do sprawdzania samego skryptu) oraz `quality.ps1 -Mode measure` (H01–H10). Mapowanie 10 wymaganych testów cyklu życia: [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md).
+
+## 6d. Stan implementacji (Task 006, część A)
+
+- `phases`: `SkipPolicy::{STRICT, A04R3}`; testy `a04r3_tolerates_isolated_skips_but_not_runs_or_too_many` (jeden pominięty slot dopuszczony przez A04R3 i odrzucony przez A04R2; seria 3 odrzucona; > 0,1% odrzucone), `a04r3_reports_age_drift_but_judges_the_output_timeline_drift` (wiek klatki raportowany, dryf osi wyjściowej oceniany). `mf-capture a04r2 --policy a04r3`.
+- `scripts/run-task005.ps1`: scenariusze `A04R3`, `H10R` (profil Standard z `scripts/harness-profiles.ps1`).
+
 ## 7. Środowiska testowe
 
 Laptop referencyjny: [ENVIRONMENT.md](ENVIRONMENT.md) (AMD Ryzen 5 5600H + RTX 3060 Laptop, Windows 11). Ograniczenia: jedna konfiguracja sprzętowa (brak Intel QSV, brak AMD dGPU, brak Windows 10) — zakres wsparcia w dokumentacji musi to odzwierciedlać (R-12). CI zdalne: nie ustalono (brak zdalnego repo; wymaga zgody właściciela).

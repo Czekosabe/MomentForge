@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use mf_harness::json::Json;
 use mf_harness::win::ProcessProbe;
 
+use crate::criteria;
 use crate::handles;
 use crate::identity::{self, SourceIdentity};
 use crate::wgc::{ItemMode, WgcConfig, release_cached_item, run};
@@ -34,6 +35,9 @@ pub const MAX_SLOPE_HANDLES_PER_CYCLE: f64 = 0.1;
 pub const MAX_RESIDUAL_HANDLES: i64 = 4;
 /// Settle time before the final measurement.
 pub const FINAL_SETTLE_MS: u64 = 2000;
+/// Scenario name of A07R2-A (Task 005): the same active source and item reused for many short cycles, judged by
+/// `criteria` (warm-up 5, baseline after it, Theil–Sen trends, ALPC series).
+pub const R2A: &str = "reuse-r2";
 
 /// Parameters of a lifecycle run.
 #[derive(Debug, Clone)]
@@ -52,12 +56,21 @@ pub struct Params {
     pub adapter_luid: Option<String>,
 }
 
-struct SourceProc {
+/// A synthetic source process owned by the test driver (killed on drop; only OUR `mf-source` is ever touched).
+#[derive(Debug)]
+pub struct SourceProc {
     child: Child,
 }
 
 impl SourceProc {
-    fn stop(&mut self) {
+    /// PID of the source process.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Stops the source (idempotent).
+    pub fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -74,9 +87,34 @@ fn spawn_source(
     tag: &str,
     duration_s: f64,
 ) -> Result<(SourceProc, SourceIdentity), String> {
-    let ready = p.out_dir.join(format!("ready-{tag}.txt"));
-    let log = p.out_dir.join(format!("src-{tag}.csv"));
+    spawn_synthetic_source(
+        &p.source_exe,
+        &p.out_dir,
+        tag,
+        duration_s,
+        p.adapter_luid.as_deref(),
+    )
+}
+
+/// Starts one of our own synthetic windows (`mf-source`, 720p30 animation) and waits for its ready file.
+pub fn spawn_synthetic_source(
+    source_exe: &std::path::Path,
+    out_dir: &std::path::Path,
+    tag: &str,
+    duration_s: f64,
+    adapter_luid: Option<&str>,
+) -> Result<(SourceProc, SourceIdentity), String> {
+    let ready = out_dir.join(format!("ready-{tag}.txt"));
+    let log = out_dir.join(format!("src-{tag}.csv"));
     let _ = std::fs::remove_file(&ready);
+    let p = Params {
+        scenario: String::new(),
+        cycles: 0,
+        cycle_s: 0.0,
+        out_dir: out_dir.to_path_buf(),
+        source_exe: source_exe.to_path_buf(),
+        adapter_luid: adapter_luid.map(str::to_string),
+    };
     let mut cmd = Command::new(&p.source_exe);
     cmd.args([
         "--ready-file",
@@ -246,6 +284,7 @@ pub fn run_scenario(p: &Params) -> Result<Json, String> {
     let mut live_left = 0.0f64;
     let mut census_warm: Option<Vec<handles::OwnHandle>> = None;
     let mut window_pids: Vec<u32> = Vec::new();
+    let mut alpc_after: Vec<f64> = Vec::new();
     for c in 0..p.cycles as usize {
         // identity for this cycle
         let mut switch_src: Option<SourceProc> = None;
@@ -350,6 +389,15 @@ pub fn run_scenario(p: &Params) -> Result<Json, String> {
         handles_after.push(m.handles.unwrap_or(0) as f64);
         private_after.push(m.private_bytes.unwrap_or(0) as f64);
         ws_after.push(m.working_set.unwrap_or(0) as f64);
+        if scenario == R2A {
+            // A07R2-A: the ALPC port count is part of the registered criteria, so it is read after every cycle
+            alpc_after.push(
+                handles::by_type(&handles::census())
+                    .get("ALPC Port")
+                    .copied()
+                    .unwrap_or(0) as f64,
+            );
+        }
         if c + 1 == WARMUP_CYCLES {
             census_warm = Some(handles::census());
         }
@@ -370,7 +418,47 @@ pub fn run_scenario(p: &Params) -> Result<Json, String> {
     let sl = slope(&post);
     let residual = end_handles - handles_after[WARMUP_CYCLES - 1];
     let priv_slope_mib_per_cycle = slope(&private_after[WARMUP_CYCLES..]) / 1_048_576.0;
-    let verdict = if scenario == "new-item-direct" {
+    let nums = |v: &[f64]| Json::Arr(v.iter().map(|x| Json::Num(*x)).collect());
+    let mut r2_json: Vec<(String, Json)> = Vec::new();
+    let verdict = if scenario == R2A {
+        // Task 005 pre-registered criteria (poc/capture-poc/src/criteria.rs); warm-up = criteria::WARMUP_CYCLES
+        let end_alpc = by_type_end.get("ALPC Port").copied().unwrap_or(0) as f64;
+        let mut checks = criteria::evaluate(&criteria::Series {
+            handles: &handles_after,
+            alpc: &alpc_after,
+            final_handles: end_handles,
+            final_alpc: end_alpc,
+        });
+        checks.push(criteria::Check {
+            name: "all_cycles_ended_as_expected",
+            ok: unexpected == 0,
+            detail: format!("{unexpected} unexpected cycle outcomes"),
+        });
+        checks.push(criteria::Check {
+            name: "no_live_frames_or_leased_textures_after_close",
+            ok: live_left == 0.0 && leases_left == 0.0,
+            detail: format!("live frames {live_left}, leased textures {leases_left}"),
+        });
+        let ok = criteria::all_ok(&checks);
+        r2_json.push(("alpc_after_each_cycle".into(), nums(&alpc_after)));
+        r2_json.push(("alpc_final_after_settle".into(), Json::Num(end_alpc)));
+        r2_json.push((
+            "r2_checks".into(),
+            Json::Arr(
+                checks
+                    .iter()
+                    .map(|c| {
+                        Json::obj([
+                            ("name", Json::str(c.name)),
+                            ("ok", Json::Bool(c.ok)),
+                            ("detail", Json::str(c.detail.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+        Json::str(if ok { "PASS" } else { "FAIL" })
+    } else if scenario == "new-item-direct" {
         Json::str("BASELINE (no verdict; documents the defect)")
     } else if unexpected == 0
         && sl <= MAX_SLOPE_HANDLES_PER_CYCLE
@@ -380,8 +468,7 @@ pub fn run_scenario(p: &Params) -> Result<Json, String> {
     } else {
         Json::str("FAIL")
     };
-    let nums = |v: &[f64]| Json::Arr(v.iter().map(|x| Json::Num(*x)).collect());
-    Ok(Json::obj([
+    let mut out = Json::obj([
         ("scenario", Json::str(scenario)),
         ("cycles", Json::UInt(u64::from(p.cycles))),
         ("cycle_s", Json::Num(p.cycle_s)),
@@ -446,7 +533,11 @@ pub fn run_scenario(p: &Params) -> Result<Json, String> {
             }),
         ),
         ("verdict", verdict),
-    ]))
+    ]);
+    if let Json::Obj(f) = &mut out {
+        f.extend(r2_json);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

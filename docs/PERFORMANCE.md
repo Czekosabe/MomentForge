@@ -193,3 +193,34 @@ Pełne tabele, polecenia i hashe binariów: [raport P01-AR §13](phases/PHASE_01
 | Podstawa czasu | QPF 10 MHz; `SystemRelativeTime` późniejszy niż callback w 100% dostaw (p50 −14,1 ms) i niż `Present` (+18,1 ms) |
 
 Zarejestrowane FAIL (zachowane): A04R (`max_repeat_run`), A07R `same-item` (nachylenie 0,103 > 0,1; przebiegi uzupełniające 40 cykli PASS), A11R. Ważność: jedno urządzenie, jedno okno, 1 przebieg; Windows 11 (R-19); procesy SteelSeries uruchomione (R-16).
+
+### 7.5. Task 005: rewalidacja końcowa na zamrożonym buildzie (2026-12-01; własne okno syntetyczne, WGC; Windows 11; AMD iGPU `…1159D` renderuje i przechwytuje; plan Ultimate Performance; n = 1 przebieg 10-minutowy na scenariusz)
+
+Źródło każdej liczby: [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md) i pliki w `perf-results/task005/` oraz `perf-results/p010/results-measure-20261201-091714.json`; manifest `perf-results/task005/manifest-final.json` (źródła, konfiguracja, skrypty i 8 binariów o zapisanych SHA-256 — niezmienione po pomiarach). Dotyczy **modelu Supervisor + Worker**, nie aplikacji.
+
+| Pomiar | Wynik |
+|---|---|
+| A03F: 1080p60, 10 min, worker + scheduler CFR 60 | **99,994%** unikalnych klatek (kryterium ≥ 99,5%); sloty 35 995 `New` / 1 `Repeated` / **4 pominięte**; opóźnienie ticku p50 0,59 / p95 1,22 / max 14,1 ms; kopia GPU 0,49 ms; prywatna pamięć workera STABLE (−0,10 MiB po rozgrzewce), WS max 20,5 MiB, VRAM dedykowana 51,1 MiB stała; supervisor 99 uchwytów stałe, WS 5,7 MiB, CPU 0,003% |
+| Narzut izolacji procesowej | start workera → pierwszy postęp 388 ms; zakończenie kontrolowane 25–32 ms od `STOP`; supervisor: 99 uchwytów, 0,003% rdzenia, 1 MiB prywatnej pamięci |
+| A04R2 (statyk 240 s) | **FAIL** (1 pominięty slot w fazie animowanej); statyk: 14 339/14 339 slotów z poprawnym id, 0 błędów PTS/osi czasu; 17 598 slotów z tym samym id co poprzedni |
+| A15F (10 min animacja–statyk–animacja) | PASS: prywatna pamięć workera STABLE 15,21 → 15,25 MiB, uchwyty 276 → 272, dzierżawy 0, 1 pominięty slot z 36 000 |
+| A07R2-A (2 × 40 cykli tego samego elementu) | PASS ×2: uchwyty baseline 194 → końcowo 195 / 196 (jednorazowy skok `Event`+wątek), ALPC 10 → 9 / 10 |
+| A07R2-B (2 × 20 zmian źródła, izolacja) | PASS ×2: uchwyty supervisora 118 stałe, ALPC 1 stały, Job 0 / Process 1 / File 16 stałe, 0 pozostałych procesów |
+| A06F utrata źródła | 14/14, wykrycie 54–79 ms (≤ 2000 ms) |
+| A08F przeciążenie odbiornika | 901 pominiętych slotów (raportowane), max 3 klatki naraz, pula max 2 dzierżawy, 0 na końcu |
+| A11R2 profil GPU (3 × 180 s) | p95 całkowitego kosztu ticku 1,63–2,24 ms (< 5), CPU harnessu ≤ 0,05%, błąd interwału p95 0,36–0,41 ms, odczyt GPU średnio 1,15–1,67 ms, 36 odczytów w odstępach 5000 ± 1,4 ms, 0 spóźnionych ticków |
+| H10 @1000 ms ×3 (180 s) | **FAIL ×3**: p95 kosztu ticku 11,1–11,8 ms (< 5 ms wymagane), zdominowany przez odczyt wątków co 5 s (p95 12,2–15,5 ms; zależny od stanu systemu: 4,8 → 11,7 → 12–15 ms w kolejnych sesjach); kontrola A/B z harnessem `9bc7493` w tym samym stanie systemu: ten sam koszt (brak regresji); ticki bez odczytu wątków p95 0,84 ms |
+| A12 (DXGI, monitor, za zgodą) | PASS: 2 210 aktualizacji, 99,944% zgodności ze źródłem, odzysk po symulowanej utracie dostępu 1/1 |
+| A14F podstawa czasu | 5 083 wierszy, 0 niezgodności, QPF 10 MHz w obu procesach |
+
+Zastrzeżenia: jedno urządzenie, własne okno (nie gra), n = 1 na scenariusz, procesy SteelSeries aktywne (R-16), Windows 11 (R-19); VRAM dotyczy procesu workera (liczniki per PID), nie całego adaptera (L-26); `STABLE` ≠ dowód braku wycieku (L-15, L-27). Wartości historyczne (§7.1–§7.4), w tym FAIL A04R, A07R `same-item`, A11R, **nie zostały zmienione**.
+
+### 7.6. Task 006, część A: A04R3 i H10R (2026-12-01; zamrożony build `task006-a-1`; własne okno syntetyczne; n = 1 / 3 przebiegi)
+
+Źródło: `perf-results/task006/results-task006-a.json`, manifest `perf-results/task006/manifest-a.json`, [raport końcowy §P](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md#p-formalne-domknięcie-capture-task-006-część-a-2026-12-01).
+
+| Pomiar | Wynik |
+|---|---|
+| A04R3 (90 s animacja – 120 s statyk – 90 s animacja, 720p60, CFR 60) | **PASS**: 0 z 18 000 pominiętych slotów, statyk 7 140/7 140 slotów z poprawnym id, PTS i oś czasu dokładne, brak fałszywej utraty źródła, prywatna pamięć workera −0,14 MiB, opóźnienie ticku p95 1,72 ms |
+| H10R (profil Standard, 3 × 180 s) | **PASS**: p95 całkowitego kosztu próbki 0,30–0,32 ms (< 5), CPU 0–0,009% (< 1%), working set 5,5 MiB (< 20), błąd interwału p95 0,375 ms (< 20), 0 spóźnionych ticków |
+

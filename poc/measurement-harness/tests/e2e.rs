@@ -244,6 +244,74 @@ fn h07_unavailable_gpu_data_is_reported_not_zeroed() {
     );
 }
 
+/// Task 005 (A11R2): the summary reports the TOTAL tick cost (including the GPU read) with its split, the absolute interval
+/// error, and every GPU read carries explicit start/end time stamps in `gpu_reads.csv`.
+#[test]
+fn a11r2_total_tick_cost_split_and_gpu_read_time_stamps_are_reported() {
+    let s = Scratch::new("a11r2");
+    let out = s.path().to_str().unwrap();
+    let mut a = common(
+        out,
+        "a11r2",
+        &[
+            "--duration-s",
+            "4",
+            "--gpu",
+            "--gpu-interval-ms",
+            "1000",
+            "--threads-interval-ms",
+            "0",
+            "--",
+        ],
+    );
+    a.extend([TARGET, "idle", "--duration-s", "6"]);
+    let (code, stdout, stderr) = harness(&a);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let dir = s.run_dir();
+    let summary = read(&dir, "summary.json");
+    for key in [
+        "tick_total_cost_us_incl_gpu_read",
+        "tick_total_cost_us_ticks_without_gpu_read",
+        "tick_total_cost_us_first_half",
+        "tick_total_cost_us_second_half",
+        "interval_error_abs_ms",
+    ] {
+        assert!(
+            summary.contains(&format!("\"{key}\": {{")),
+            "{key}: {summary}"
+        );
+    }
+    // threads are off in this profile and must be reported as such, never as zero
+    assert!(summary.contains("DISABLED"), "{summary}");
+    // GPU reads happened (cadence 1 s over 4 s), each one is stamped; the stamps strictly increase and the end follows the start
+    let reads = read(&dir, "gpu_reads.csv");
+    let rows: Vec<Vec<f64>> = reads
+        .lines()
+        .skip(1)
+        .map(|l| {
+            l.split(',')
+                .map(|v| v.parse::<f64>().unwrap_or(f64::NAN))
+                .collect()
+        })
+        .collect();
+    assert!(rows.len() >= 3, "{reads}");
+    for w in rows.windows(2) {
+        assert!(w[1][2] > w[0][2], "read start times must increase: {reads}");
+    }
+    for r in &rows {
+        assert_eq!(r.len(), 6, "{reads}");
+        assert!(
+            r[3] >= r[2] && r[4] > 0.0,
+            "end >= start, cost > 0: {reads}"
+        );
+    }
+    // every GPU read tick is counted in the "with" series, the others in the "without" series
+    assert!(
+        summary.contains("\"tick_total_cost_us_ticks_with_gpu_read\": {"),
+        "{summary}"
+    );
+}
+
 #[test]
 fn h07_protected_system_process_is_handled_without_panic() {
     let snap = win::process_snapshot().unwrap();

@@ -4,6 +4,24 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-01 — Task 006, część A — formalne domknięcie capture (A04R3, H10R)
+**Dodano**
+- `phases::SkipPolicy::A04R3` (≤ 0,1% pominiętych slotów, ≤ 2 kolejne, dryf osi wyjściowej ≤ 1 ms; wiek klatki tylko raportowany), `mf-capture a04r2 --policy a04r3`, scenariusze `A04R3` i `H10R` w `scripts/run-task005.ps1`, `scripts/harness-profiles.ps1` (profile Standard/Gpu/Diagnostic jako zapisane konfiguracje istniejących opcji), D-031…D-033.
+**Wyniki (zamrożony build `task006-a-1`, 14,4 min aktywnego pomiaru):** A04R3 **PASS** (0/18 000 pominiętych, statyk 7 140/7 140 poprawnych); H10R **PASS** (p95 kosztu próbki 0,30–0,32 ms, CPU ≤ 0,009%, WS 5,5 MiB). Historyczne FAIL A04R2 i H10@1000 ms zachowane; A10F NOT RUN (przeniesione do P01-D).
+
+### 2026-12-01 — Task 005 — Capture PoC Final Acceptance & Process Isolation (bez commita)
+**Dodano**
+- `poc/capture-poc`: model **Supervisor + Capture Worker** (D-022, [ADR 0008](docs/adr/0008-capture-process-isolation.md)): `supervisor.rs`, `worker.rs`, `ipc.rs`, `isolation.rs`, binaria `mf-supervisor`, `mf-worker`, `mf-fake-worker` (test double protokołu); `criteria.rs` (A07R2), `phases.rs` (A04R2), `lifecycle` scenariusz `reuse-r2`; `mf-capture a04r2`; `tests/supervisor_fake.rs` (13 testów cyklu życia bez GPU); deterministyczna symulacja ponownego użycia HWND (`identity::judge`).
+- Harness: pełny koszt ticku z odczytem GPU i jego podział, błąd interwału, `gpu_reads.csv` (jawne znaczniki odczytów GPU) — profil A11R2.
+- `scripts/measure-manifest.ps1` (manifest pomiarowy Create/Verify), kontrola **Q-18** w `quality.ps1 -Mode measure -ManifestPath`, `scripts/run-task005.ps1` (A03F, A04R2+A15F, A05F, A06F, A07R2-A/B, A08F, A09F, A10F, A11R2, A13F, A14F; kryteria w nagłówku), testy negatywne N39–N52 (58 przypadków łącznie).
+- ADR 0008; D-026…D-030; L-25…L-28; reguły w CLAUDE.md/AGENTS.md (commit = zgoda + warunki; bezpieczeństwo PowerShell; identyfikowalność pomiarów); raport `docs/phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md`; dopiski w raportach P01-0R i P01-AR.
+**Zmieniono**
+- `wgc.rs`: opcjonalny dziennik slotów (`slot_log`), licznik postępu pętli (`progress`) i test-only hak zawieszenia; `FrameLog` z parametrem nagłówka. `identity.rs`: reguły tożsamości wydzielone do czystej funkcji `judge`. Q-17 obejmuje wszystkie binaria PoC. `scripts/test-gates.ps1`: ścisła kontrola katalogu tymczasowego przed usunięciem, czyszczenie współdzielonego katalogu docelowego na starcie (stary artefakt z wstrzykniętym defektem dawał fałszywy FAIL kontroli pozytywnej).
+- D-022 ZATWIERDZONA jako kierunek ograniczonego PoC; `9bc7493` oznaczony jako lokalny checkpoint nieukończonej pracy.
+**Wyniki (zamrożony build, manifest `task005-final-1`, ok. 89,6 min pomiarów):** PASS — A03F 99,994%, A15F, A05F, A06F (54–79 ms), A07R2-A ×2, A07R2-B ×2 (supervisor 118 uchwytów, 1 port ALPC stałe), A08F, A09F, A11R2 ×3 (p95 ≤ 2,24 ms), A12 (za zgodą), A13F, A14F, H01–H05; **FAIL zachowane — A04R2 (1 pominięty slot), H10@1000 ms ×3 (11,1–11,8 ms; brak regresji względem `9bc7493`, kontrola A/B)**; NOT RUN — A10F. `quality.ps1 -Mode full -Strict`: 16 PASS, 160 testów; `test-gates.ps1`: 58/58.
+**Brak zmian:** zależności zewnętrzne, `unsafe` (137 miejsc), `Cargo.lock`, logo, historia Git (brak commita w tym zadaniu).
+
+
 ### 2026-11-30 — Task 004 — P01-0R Closure & P01-AR: niezawodność przechwytywania obrazu i scheduler klatek
 **Dodano**
 - `poc/capture-poc`: `scheduler.rs` (Frame Scheduler: CFR/VFR, arytmetyka wymierna, raport pominiętych slotów, 18 testów deterministycznych w tym 24 h), `texpool.rs` (ograniczona pula tekstur GPU + pomiar czasu kopii GPU), `stream_stats.rs` (histogramy o stałym rozmiarze, `IdTracker`), `identity.rs` (tożsamość źródła: proces/HWND/PID/generacja), `handles.rs` (spis typów uchwytów własnego procesu), `lifecycle.rs` (scenariusze cyklu życia A07R); generacja okna w `mf-source`, fazy `--phases`, znacznik chwili zamknięcia.

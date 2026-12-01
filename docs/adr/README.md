@@ -20,3 +20,4 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0005](0005-process-control-and-thread-metric.md) | Kontrola drzewa procesów testowych i metryka wątków (P01-0R) | **Accepted** dla poc/measurement-harness |
 | [0006](0006-windows-bindings-p01-a.md) | Wiązania Windows dla PoC P01-A (windows vs windows-sys) | **Proposed** (decyzja badawcza) |
 | [0007](0007-capture-lifecycle-scheduling-time.md) | Cykl życia źródła capture, scheduler klatek i podstawa czasu (P01-AR) | **Proposed** (reguły z PoC; izolacja procesowa = propozycja) |
+| [0008](0008-capture-process-isolation.md) | Izolacja procesowa przechwytywania: Supervisor + Capture Worker (D-022) | **Accepted** jako kierunek ograniczonego PoC (nie ostateczna architektura; pierwotna przyczyna ALPC nadal niewyjaśniona) |

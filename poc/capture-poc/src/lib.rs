@@ -5,14 +5,20 @@
 #![deny(unsafe_code)] // modules that need FFI opt in with their own #![allow(unsafe_code)]
 
 pub mod compare;
+pub mod criteria;
 pub mod dxgi_dup;
 pub mod gpuinfo;
 pub mod handles;
 pub mod identity;
 pub mod ids;
+pub mod ipc;
+pub mod isolation;
 pub mod lifecycle;
+pub mod phases;
 pub mod scheduler;
 pub mod source;
 pub mod stream_stats;
+pub mod supervisor;
 pub mod texpool;
 pub mod wgc;
+pub mod worker;

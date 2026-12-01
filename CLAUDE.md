@@ -49,9 +49,13 @@ Nie zapisuj w dokumentach surowych transkrypcji rozmów — tylko trwałe ustale
 - Nie obchodź anti-cheat ani ochrony treści.
 - **Nie zaczynaj kolejnej fazy bez osobnego zadania zatwierdzonego przez właściciela/koordynatora.**
 
+- **Commit = zgoda właściciela ORAZ spełnione warunki tej zgody** (np. zaliczone bramki). Zgoda nie oznacza pozwolenia na zapis dowolnego stanu. `9bc7493` to lokalny checkpoint nieukończonej pracy, nie baseline; historii nie przepisujemy.
+- **PowerShell:** funkcje pomocnicze tylko z jednoznaczną nazwą i przedrostkiem projektu (`Get-MfX`), sprawdzone `Get-Command`; bez aliasów przy operacjach na plikach; `-LiteralPath`; usuwanie tylko w katalogu tymczasowym utworzonym przez zadanie, po sprawdzeniu ścieżki; kopia zapasowa nie jest zgodą na usuwanie ([AGENTS.md §4a](AGENTS.md)).
+- **Pomiary muszą być przypisywalne:** manifest (źródła, konfiguracja, toolchain, skrypty, wszystkie uruchamiane binaria) tworzony po zamrożeniu kodu i weryfikowany po pomiarach; bez przebudowy w trakcie ([AGENTS.md §4b](AGENTS.md)).
+
 ## Wymagana zgoda właściciela (nie rób sam)
 
-`git push`, tworzenie zdalnego repo, publikacja; **commity** (do odwołania: bez osobnej zgody nie commituj); instalacja globalnych narzędzi/SDK/sterowników (w tym `rustup`); uruchamianie `rust-anything setup`; zmiana ustawień Windows; uprawnienia administratora; rzeczywiste przechwytywanie ekranu/mikrofonu/dźwięku przed fazą, która tego wymaga; uruchamianie gier/GG; zapisy poza `D:\Miki\Programowanie\MomentForge`; wysyłanie kodu/nagrań/danych urządzenia do usług zewnętrznych.
+`git push`, tworzenie zdalnego repo, publikacja; **commity** (do odwołania: bez osobnej zgody nie commituj; zgoda obowiązuje tylko z jej warunkami); instalacja globalnych narzędzi/SDK/sterowników (w tym `rustup`); uruchamianie `rust-anything setup`; zmiana ustawień Windows; uprawnienia administratora; rzeczywiste przechwytywanie ekranu/mikrofonu/dźwięku przed fazą, która tego wymaga; uruchamianie gier/GG; zapisy poza `D:\Miki\Programowanie\MomentForge`; wysyłanie kodu/nagrań/danych urządzenia do usług zewnętrznych.
 
 ## Język i konwencje
 

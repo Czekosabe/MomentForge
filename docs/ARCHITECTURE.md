@@ -110,6 +110,7 @@ Matryca ryzyka procesowego (do rozstrzygnięcia w P01-F):
 | Sondowanie/miniatury/dekodowanie nieznanych plików (FFmpeg na uszkodzonych danych) | crash/wyciek w kodzie natywnym | **proces pomocniczy** (lub `ffprobe`/`ffmpeg` CLI) z limitami i watchdogiem |
 | Odtwarzacz (dekoder) | crash dekodera | rozważyć proces pomocniczy/wątek z `catch_unwind` jest **niewystarczające** dla błędów natywnych → proces |
 | Capture + encode | awaria sterownika/utrata GPU | osobny proces „recorder host” (decyzja po pomiarze narzutu IPC i wpływu na FPS) — zaleta: crash UI nie przerywa nagrywania |
+| Capture (PoC Task 005, D-022) | niszczenie MTA = awaria sesji (L-21); port ALPC na każdy nowy `GraphicsCaptureItem` (L-18) | **Supervisor + Capture Worker** (jeden aktywny worker, Job Object `KILL_ON_JOB_CLOSE`, sterowanie `STOP`/heartbeat bez klatek w IPC, bez automatycznych restartów) — [ADR 0008](adr/0008-capture-process-isolation.md); ograniczony PoC, nie ostateczna architektura (P01-F) |
 | Edytor/biblioteka/UI | błędy logiczne | proces główny; autosave/journal |
 | Baza SQLite | uszkodzenie | WAL, kopia, `integrity_check` przy starcie, odtwarzanie z indeksu plików |
 
