@@ -282,3 +282,33 @@ Szczegóły: [raport P01-D §15](phases/PHASE_01_P01_D_HARDWARE_ENCODING.md#15-t
 | CPU workera (% maszyny) | 0,054% | 0,100% |
 
 D16 (20 s): AMD→AMD z wymuszonym trybem niskich opóźnień 5,58% pominiętych slotów (`ProcessOutput` średnio 16,0 ms w wątku przechwytywania); domyślnie 0,167% (2 z 1200), warianty z oczekiwaniem submit 0/8 ms 0,083%. D17: twardy limit — pliki 3 992 962 / 1 493 639 / 3 986 148 B przy limitach 4 000 000 / 1 500 000 / 4 000 000 B. D18: MP4 w stałych 60 fps 9,000 s vs oś slotów 9,983 s. **Nie zmierzono:** czas GPU konwersji; test 10 min na tym buildzie.
+
+### 7.9. Task 007, część C — P01-G: odtwarzanie i miksowanie (2026-12-01; zamrożony build `task007-p01g-1`, `manifest-d.json`; syntetyczne materiały 1080p60; bez okna i bez urządzenia audio; n = 1)
+
+Pełne tabele, definicje i zastrzeżenia: [raport P01-G](phases/PHASE_01_P01_G_PLAYBACK.md).
+
+| Wskaźnik | NVIDIA (RTX 3060) | AMD (iGPU) |
+|---|---|---|
+| H.264 1080p60, 40 s: klatki jako tekstury GPU / w pamięci systemowej | 2402 / 0 | 2402 / 0 |
+| V4: silnik dekodowania (PID + LUID), średnia | `3|VideoDecode` 11,67% | `6|Video Codec 0` 20,10% |
+| CPU procesu (% maszyny) | 0,056% | 0,063% |
+| Interwał prezentacji p99 / max | 16,91 / 18,46 ms | 16,78 / 31,09 ms |
+| Kontrast: dekodowanie bez menedżera D3D (NVIDIA, 15 s) | 0 tekstur GPU, 10 800 klatek w pamięci systemowej, **CPU 35,1% maszyny** | — |
+
+300 s, 1080p60, 2 miksowane ścieżki (NVIDIA): 18 001 klatek, 0 spóźnionych, interwał p95/p99 16,78/16,91 ms, CPU 0,03% maszyny (max 0,26%), zestaw roboczy 134–144 MB, pamięć prywatna +3,6 MiB po 30 s (STABLE), uchwyty 673–692 (STABLE), 0 niedoborów audio po 1. s. Seek: dokładny p95 114 ms (200), kluczowy p95 37 ms (200), 0 błędnych klatek; pierwsza klatka p95 47 ms; wznowienie p95 17 ms. G12 (4K60, 30 s): 1800 klatek, 0 spóźnionych, `3|VideoDecode` 42,0%, CPU 0,047%. **Nie zmierzono:** wyświetlania w oknie/VSync, audio sprzętowego, testów wielogodzinnych, HEVC.
+
+### 7.10. Task 008, część B — P01-H: interfejs (2026-12-01; zamrożone buildy `manifest-b.json`/`manifest-b2.json`; egui/eframe 0.37.0 + wgpu 30.0.2 DX12; NVIDIA RTX 3060, panel 144 Hz na iGPU AMD; syntetyczne dane; n = 1 przebieg oficjalny + 2 dodatkowe dla wariancji)
+
+Pełne tabele i zastrzeżenia: [raport P01-H](phases/PHASE_01_P01_H_UI_PERFORMANCE.md).
+
+| Wskaźnik | Wynik |
+|---|---|
+| Przewijanie 3000 px/s, 100…50 000 klipów (zimne i ciepłe) | interwał klatek p50/p95/p99 6,9 / 7,5 / 7,8 ms, max 8,1–14,2 ms; 0 interwałów > 33 ms; 28 kart rysowanych niezależnie od N |
+| Pierwsze karty / 90% miniaturek (zimna pamięć) | 10–15 ms / 23–28 ms |
+| 50 000 klipów: generacja / sort po nazwie / filtry i wyszukiwanie | 26 ms / 13 ms / ≤ 3,3 ms |
+| Pamięć procesu (private) po 100 → 50 000 klipów | 527 → 611 MiB (+84 MiB); ≈ 397 MiB zaraz po starcie; VRAM dedykowana 253 MiB (płaska) |
+| Wideo 1080p60 w oknie (20 s, podgląd 960×540) | 1199/1200 klatek, 0 odrzuconych, UI p99 7,8 ms; odczyt GPU→CPU 1,10 ms (p95 1,78), wysłanie CPU→GPU 0,80 ms (p95 1,12); CPU 0,81% maszyny; `3|VideoDecode` 17,4% |
+| Dokładny seek / przełączenie klipu (w oknie) | mediana 69 ms (p95 110) / 83 ms (p95 126); 0 błędnych klatek |
+| Bezczynność (okno 10 s po stabilizacji) | 1 klatka (3 przy minimalizacji), CPU ≈ 0% |
+| Wolne I/O miniaturek (8 ms/kafel) | anulowano 3820 / 1524 żądań, UI p99 7,7–7,8 ms |
+**Nie zmierzono:** fizycznego wyświetlenia, opóźnienia wejścia w systemie, zero-copy, Slint/iced, audio.

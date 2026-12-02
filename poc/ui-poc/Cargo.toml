@@ -1,0 +1,25 @@
+[package]
+name = "ui-poc"
+description = "EXPERIMENTAL (Task 008, P01-H): UI performance proof of concept (egui/eframe 0.37.0 on wgpu) with a built-in benchmark script. Not a product, not a design."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "mf-ui"
+
+[[bin]]
+name = "mf-ui"
+path = "src/main.rs"
+
+[dependencies]
+# Exact pins (owner condition, Task 008): eframe/egui 0.37.0 with its own wgpu 30.0.2; NOT the 0.38.0 published on the day of the task.
+# No `default_fonts` (OFL/Ubuntu font licences would enter the dependency list): the system font is loaded at run time.
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "accesskit"] }
+measurement-harness = { path = "../measurement-harness", version = "0.0.0" }
+capture-poc = { path = "../capture-poc", version = "0.0.0" }
+playback-poc = { path = "../playback-poc", version = "0.0.0" }
+# same version as playback-poc and as the one inside wgpu-hal (one `windows` in Cargo.lock)
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
+
+[lints]
+workspace = true

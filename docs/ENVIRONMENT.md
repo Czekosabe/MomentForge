@@ -44,7 +44,7 @@ Legenda statusu: **[ZWERYFIKOWANE]** — potwierdzone poleceniem tego dnia · **
 | **V4 — potwierdzone użycie właściwego silnika GPU** | liczniki „GPU Engine” (`engtype_VideoEncode`/`VideoDecode`) lub równoważne pokazują obciążenie właściwego silnika **właściwego adaptera** podczas testu | rzeczywistej wydajności w nagrywaniu gry |
 | **V5 — rzeczywista wydajność w nagrywaniu gry** | pomiar FPS/frametime gry, utraty klatek, CPU/GPU podczas realnego nagrywania | — |
 
-**Stan na 2026-12-01 (Task 006, P01-D): V4 osiągnięto dla sprzętowego kodowania H.264 przez Media Foundation na obu GPU (zintegrowane z workerem, liczniki silników per PID i LUID: NVIDIA `VideoEncode`, AMD `Video Codec 0`); V5 (gra) nie osiągnięto dla żadnego enkodera/dekodera. HEVC (MF): V3 (kodowanie 240 s kończy się poprawnie, liczniki silników nie zbierane); AV1: tylko rozpoznanie. Tabela poniżej to wyniki FFmpeg z 2026-11-30 (V1–V3).** V4 przewidziano w P01-D/P01-G (z użyciem harnessu z P01-0 lub liczników GPU), V5 w P01-A/P01-D i Phase 08. Kod zakończenia 0 przy `-hwaccel` **nie jest** dowodem sprzętowego dekodowania.
+**Dekodowanie (Task 007, P01-G): V4 dla dekodowania H.264 1080p60 przez Media Foundation osiągnięto na obu GPU (NVIDIA `3|VideoDecode`, AMD `6|Video Codec 0`; PID + LUID); VP9 i AV1 dekodują się do tekstur GPU (V4 niemierzone); HEVC: brak dekodera w MF.** **Stan na 2026-12-01 (Task 006, P01-D): V4 osiągnięto dla sprzętowego kodowania H.264 przez Media Foundation na obu GPU (zintegrowane z workerem, liczniki silników per PID i LUID: NVIDIA `VideoEncode`, AMD `Video Codec 0`); V5 (gra) nie osiągnięto dla żadnego enkodera/dekodera. HEVC (MF): V3 (kodowanie 240 s kończy się poprawnie, liczniki silników nie zbierane); AV1: tylko rozpoznanie. Tabela poniżej to wyniki FFmpeg z 2026-11-30 (V1–V3).** V4 przewidziano w P01-D/P01-G (z użyciem harnessu z P01-0 lub liczników GPU), V5 w P01-A/P01-D i Phase 08. Kod zakończenia 0 przy `-hwaccel` **nie jest** dowodem sprzętowego dekodowania.
 
 Tylko to, co faktycznie uruchomiono. Wszystkie testy: kod wyjścia i komunikat jak niżej (kolumna „Poziom”: najwyższy osiągnięty).
 
@@ -125,3 +125,9 @@ Procesy SteelSeries (Engine, GG, Moments, Sonar, Prism) były **uruchomione** po
 **Braki blokujące Phase 01:** brak (Rust zainstalowany w P01-0; cargo-audit/deny w Task 003). Pozostają niezainstalowane: PresentMon, narzędzia fuzzingu.
 **Do zweryfikowania:** linkowanie przez MSVC 14.29; adapter użyty przez AMF/D3D11VA; MUX/ścieżka klatek gry w układzie hybrydowym; VRAM iGPU; realne użycie silników Video Encode/Decode; przepustowość dysków; wpływ planu zasilania i uruchomionych procesów SteelSeries na pomiary.
 **Środowisko ≠ cel dystrybucji:** testy tylko na jednym laptopie (AMD+NVIDIA). Zachowanie na Intel QSV, AMD dGPU i Windows 10 jest **[NIEZWERYFIKOWANE]** — zob. [KNOWN_ISSUES.md](KNOWN_ISSUES.md) R-12.
+
+## Dopisek Task 008 (2026-12-01)
+
+- **Ekran:** panel 1920×1080 **144 Hz**, skala systemowa 125% (logicznie 1536×864), podłączony do **iGPU AMD** (hybrydowy laptop; NVIDIA renderuje i dekoduje) — `[FAKT-LOKALNY]` (`Win32_VideoController`, `System.Windows.Forms.Screen`).
+- **Narzędzie pomiarowe poza produktem:** `tools/ffmpeg-lgpl/` (BtbN `n8.1.3-1018-g945159fc5b-20261130`, LGPL v3, shared; SHA-256 archiwum `7f94eabd…0b5f59` zgodny z `checksums.sha256` wydania) — ignorowane przez Git, bez PATH.
+- **Zależności UI:** `eframe 0.37.0` + `wgpu 30.0.2` (DX12); wymuszone zmiennymi `WGPU_BACKEND=dx12`, `WGPU_POWER_PREF=high` w skrypcie pomiarowym.

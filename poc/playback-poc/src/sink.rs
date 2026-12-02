@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -34,7 +35,12 @@ pub struct Presenter {
     enumr: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     out_view: ID3D11VideoProcessorOutputView,
+    target: ID3D11Texture2D,
     ctx: ID3D11DeviceContext,
+    /// Output size (the video processor scales the decoded frame to it on the GPU).
+    pub out_size: (u32, u32),
+    format: DXGI_FORMAT,
+    stage: Option<ID3D11Texture2D>,
     /// Frames converted.
     pub presented: u64,
     _live: crate::live::Guard,
@@ -43,6 +49,23 @@ pub struct Presenter {
 impl Presenter {
     /// Creates the processor and the off-screen target for frames of `size`.
     pub fn new(gpu: &Gpu, size: (u32, u32), fps: (u32, u32)) -> Result<Self, String> {
+        Self::new_scaled(gpu, size, fps, size, false)
+    }
+
+    /// Like `new`, but the target has the size `out` (the video processor scales on the GPU) and, with `rgba`, the format R8G8B8A8 instead of B8G8R8A8
+    /// (what a UI toolkit expects, so that no CPU swizzle is needed). Task 008, P01-H.
+    pub fn new_scaled(
+        gpu: &Gpu,
+        size: (u32, u32),
+        fps: (u32, u32),
+        out: (u32, u32),
+        rgba: bool,
+    ) -> Result<Self, String> {
+        let format = if rgba {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
         let vdev: ID3D11VideoDevice = gpu
             .device
             .cast()
@@ -61,8 +84,8 @@ impl Presenter {
             InputWidth: size.0,
             InputHeight: size.1,
             OutputFrameRate: rate,
-            OutputWidth: size.0,
-            OutputHeight: size.1,
+            OutputWidth: out.0,
+            OutputHeight: out.1,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         // SAFETY: valid video device/descriptor; results are owned by the struct.
@@ -72,11 +95,11 @@ impl Presenter {
         let vp = unsafe { vdev.CreateVideoProcessor(&enumr, 0) }
             .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
         let td = D3D11_TEXTURE2D_DESC {
-            Width: size.0,
-            Height: size.1,
+            Width: out.0,
+            Height: out.1,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -106,10 +129,67 @@ impl Presenter {
             enumr,
             vp,
             out_view: ov.ok_or("no output view")?,
+            target,
             ctx: gpu.ctx.clone(),
+            out_size: out,
+            format,
+            stage: None,
             presented: 0,
             _live: crate::live::Guard::new(&crate::live::PRESENTERS),
         })
+    }
+
+    /// Copies the converted frame into `buf` (tightly packed rows, `out_size.0 * 4` bytes per row) and returns `(width, height)`. This is a full
+    /// GPU -> CPU readback of the OUTPUT-sized target (not of the decoded frame): its cost is what the window path pays when the UI toolkit cannot
+    /// sample the D3D11 texture directly (Task 008, P01-H; measured there, never claimed to be free). Blocks until the GPU has finished the copy.
+    pub fn read_back(&mut self, buf: &mut Vec<u8>) -> Result<(u32, u32), String> {
+        let (w, h) = self.out_size;
+        if self.stage.is_none() {
+            let d = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: self.format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut t = None;
+            // SAFETY: valid device (the context's device) and descriptor; `t` is a live local.
+            unsafe {
+                let dev = self
+                    .ctx
+                    .GetDevice()
+                    .map_err(|e| format!("GetDevice: {e}"))?;
+                dev.CreateTexture2D(&d, None, Some(&mut t))
+                    .map_err(|e| format!("staging target: {e}"))?;
+            }
+            self.stage = t;
+        }
+        let stage = self.stage.as_ref().ok_or("no staging texture")?;
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        let row = w as usize * 4;
+        buf.resize(row * h as usize, 0);
+        // SAFETY: both textures belong to the same device and have the same size and format; Map/Unmap are paired; the mapped memory is read
+        // within `RowPitch * h` bytes (the pitch is at least one row) and written into `buf`, which was resized to `row * h` bytes just above.
+        unsafe {
+            self.ctx.CopyResource(stage, &self.target);
+            self.ctx
+                .Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                .map_err(|e| format!("Map(staging target): {e}"))?;
+            let pitch = m.RowPitch as usize;
+            let src = std::slice::from_raw_parts(m.pData.cast::<u8>(), pitch * h as usize);
+            for y in 0..h as usize {
+                buf[y * row..(y + 1) * row].copy_from_slice(&src[y * pitch..y * pitch + row]);
+            }
+            self.ctx.Unmap(stage, 0);
+        }
+        Ok((w, h))
     }
 
     /// Converts one decoder frame (`tex`, array slice `sub`) into the target and flushes the context.

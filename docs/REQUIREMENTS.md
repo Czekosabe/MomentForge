@@ -185,7 +185,12 @@ Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie kli
 | REQ-PLY-10 | [K] Niezależne miksowanie ścieżek (por. PLY-04) z jawną polityką clippingu i headroomu | MUST | 01-G → 03 |
 | REQ-PLY-11 | [D] Odtwarzanie HEVC: na tej maszynie dekoder HEVC w Media Foundation jest nieobecny — wymagana decyzja: rozszerzenie systemowe użytkownika albo drugi backend (np. FFmpeg LGPL) jako fallback; użytkownik jest informowany o braku dekodera (nie ma cichej degradacji) | MUST | po P01-H |
 | REQ-PLY-12 | [K] Zamknięcie odtwarzacza i przełączenie pliku zwalnia zasoby wideo/audio (w tym `Flush` kontekstu D3D11); brak trendu wzrostu pamięci i uchwytów w 50+ cyklach (zmierzone w P01-G) | MUST | 03 |
+| REQ-PLY-13 | [D] Podgląd wideo w oknie bez pełnego GPU→CPU→GPU na klatkę (import tekstury dekodera do renderera) albo udokumentowany, zmierzony koszt kopii przy docelowym rozmiarze podglądu (P01-H: 1,9 ms/klatkę przy 960×540) | SHOULD | po P01-H |
 | REQ-PLY-14 | [K] Seek do klatki w pobliżu klatki kluczowej otwartego GOP wybiera POPRZEDNIĄ klatkę kluczową, gdy klatki wiodące nie są odtwarzalne (HEVC: L-42) | MUST | 03 |
+| REQ-UI-01 | [K] Lista/siatka biblioteki rysuje wyłącznie widoczne elementy (+ bufor); liczba rysowanych kart nie zależy od liczby klipów (P01-H: 28 przy 100…50 000) | MUST | 03 |
+| REQ-UI-02 | [K] Miniaturki ładowane poza wątkiem UI, z ograniczoną liczbą wątków i kolejką, limitem pamięci wyrażonym w bajtach i anulowaniem żądań nieaktualnych | MUST | 03 |
+| REQ-UI-03 | [K] Bezczynny interfejs nie renderuje bez potrzeby (P01-H: 1 klatka/10 s) i nie uruchamia modułu nagrywania; zminimalizowane okno nie jest rysowane | MUST | 03 |
+| REQ-UI-04 | [K] Błąd lub uszkodzenie pliku multimediów nie blokuje interfejsu i jest pokazany użytkownikowi; plik odrzucany przed backendem, gdy struktura kontenera jest nieprawidłowa (L-41) | MUST | 03 |
 | REQ-EDT-08 | [W] Wiele niezależnych przedziałów czasowych na osi filmu; liczba przedziałów nie jest ograniczona modelem danych (np. 0:00–1:00 i 4:00–5:00 z 5-minutowego filmu) | MUST | 04 |
 | REQ-EDT-09 | [W] Dodawanie i usuwanie zaznaczonych fragmentów; edycja początku i końca każdego | MUST | 04 |
 | REQ-EDT-10 | [W] Podgląd zaznaczonych momentów i pomijanie niezaznaczonych części w podglądzie | MUST | 04 |
@@ -237,8 +242,8 @@ Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie kli
 | REQ-AUD-09 | [W] Niezależna regulacja głośności i wyciszanie ścieżek po nagraniu | MUST | 03/04 |
 | REQ-AUD-10 | [W] Zachowanie niezależnych ścieżek przy zwykłym przycinaniu | MUST | 04/05 |
 | REQ-AUD-11 | [W] Wybór ścieżek przy eksporcie; eksport miksu albo niezależnych ścieżek zależnie od kontenera | MUST | 05 |
-| REQ-AUD-12 | [W] Wybór źródeł audio bez obowiązkowego SteelSeries Sonar | MUST | 01-B → 06 |
 | REQ-AUD-13 | [K] Tożsamość ścieżki audio pochodzi z metadanych kontenera (numer/nazwa/język), nie z indeksu strumienia backendu (MP4: Source Reader odwraca kolejność względem pliku) | MUST | 03/04 |
+| REQ-AUD-12 | [W] Wybór źródeł audio bez obowiązkowego SteelSeries Sonar | MUST | 01-B → 06 |
 
 ## S. Wydajność produktowa (PERF)
 

@@ -240,10 +240,23 @@ impl VideoPlayer {
         read_ids: bool,
         clock: SharedClock,
     ) -> Result<Self, String> {
+        Self::open_scaled(path, gpu, use_gpu_decode, read_ids, clock, None, false)
+    }
+
+    /// Like `open`; with `out` the presenter scales the frame to that size on the GPU and, with `rgba`, produces R8G8B8A8 (window path, P01-H).
+    pub fn open_scaled(
+        path: &str,
+        gpu: &Gpu,
+        use_gpu_decode: bool,
+        read_ids: bool,
+        clock: SharedClock,
+        out: Option<(u32, u32)>,
+        rgba: bool,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let src = VideoSource::open(path, if use_gpu_decode { Some(gpu) } else { None })?;
         let fps = if src.fps.0 == 0 { (60, 1) } else { src.fps };
-        let presenter = Presenter::new(gpu, src.size, fps)?;
+        let presenter = Presenter::new_scaled(gpu, src.size, fps, out.unwrap_or(src.size), rgba)?;
         let ids = if read_ids {
             Some(IdReader::new(gpu)?)
         } else {
@@ -381,6 +394,14 @@ impl VideoPlayer {
                 })
             }
         }
+    }
+
+    /// Reads the last converted frame back to the CPU (see `Presenter::read_back`); `Err` when the player is closed.
+    pub fn read_back(&mut self, buf: &mut Vec<u8>) -> Result<(u32, u32), String> {
+        self.presenter
+            .as_mut()
+            .ok_or("player is closed")?
+            .read_back(buf)
     }
 
     /// Stops the decode thread and releases everything (idempotent).

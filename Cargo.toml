@@ -3,7 +3,7 @@
 # Production crates (per docs/ARCHITECTURE.md) do not exist yet and must not be created without an approved task.
 [workspace]
 resolver = "3"
-members = ["poc/toolchain-smoke", "poc/measurement-harness", "poc/capture-poc", "poc/playback-poc"]
+members = ["poc/toolchain-smoke", "poc/measurement-harness", "poc/capture-poc", "poc/playback-poc", "poc/ui-poc"]
 
 [workspace.package]
 version = "0.0.0"

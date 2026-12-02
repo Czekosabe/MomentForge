@@ -22,7 +22,7 @@ ignore = []
 [licenses]
 # Unicode-3.0: required ONLY by unicode-ident ((MIT OR Apache-2.0) AND Unicode-3.0), a transitive dependency of the
 # proc macros behind the windows crate (windows-implement / windows-interface); added with ADR 0006.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "ISC"] # Zlib: foldhash (hashing, via egui/hashbrown); ISC: libloading (via wgpu/ash/khronos-egl) - Task 008, justified in docs/DEPENDENCIES.md
 confidence-threshold = 0.93
 
 [licenses.private]

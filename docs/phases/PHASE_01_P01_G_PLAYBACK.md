@@ -183,7 +183,7 @@ Wszystkie sześć przypadków (`does-not-exist` 0x80070002, `empty` 0xC00D36C4, 
 | Deklaracja z §1–§16 | Korekta |
 |---|---|
 | G09 „PASS: tony obecne po seeku” | **Nie było mierzone** (skrypt sprawdzał tylko rozrzut znaczników). Zastąpione przez G09R (§17.4). Przy okazji G09R **wykrył dwa prawdziwe defekty** (poniżej), których G09 nie wykrywał. |
-| „prezentacja klatek” | = konwersja GPU do powierzchni poza ekranem; **nie** wyświetlanie. Rzeczywiste okno: raport P01-H (`PHASE_01_P01_H_UI_PERFORMANCE.md`, osobny commit). |
+| „prezentacja klatek” | = konwersja GPU do powierzchni poza ekranem; **nie** wyświetlanie. Rzeczywiste okno: [raport P01-H](PHASE_01_P01_H_UI_PERFORMANCE.md). |
 | zegar audio / urządzenie audio / dryf A/V | nadal **NOT RUN** (brak zgody na dźwięk). |
 | „CPU 0,26% max” (G05) | Artefakt ziarna: `cpu_time_ms` ma rozdzielczość 15,625 ms, więc pojedynczy tik w próbce 1 s daje 1,56% jednego rdzenia = 0,13% maszyny (12 procesorów logicznych). **Weryfikacja normalizacji z surowych danych G05:** 1218,75 ms CPU w 293,0 s = 0,416% jednego rdzenia = 0,03466% maszyny (raport: 0,03466%); wzór `cpu_pct_total = Δcpu_ms / Δwall_ms × 100 / available_parallelism()`. Średnie i sumy są wiarygodne, maksima pojedynczych próbek — nie. |
 | „≈ 18 MiB na każde nowe urządzenie D3D11” i „≈ 0,8 MiB na cykl anulowania” (L-38) | **Artefakty zbyt krótkich serii z bazą po cyklu 0**, a nie tempa wzrostu (§17.2). |

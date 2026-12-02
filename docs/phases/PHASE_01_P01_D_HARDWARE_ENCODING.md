@@ -286,3 +286,16 @@ Pomiar etapów pętli workera i enkodera (20 s każdy, 1080p60 DYNAMIC, VBR 20/3
 
 `perf-results/task007/`: `audit-p01d.txt`, `manifest-c.json`, `manifest-c-ext.json`, `p01d/official-1/results-official-1.json` (D01, D02, D14–D18), `p01d/official-2/results-official-2.json` (D04, D06), logi `run-official-{1,2}.log`, dzienniki `budget-ledger-<RunId>.csv`, `parallel/` (test równoległy), `mini/` (kontrolne, nie wyniki). Migawka skryptów Task 006: `perf-results/task006/scripts-snapshot-task006/`.
 `pwsh -NoProfile -File scripts\run-p01d.ps1 -Scenarios D01,D02,D14,D15,D16,D17,D18 -RunId official-1 -ManifestPath perf-results/task007/manifest-c.json -ExtManifestPath perf-results/task007/manifest-c-ext.json` → exit 0; `… -Scenarios D04 -RunId official-2 …` → exit 0; `pwsh -NoProfile -File scripts\test-p01d-parallel.ps1` → exit 0.
+
+### 15.7. Rozliczenie liczb AMD→AMD (D04 / D16) — Task 008 (bez nowych pomiarów; z istniejących dowodów)
+
+Różnice między historycznymi wynikami wynikają z **trzech czynników: build/konfiguracja kodera, długość przebiegu i mianownik wskaźnika**. Wszystkie wartości pochodzą z zapisanych wyników (`perf-results/task006/…`, `perf-results/task007/p01d/official-1|2/…`); nic nie zostało powtórzone ani zmienione.
+
+| Wynik | Build / manifest | Tryb niskich opóźnień AMD | Czas | Mianownik (sloty widziane) | Pominięte | Wskaźnik | Status |
+|---|---|---|---|---|---|---|---|
+| **D04, Task 006** (historyczny) | build Task 006 (`manifest-b*.json`) | **WŁĄCZONY** (wymuszony domyślnie dla wszystkich dostawców) | 60 s | **3601** | **236** | **6,55%** | FAIL (zachowany) |
+| D16-d, Task 007 (diagnostyka przyczyny) | build Task 007 (`manifest-c.json`), `--enc-low-latency 1` | **włączony (wymuszony)** | 20 s | **1200** | **67** | **5,58%** | diagnostyka (`encoder_poll` średnio 16,0 ms; 1085 z 1087 długich iteracji) |
+| D16-b, Task 007 (po poprawce) | build Task 007, domyślnie | **wyłączony dla AMD** (`mfenc::default_low_latency`) | 20 s | **1200** | **2** | **0,167%** | kryterium D16 (≤ 0,1%) niezaliczone; **rozdzielczość = 1 slot = 0,083%** |
+| **D04, Task 007 (po poprawce)** | build Task 007 (`manifest-c.json`, PASS przed i po) | **wyłączony dla AMD** | 60 s | **3601** | **2** | **0,056%** | PASS (próg 0,1%) |
+
+**Dlaczego 0,167% i 0,056% nie są sprzeczne:** w obu przebiegach pominięto **te same 2 sloty**; różni je mianownik (1200 vs 3601 slotów). Przy 20 s jeden slot to 0,083%, więc kryterium „≤ 0,1%” dopuszcza 1 slot — 2 sloty dają 0,167% niezależnie od przyczyny; przy 60 s 2 sloty to 0,056%. **Zmiana między D04 Task 006 (6,55%) a po poprawce (0,056%)** wynika z wyłączenia trybu niskich opóźnień (blokujące `ProcessOutput` ≈ 1 okres klatki w tym samym wątku co pętla schedulera) — udowodnione wariantami a–f w §15.2 (zmieniono tylko ten parametr). Mianownik „pominięte %” to **sloty widziane**, nie `czas × 60` (3601 vs 3600). Status kwalifikacji pozostaje: **AMD→AMD 1080p60 niekwalifikowane do automatycznego wyboru** (n = 1 przebieg 60 s po poprawce, brak testów długich).

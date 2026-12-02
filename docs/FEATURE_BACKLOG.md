@@ -66,10 +66,12 @@ MomentForge jest przede wszystkim: (1) wydajnym menedżerem lokalnych klipów i 
 
 | ID | Opis | Uzasadnienie | Pri | Zależności | Faza | Źródło | Stan |
 |---|---|---|---|---|---|---|---|
-| REQ-PLY-07 | Szybkie otwieranie istniejących lokalnych nagrań (czas do pierwszej klatki mierzony) | główny scenariusz właściciela | MUST | P01-G | 01-G → 03 | [W] | PoC (P01-G) |
-| REQ-PLY-08 | Seek do klatki kluczowej vs dokładny — rozróżniony i mierzony osobno; nieaktualne żądania seek anulowane | płynne przeglądanie | MUST | P01-G | 01-G → 03 | [K] | PoC (P01-G) |
+| REQ-PLY-07 | Szybkie otwieranie istniejących lokalnych nagrań (czas do pierwszej klatki mierzony) | główny scenariusz właściciela | MUST | P01-G | 01-G → 03 | [W] | PoC WYKONANE: otwarcie p50 23 ms, do pierwszej klatki p95 47 ms ([raport](phases/PHASE_01_P01_G_PLAYBACK.md)) |
+| REQ-PLY-08 | Seek do klatki kluczowej vs dokładny — rozróżniony i mierzony osobno; nieaktualne żądania seek anulowane | płynne przeglądanie | MUST | P01-G | 01-G → 03 | [K] | PoC WYKONANE (dokładny seek p95 114 ms, 0 błędnych klatek) |
 | REQ-PLY-09 | Podstawa pod podgląd wielu zaznaczonych fragmentów (pomijanie niezaznaczonych) | EDT-10 | SHOULD | EDT-08 | 03/04 | [K] | ZAPISANE |
-| REQ-PLY-10 | Niezależne miksowanie ścieżek z jawną polityką clippingu i headroomu | poprawność dźwięku | MUST | PLY-04 | 01-G → 03 | [K] | PoC (P01-G) |
+| REQ-PLY-10 | Niezależne miksowanie ścieżek z jawną polityką clippingu i headroomu | poprawność dźwięku | MUST | PLY-04 | 01-G → 03 | [K] | PoC WYKONANE (1/2/4/8 ścieżek, clipping liczony) |
+| REQ-PLY-11 | Odtwarzanie HEVC: decyzja o rozszerzeniu systemowym albo drugim backendzie (dekoder HEVC nieobecny na tej maszynie, zmierzone) | HEVC jako format przechowywania (STO-02) | MUST | P01-G (wynik), P01-H | po P01-H | [D] | ZAPISANE — decyzja otwarta |
+| REQ-PLY-12 | Zamknięcie odtwarzacza i przełączanie plików zwalnia zasoby (w tym `Flush` D3D11); brak trendu wzrostu w 50+ cyklach | znaleziony defekt: 8,5 MiB/cykl bez `Flush` | MUST | P01-G | 03 | [K] | PoC WYKONANE (0,07 MiB/cykl po poprawce) |
 
 ## 7. Edytor wielofragmentowy
 
@@ -131,7 +133,8 @@ Zachowane wcześniejsze wymagania (REQ-AUD-01…08, REQ-PLY-04, REQ-EDT-04, REQ-
 
 | ID | Opis | Pri | Faza | Źródło | Stan |
 |---|---|---|---|---|---|
-| REQ-AUD-09 | Niezależna regulacja głośności i wyciszanie ścieżek po nagraniu | MUST | 03/04 | [W] | PoC (P01-G: mikser) |
+| REQ-AUD-09 | Niezależna regulacja głośności i wyciszanie ścieżek po nagraniu | MUST | 03/04 | [W] | PoC WYKONANE (mikser P01-G: mute, gain, clipping) |
+| REQ-AUD-13 | Tożsamość ścieżki z metadanych kontenera, nie z indeksu backendu (MP4: odwrócona kolejność w Source Reader) | MUST | 03/04 | [K] | ZAPISANE (znalezisko P01-G) |
 | REQ-AUD-10 | Zachowanie niezależnych ścieżek przy zwykłym przycinaniu (stream copy) | MUST | 04/05 | [W] | ZAPISANE |
 | REQ-AUD-11 | Wybór ścieżek przy eksporcie; eksport miksu **albo** niezależnych ścieżek zależnie od kontenera | MUST | 05 | [W] | ZAPISANE |
 | REQ-AUD-12 | Wybór źródeł audio **bez obowiązkowego SteelSeries Sonar** (zarazem brak zależności od Sonar) | MUST | 01-B → 06 | [W] | ZAPISANE |
@@ -165,7 +168,7 @@ Optymalizacja jest **podstawowym** wymaganiem właściciela: MomentForge nie ma 
 | Możliwość całkowitego wyłączenia nagrywania; wyłączone = zero zasobów | REQ-MOD-01…03 | [REQUIREMENTS §K](REQUIREMENTS.md), [ARCHITECTURE §11](ARCHITECTURE.md#11-moduł-nagrywania-opcjonalny-i-zasoby-na-żądanie) | 02 → 06 | ZAPISANE |
 | Foldery z wielu dysków, GG/OBS/inne, bez kopiowania | REQ-LIB-10, 11, 14; LIB-01, 03 | [REQUIREMENTS §L](REQUIREMENTS.md) | 02 | ZAPISANE |
 | Opcjonalne podfoldery; wykrywanie zmian; niedostępne dyski; brak podwójnego indeksowania | LIB-01, 02; REQ-LIB-12, 13 | REQUIREMENTS §A, §L | 02 | ZAPISANE |
-| Otwieranie pojedynczych plików spoza biblioteki | REQ-LIB-15 | REQUIREMENTS §L; [raport P01-G](phases/PHASE_01_P01_G_PLAYBACK.md) | 03 (PoC: 01-G) | PoC |
+| Otwieranie pojedynczych plików spoza biblioteki | REQ-LIB-15 | REQUIREMENTS §L; [raport P01-G](phases/PHASE_01_P01_G_PLAYBACK.md) | 03 (PoC: 01-G) | PoC WYKONANE (otwarcie wskazanego pliku; bez UI) |
 | SQLite jako kandydat magazynu | REQ-LIB-16 | REQUIREMENTS §L; [ARCHITECTURE §10](ARCHITECTURE.md#10-decyzje-oczekujące-phase-01) | 02 | ZAPISANE ([D]) |
 | Sortowanie/filtrowanie: gra, data, rozmiar | REQ-LIB-17 | REQUIREMENTS §L | 02 | ZAPISANE |
 | Pozostałe pola, tagi, ulubione, wyszukiwanie, filtry łączone, zapamiętywanie, ręczne przypisanie gry | REQ-LIB-18…22 | REQUIREMENTS §L | 02 | ZAPISANE ([K]) |
@@ -181,7 +184,7 @@ Optymalizacja jest **podstawowym** wymaganiem właściciela: MomentForge nie ma 
 | Profile jakości; wybór FPS/rozdzielczości | REQ-STO-03, 09 | REQUIREMENTS §Q | 06 | ZAPISANE ([D]) |
 | Kontener wewnętrzny (MKV kandydat; fMP4; WebM) | REQ-STO-10 | REQUIREMENTS §Q; ADR 0011 (przyszły) | 01-E | ZAPISANE ([D]) |
 | Bufor Instant Replay i rezerwa miejsca | REQ-STO-08; REP-02, REP-05 | REQUIREMENTS §Q, §F | 07 | ZAPISANE |
-| Wielościeżkowe audio, głośność/mute po nagraniu, wybór ścieżek przy eksporcie, bez Sonar | REQ-AUD-09…12; AUD-01…08 | [REQUIREMENTS §R](REQUIREMENTS.md) | 01-G → 03/04/05 | PoC (P01-G: mikser) |
+| Wielościeżkowe audio, głośność/mute po nagraniu, wybór ścieżek przy eksporcie, bez Sonar | REQ-AUD-09…13; AUD-01…08 | [REQUIREMENTS §R](REQUIREMENTS.md) | 01-G → 03/04/05 | PoC WYKONANE (P01-G: mikser 1–8 ścieżek) |
 | Maksymalna optymalizacja; budżety stanów aplikacji; brak telemetrii | REQ-PERF-01…04 | [PERFORMANCE §3a](PERFORMANCE.md#3a-budżety-stanów-aplikacji-task-007--propozycje), [REQUIREMENTS §S](REQUIREMENTS.md) | 01 → 08 | ZAPISANE (propozycje) |
 | Benchmark MomentForge vs SteelSeries GG | REQ-PERF-05 | PERFORMANCE §8; [QUALITY_GATES §8](QUALITY_GATES.md#8-bramki-wynikające-z-wymagań-produktowych-task-007) | 08 | ZAPISANE (wymaga zgody) |
 | Analiza funkcji SteelSeries GG (publiczna dokumentacja; lokalna tylko za zgodą) | REQ-RES-01; NO-RES-01 | [REQUIREMENTS §T](REQUIREMENTS.md) | przed finalizacją wymagań 02/04 | ZAPISANE — NIE wykonano |
@@ -193,3 +196,7 @@ Optymalizacja jest **podstawowym** wymaganiem właściciela: MomentForge nie ma 
 - Cięcie co do klatki bez przekodowania (NO-SAV-01); Smart Rendering tylko jako badanie (SAV-03).
 - Rozdzielenie dźwięków już zmiksowanych w źródle (NO-AUD-01).
 - Osiągnięcie celów badawczych z §5 i §12 — wymagają pomiarów na właściwej aplikacji, nie na syntetycznych PoC.
+
+## Status po Task 008 (2026-12-01; P01-G domknięcie i P01-H)
+
+Tabela śledzenia pomysłów właściciela (§14) została sprawdzona i jest kompletna — nie została przepisana. Zmiany statusów: REQ-PLY-07/08/10, REQ-AUD-09 — PoC odtwarzacza wykonany i skorygowany ([P01-G §17](phases/PHASE_01_P01_G_PLAYBACK.md#17-domknięcie-p01-g--task-008-część-a-2026-12-01)); REQ-AUD-13 (tożsamość ścieżek z kontenera) — **zrealizowane w PoC** (`container.rs`); REQ-PLY-11 (HEVC) — **ścieżka FFmpeg LGPL zmierzona jako narzędzie CLI, REQ otwarte** ([ADR 0011](adr/0011-hevc-backend-ffmpeg-lgpl.md)); nowe: REQ-PLY-13/14, REQ-UI-01…04 — PoC P01-H wykonany ([raport](phases/PHASE_01_P01_H_UI_PERFORMANCE.md)): wirtualizacja biblioteki do 50 000 klipów, miniaturki z limitem bajtów, bezczynność, odporność na błędy. **Nie rozpoczęto** produkcyjnej biblioteki (SQLite, skaner), edytora ani eksportu.

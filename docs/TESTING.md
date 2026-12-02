@@ -101,6 +101,18 @@ Zasady zachowane: testy nie są wyłączane (`#[ignore]` brak), asercje nie był
 - Scenariusze: `run-p01d.ps1` generacji 2 — D16 (diagnostyka AMD: etapy pętli i enkodera), D17 (twardy limit: feed i worker), D18 (oś czasu z lukami: sidecar, MP4 w stałych 60 fps vs `setts`), D14 (twardy limit), D04 po poprawce.
 - Testy procesów i skryptów: `scripts/test-p01d-parallel.ps1` (dwa przebiegi jednocześnie, jeden kończy się w trakcie drugiego); `scripts/check-ps-scripts.ps1` + bramka Q-19; `scripts/test-gates.ps1` **74 przypadki** (nowe N53–N68: manifest rozszerzony i checker skryptów).
 
+## 6e3. Stan implementacji (Task 007, część C — P01-G)
+
+- Testy jednostkowe bez GPU: `clock::tests` (pauza/wznowienie/seek, `wall_for`), `mixer::tests` (Goertzel, suma z gain/mute, 8 tonów bez clippingu, over-gain liczony, ring ograniczony, niezależne sterowanie) — razem 7; bramka kodu: **179 testów** (debug i release).
+- Scenariusze: `scripts/run-p01g.ps1` (G01–G12, kryteria w nagłówku, manifest przed i po, hashe plików wejściowych); narzędzie `mf-play` (inventory, info, tones, play, seek-bench, first-frame, resume-bench, switch, cycle, mix, bad, leak-probe); materiały: `scripts/make-p01g-media.ps1` (deterministyczne, numer klatki w pasku, ścieżki audio = osobne tony).
+- Luki: brak testów automatycznych ścieżek GPU/MF poza scenariuszami; brak testu „tony po seeku” w G09; brak testów okna, audio sprzętowego i zegara audio.
+
+## 6e4. Stan implementacji (Task 008)
+
+- **P01-G domknięcie:** `scripts/run-p01g-r.ps1` (L-38 cykl życia: `mf-life`; L-39: `mf-play tracks|streams`, `container.rs`; G09R: `mf-play mixr`; regresja G02/G03/G06/G08/G09/G11), `scripts/run-hevc-spike.ps1` (FFmpeg LGPL jako narzędzie), `scripts/make-p01g-r-media.ps1`. Testy jednostkowe: `container` (MP4: id/język/nazwa/offsety/CFR-VFR; `quick_check`; powiązanie ścieżek), `live`, `mixer` (okno Hanna), `data`, `thumbs`, `video::fit`.
+- **P01-H:** `mf-ui` ze skryptem benchmarków (lib/video/idle/stab) + `scripts/run-p01h.ps1` (HUI-01…12, harness `Gpu`, manifest przed/po). Wariant wolnego I/O: `--thumb-delay-ms`.
+- Bramka: `quality.ps1 -Mode full -Strict` PASS=17 (192 testy); luki: brak automatycznego testu GPU/okna poza skryptami pomiarowymi; brak testów dostępności; brak testu z rzeczywistym dyskiem dla anulowania miniaturek.
+
 ## 6f. Planowane testy i benchmarki wynikające z wymagań (Task 007)
 
 Plan (nie implementacja). Wymagania: [REQUIREMENTS K–T](REQUIREMENTS.md#dodatek-task-007-2026-12-01-wymagania-produktowe-właściciela).
