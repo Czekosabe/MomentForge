@@ -265,3 +265,7 @@ Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie kli
 |---|---|---|---|
 | REQ-RES-01 | [W] Analiza funkcji SteelSeries GG Moments: publiczna dokumentacja, inwentaryzacja funkcji (biblioteka, sortowanie, filtry, odtwarzacz, edytor, eksport), wygoda obsługi, porównanie z MomentForge, wykrycie braków w wymaganiach; opcjonalnie lokalna instalacja i metadane klipów **wyłącznie po wyraźnej zgodzie właściciela** | SHOULD | przed finalizacją wymagań 02/04 |
 | NO-RES-01 | Nie przeglądamy prywatnych nagrań właściciela; nie modyfikujemy katalogów ani konfiguracji SteelSeries; nie kopiujemy zamkniętego kodu ani zasobów graficznych | — | — |
+
+## Status po Task 011 (2026-12-02; Phase 03-A, lokalnie)
+
+REQ-PLY-04 (wiele ścieżek audio, głośność i wyciszenie per ścieżka, głośność globalna): **zrealizowane na materiale syntetycznym** (PLY-04/05 PASS, do 8 ścieżek zmierzone); na rzeczywistych klipach nierozstrzygnięte (PLY-13 FAIL). REQ-PLY-01/03: H.264 sprzętowo przez MF; VFR nie badano w Task 011. REQ-PLY-11 (HEVC): **niezrealizowane** — MF nie dekoduje HEVC, jasny komunikat; plan ADR 0022. Nie zrealizowano: krok klatka-po-klatce, zmiana prędkości, pełny ekran (REQ-PLY-02). [raport Phase 03-A](phases/PHASE_03_A_MEDIA_PLAYER_AUDIO.md).

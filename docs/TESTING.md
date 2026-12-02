@@ -121,6 +121,10 @@ Testy w `crates/`: **`media-core`** — testy jednostkowe + 16 testów wrogich w
 
 Nowe testy w `crates/`: `library/tests/userdata.rs` (13: usunięcie i ponowne dodanie folderu, niedostępny folder, nakładające się foldery, jawne czyszczenie, zmiana nazwy/zastąpienie/kopia, tożsamość tymczasowa, migracja v1→v2, plik zmieniony po v1, przerwana migracja, kopia spójna z WAL, otwarcie po nagłym zakończeniu), `identity.rs` (5), `corrupt.rs` (4: 14 plików wrogich i zdrowych, naprawa i ponowne sondowanie, plik zablokowany, plik 3 GiB), `thumbs.rs` (11, +3: czyszczenie, nieudany zapis, zmniejszony limit); `library-app`: `data_dirs.rs` (4), `winshell.rs` (2: ścieżki Unicode, automatycznie zamknięte okno = anulowanie; używają rzeczywistej powłoki Windows). Pomiary: `scripts/run-task010-measurements.ps1` + `scripts/profile-library-memory.ps1` (próbnik drzewa procesów) + `scripts/eval-task010.ps1`; kryteria zapisane przed pomiarem w [raporcie Phase 02-B §1](phases/PHASE_02_B_LIBRARY_RELIABILITY.md). **Nie przetestowano:** interakcji człowieka z oknem wyboru folderu, wyglądu UI, wykorzystania silników GPU.
 
+## 6e7. Stan implementacji (Task 011, Phase 03-A)
+
+Nowe testy: `crates/player` (unit + `tests/engine.rs`: wtrącanie usterek, seek, ograniczone zamknięcie), `crates/audio-win/tests/device.rs` (5; cisza na rzeczywistym punkcie końcowym), `crates/library/tests/identity_safety.rs` (10) + test mutacyjny (ręczny, wynik w raporcie), `png_out` (2). Scenariusze zmierzone: `mf-playtool` PLY-01…13 (kryteria drukowane przed pomiarem), UI-R01, IO-01, HND-01, LIB-14R2; ocena mechaniczna `scripts/eval-task011.ps1` (brak rekordu lub za mało kontroli = FAIL). Ostrzeżenie: `cargo test --workspace` bez `--no-fail-fast` zatrzymuje się na pierwszym błędnym pliku testów (niestabilny czasowo `pc2b…`, L-62) i pomija kolejne crate'y — do logów oceny używać `--no-fail-fast`.
+
 ## 6f. Planowane testy i benchmarki wynikające z wymagań (Task 007)
 
 Plan (nie implementacja). Wymagania: [REQUIREMENTS K–T](REQUIREMENTS.md#dodatek-task-007-2026-12-01-wymagania-produktowe-właściciela).

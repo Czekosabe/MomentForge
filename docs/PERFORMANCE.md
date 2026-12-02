@@ -331,3 +331,10 @@ Kryteria LIB-12R…27 zarejestrowane **przed** pomiarem ([raport §1](phases/PHA
 | CPU / I/O / uchwyty | 1,97 s CPU na 22 s generowania; odczyt 11,4 GiB, zapis 23,2 MiB; uchwyty po zwolnieniu usługi +457 względem startu (L-57); GPU (silniki) **NOT RUN** |
 
 Pełne tabele, model kosztu (stały koszt na workera), odrzucone warianty (wspólne urządzenie ≈ 2,2× wolniej, dekodowanie programowe ≈ 5× wolniej) i ograniczenia: [raport Phase 02-B §4–§6](phases/PHASE_02_B_LIBRARY_RELIABILITY.md#4-część-b--diagnoza-pamięci-miniatur), L-56…L-61. Nie ma porównania z innymi programami.
+
+## 9. Wyniki Task 011 (Phase 03-A, przebieg końcowy na zamrożonym buildzie; szczegóły w [raport Phase 03-A](phases/PHASE_03_A_MEDIA_PLAYER_AUDIO.md))
+
+- Odtwarzacz (materiał syntetyczny): 99,5 % oczekiwanej liczby klatek 1080p60, 0 spóźnionych; seek: pierwsza klatka ≤ 143 ms (dokładny co do klatki); skew A/V na etapie prezentera p95 2,4 ms (model urządzenia), 8,1 ms (rzeczywisty punkt końcowy, wyciszony); wzrost zasobów po 10 cyklach: 0 uchwytów / −0,01 MiB na cykl. Pomiar nie obejmuje fizycznego opóźnienia głośnik/monitor.
+- Renderer (UI-R01): puste okno 450–550 MiB pamięci prywatnej na NVIDIA niezależnie od backendu; domyślny Vulkan ≈ +80 MiB względem jawnego Vulkan/DX12; bez progu — rekomendacja w raporcie.
+- Biblioteka (LIB-14R2): cold maks. 826,6 MiB (**FAIL** progu 800), warm 769,4 MiB; miniatura czyta ≤ 26 % pliku i ≤ 3,2 MiB (odczyt logiczny; dysk fizyczny NOT RUN).
+- Rzeczywiste klipy (PLY-13, 5 klipów): 3 s odtwarzania ≥ 0,85 × fps; seek 25/50 % w oknie, seek 75 % poza zarejestrowanym oknem, jeden seek 1169 ms; **FAIL**.

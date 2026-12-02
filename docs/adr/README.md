@@ -31,3 +31,7 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0016](0016-thumbnail-service-and-cache.md) | Usługa miniatur i pamięci podręczne: ograniczone kolejki i limity bajtowe (D-051) | **Accepted** jako zasada; limit dysku — propozycja |
 | [0017](0017-data-location-and-native-folder-dialog.md) | Lokalizacja danych aplikacji i natywne okno wyboru folderu (D-057) | **Accepted** jako zasada `library-app` (do przeglądu) |
 | [0018](0018-clip-identity-user-data-and-migrations.md) | Tożsamość klipu, dane użytkownika poza wierszami indeksu, migracje schematu (D-055) | **Accepted** jako zasada `library` (do przeglądu) |
+| [0019](0019-player-architecture-and-audio-output.md) | Architektura odtwarzacza, wielościeżkowe audio, WASAPI w trybie współdzielonym (D-060) | **Rekomendowana** (Task 011, do przeglądu) |
+| [0020](0020-decode-isolation-minimal-safeguards.md) | Izolacja dekodowania: minimalne zabezpieczenia w procesie, bez procesu pomocniczego (D-061) | **Rekomendowana** (Task 011, do przeglądu) |
+| [0021](0021-clip-identity-fp2.md) | Tożsamość klipu v2 (`fp2`), egzemplarz a treść (D-062; uzupełnia 0018) | **Rekomendowana** (Task 011, do przeglądu) |
+| [0022](0022-second-decoder-backend-hevc-plan.md) | Drugi backend dekodowania (HEVC): plan Phase 03-B (D-063) | **Proponowany** — wymaga zgody właściciela |

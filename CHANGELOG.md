@@ -4,6 +4,14 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-02 — Task 011 — Phase 03-A: odtwarzacz wielościeżkowy, wyjście audio WASAPI, tożsamość klipu fp2 (checkpoint rozwojowy, opublikowany w Task 012 część A)
+**Dodano**
+- `crates/player` (silnik, miks, zegar, `sim`; `forbid(unsafe_code)`), `crates/audio-win` (WASAPI shared; cały `unsafe` ścieżki audio), `crates/player-mf` (`Session`, `mf-playtool` PLY-01…13); w `crates/library-app`: panel odtwarzacza (transport, seek, głośność główna, lista ścieżek z osobną głośnością i wyciszeniem), `ioprobe.rs`, `renderprobe.rs`, `png_out.rs`, `--ui-review`, `--no-audio`, `process_io` w wynikach benchmarku.
+- `crates/library`: tożsamość `fp2` (głowa + ogon + do 16 bloków ze środka), ulepszanie `fp1` tylko z dowodem, testy `identity_safety.rs`.
+- Skrypty `make-task011-media.ps1`, `run-task011-measurements.ps1`, `eval-task011.ps1`; ADR 0019–0022; decyzje D-060…D-063; raport [PHASE_03_A_MEDIA_PLAYER_AUDIO.md](docs/phases/PHASE_03_A_MEDIA_PLAYER_AUDIO.md).
+**Zmieniono:** `poc/playback-poc` (`open_stream`, ograniczone zamknięcie); `Cargo.toml` (członkowie), `Cargo.lock` (bez nowych pakietów zewnętrznych), `DEPENDENCIES.md`, `UNSAFE_INVENTORY.md`.
+**Wyniki:** PLY-01…12, PLY-14, ISO-01, LIB-ID-R, UI-R01, IO-01, HND-01 PASS; **PLY-13 FAIL** (rzeczywiste klipy), **LIB-14R2 FAIL** (maks. 826,6 MiB); szczegóły w raporcie fazy. Opublikowano jako commit `feat(player): establish multitrack playback and audio integration` (w tym `Cargo.lock`: `pin-project-lite` 0.2.18 → 0.2.19, wycofana wersja; za zgodą właściciela); w tym samym zakresie: README zaktualizowane do stanu faktycznego, zasada aktualności GitHub About w CLAUDE.md i AGENTS.md, rozliczenie ewaluatora (oryginał przywrócony, poprawiona wersja `eval-task011-r1.ps1`).
+
 ### 2026-12-02 — Task 010 — Phase 02-B: niezawodność biblioteki, pamięć miniatur, dane użytkownika (checkpoint rozwojowy, opublikowany w Task 011 część A)
 **Dodano**
 - `crates/library`: tożsamość klipu (`identity.rs`), schemat v2 (`clips.identity`, `user_data`), migracja v1→v2 z migawką, `backup_to`, `purge_orphaned_user_data`, `ThumbCache::clear`, `ThumbGenerator::idle` + `ThumbConfig.idle_release`, `mf-libtool probe-files`; testy `userdata.rs` (13), `identity.rs` (5), `corrupt.rs` (4), +3 testy `thumbs.rs`.

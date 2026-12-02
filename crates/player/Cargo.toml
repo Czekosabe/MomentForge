@@ -1,0 +1,16 @@
+[package]
+name = "player"
+description = "MomentForge player core (Phase 03-A): backend-independent playback model, audio-master presentation clock, multitrack mixer and engine with explicit limits, seek generations and bounded shutdown. No GUI, no unsafe, no media backend, no audio device."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "player"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

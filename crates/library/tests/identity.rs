@@ -22,7 +22,7 @@ fn same_content_same_fingerprint_whatever_the_name() {
     let fa = fingerprint(&a, bytes.len() as u64).expect("fp");
     let fb = fingerprint(&b, bytes.len() as u64).expect("fp");
     assert_eq!(fa, fb);
-    assert!(fa.starts_with("fp1-"));
+    assert!(fa.starts_with("fp2-"));
 }
 
 #[test]
@@ -39,11 +39,13 @@ fn a_different_film_under_the_same_path_gets_another_fingerprint() {
         let f2 = fingerprint(&p, new.len() as u64).expect("fp");
         assert_ne!(f1, f2, "{label} edit must change the identity");
     }
-    // documented limit: a change confined to the unsampled middle is not detected
+    // a change inside a sampled middle block is detected too (since Task 011); one confined to a gap between the samples is the documented
+    // residual limit (see identity_safety.rs)
+    let off = library::identity::mid_offsets(old.len() as u64)[0] as usize + 5;
     let mut mid = old.clone();
-    mid[150_000] ^= 0xff;
+    mid[off] ^= 0xff;
     std::fs::write(&p, &mid).expect("write");
-    assert_eq!(f1, fingerprint(&p, mid.len() as u64).expect("fp"));
+    assert_ne!(f1, fingerprint(&p, mid.len() as u64).expect("fp"));
     // a different size always changes the identity
     let longer = data(300_001, 1);
     std::fs::write(&p, &longer).expect("write");
@@ -78,7 +80,7 @@ fn read_cost_is_bounded_for_huge_files() {
     drop(f);
     let start = std::time::Instant::now();
     let id = fingerprint(&p, 3 * 1024 * 1024 * 1024).expect("fp");
-    assert!(id.starts_with("fp1-"));
+    assert!(id.starts_with("fp2-"));
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
 
@@ -87,7 +89,9 @@ fn placeholder_identities_are_recognised_and_state_bound() {
     assert!(needs_upgrade(&legacy("abc")));
     assert!(needs_upgrade(&weak("k", 1, Some(2))));
     assert!(needs_upgrade(&wip("k")));
-    assert!(!needs_upgrade("fp1-1-00"));
+    // the current fingerprint is final; the Task 010 one is a scheme to be upgraded (Task 011, see identity_safety.rs)
+    assert!(!needs_upgrade("fp2-1-00"));
+    assert!(needs_upgrade("fp1-1-00"));
     assert_ne!(weak("k", 1, Some(2)), weak("k", 1, Some(3)));
     assert_ne!(weak("k", 1, Some(2)), weak("k", 2, Some(2)));
 }

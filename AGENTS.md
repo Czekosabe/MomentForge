@@ -68,6 +68,7 @@ Pełna lista i uzasadnienia: [CLAUDE.md — sekcja GitHub](CLAUDE.md#github-toż
 6. Prywatność środowiska: w dokumentach i historii Git bez szczegółowego stanu systemu operacyjnego (build, poprawki, daty, decyzje o aktualizacjach); modele CPU/GPU i RAM dozwolone; pełne dane lokalnie poza Git.
 7. Licencja (D-011) nierozstrzygnięta — nie wybieraj, nie deklaruj open source, nie publikuj bibliotek natywnych.
 8. Push wyłącznie po zatwierdzeniu zakresu przez właściciela; zielone bramki ≠ zgoda.
+9. **Aktualność README, CHANGELOG, roadmapy i GitHub About:** przy publikacji kolejnego zatwierdzonego checkpointu sprawdź ich aktualność; opis (description) i topics aktualizuj, gdy rzeczywisty zakres projektu się zmienia (autoryzowane repozytorium, `gh repo edit`, bez zmiany innych ustawień, homepage puste do czasu własnej strony); nie deklaruj ukończenia funkcji, które pozostają w planach; bez Releases, pakietów, workflow i GitHub Pages.
 
 ### 4a. Operacje na plikach w PowerShell (po incydencie z Task 004, w którym funkcja `Rd` = alias `Remove-Item` usunęła 3 pliki dokumentacji)
 

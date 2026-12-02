@@ -62,6 +62,8 @@
 
 ## Phase 03 — Media Player
 
+**Status (Task 011, 2026-12-02):** Phase 03-A wykonana jako checkpoint rozwojowy (opublikowana w Task 012 część A): odtwarzacz H.264 z wieloma ścieżkami audio w oknie biblioteki; PLY-13 (rzeczywiste klipy) i LIB-14R2 FAIL — zob. [raport Phase 03-A](phases/PHASE_03_A_MEDIA_PLAYER_AUDIO.md). Phase 03-B (HEVC / drugi backend, ADR 0022) — propozycja, wymaga zgody. Edytor (Phase 04) nie rozpoczęty.
+
 - **Zakres:** odtwarzanie, HW decode z jawnym fallbackiem, seek/frame-step/prędkość, VFR, wielościeżkowe miksowanie audio (gain/mute/solo), kontrola zasobów, odporność na uszkodzone pliki.
 - **Zależności:** Phase 02; rozstrzygnięcie Q-ARCH-05.
 - **Akceptacja:** REQ-PLY-01…06; test 1000× otwórz/zamknij bez trendu wzrostu zasobów; seek p95 poniżej budżetu (po pomiarze); brak crashu na korpusie uszkodzonych plików.

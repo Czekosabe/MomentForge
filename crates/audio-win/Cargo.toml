@@ -1,0 +1,27 @@
+[package]
+name = "audio-win"
+description = "MomentForge WASAPI shared-mode render output (Phase 03-A). The only place with unsafe/COM for audio output."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "audio_win"
+path = "src/lib.rs"
+
+[dependencies]
+player = { path = "../player", version = "0.0.0" }
+# Only extra feature flags of the already pinned `windows` package (same version as the rest of the workspace); no new package.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[lints]
+workspace = true

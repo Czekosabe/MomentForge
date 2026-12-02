@@ -366,6 +366,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio-win"
+version = "0.0.0"
+dependencies = [
+ "player",
+ "windows",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1364,11 +1372,14 @@ dependencies = [
 name = "library-app"
 version = "0.0.0"
 dependencies = [
+ "capture-poc",
  "eframe",
  "library",
  "measurement-harness",
  "media-core",
  "playback-poc",
+ "player",
+ "player-mf",
  "windows",
 ]
 
@@ -2061,9 +2072,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -2095,6 +2106,20 @@ dependencies = [
  "capture-poc",
  "measurement-harness",
  "windows",
+]
+
+[[package]]
+name = "player"
+version = "0.0.0"
+
+[[package]]
+name = "player-mf"
+version = "0.0.0"
+dependencies = [
+ "audio-win",
+ "measurement-harness",
+ "playback-poc",
+ "player",
 ]
 
 [[package]]

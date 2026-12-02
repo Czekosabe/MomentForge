@@ -67,6 +67,19 @@ pub fn dur_text(ms: Option<i64>) -> String {
     }
 }
 
+/// Player clock with tenths of a second: `m:ss.t` / `h:mm:ss.t` (floor, never rounds up past the clip end).
+#[must_use]
+pub fn clock_text(seconds: f64) -> String {
+    let tenths = (seconds.max(0.0) * 10.0).floor() as i64;
+    let s = tenths / 10;
+    let t = tenths % 10;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}.{t}", s / 3600, s % 3600 / 60, s % 60)
+    } else {
+        format!("{}:{:02}.{t}", s / 60, s % 60)
+    }
+}
+
 /// `123 MiB` / `1.4 GiB`.
 #[must_use]
 pub fn size_text(b: i64) -> String {
@@ -164,6 +177,8 @@ pub struct MemPoint {
     handles: u64,
     vram_dedicated_mib: Option<f64>,
     vram_shared_mib: Option<f64>,
+    /// Handles by kernel object type (only with `MF_HANDLE_CENSUS=1`).
+    handle_types: std::collections::BTreeMap<String, usize>,
 }
 
 impl MemPoint {
@@ -182,11 +197,21 @@ impl MemPoint {
             // never sampled = no D3D11 device of ours existed; the renderer's own GPU memory is then not in these numbers
             vram_dedicated_mib: (ded + sh > 0).then(|| mib(ded)),
             vram_shared_mib: (ded + sh > 0).then(|| mib(sh)),
+            handle_types: crate::handle_types(false),
         }
     }
 
     fn json(&self) -> Json {
         Json::obj([
+            (
+                "handles_by_type",
+                Json::Obj(
+                    self.handle_types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Json::UInt(*v as u64)))
+                        .collect(),
+                ),
+            ),
             ("label", Json::str(self.label)),
             ("t_s", Json::Num(self.t_s)),
             ("private_mib", Json::Num(self.private_mib)),
@@ -239,6 +264,22 @@ enum Op {
     MinMib(u32),
     Folder,
     Reset,
+}
+
+/// State of the `--ui-review` script.
+#[derive(Debug, Default)]
+struct Review {
+    step: u32,
+    since: Option<Instant>,
+    calm_frames: u32,
+    /// Set by the screenshot callback once the file is written.
+    shot_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+    log: Vec<String>,
+    /// Layout rectangles seen in the last frame (min x, width) of the preview panel and the grid, for the review log.
+    preview_rect: (f32, f32),
+    grid_rect: (f32, f32),
+    panels: (f32, f32, f32, f32, f32, f32),
+    root: (f32, f32, f32),
 }
 
 #[derive(Debug, Default)]
@@ -314,6 +355,8 @@ pub struct App {
     picker: Option<std::sync::mpsc::Receiver<crate::winshell::Picked>>,
     confirm_remove: Option<i64>,
     game_edit: String,
+    /// UI review script (`--ui-review DIR`): screenshots of this window only.
+    review: Review,
     // selection / player / notices
     selected: Option<ClipRow>,
     notice: Option<String>,
@@ -325,6 +368,12 @@ pub struct App {
     seek_t: Option<(u64, Instant)>,
     seek_lat: Vec<f64>,
     seek_pos: f32,
+    /// Local copy of the per-track controls (gain, muted) so that sliders do not jump while the player thread publishes its state.
+    ui_tracks: Vec<(f32, bool)>,
+    /// The seek bar is being dragged (it then shows the dragged position instead of the player's).
+    seek_drag: bool,
+    /// Master volume (gain, muted); persists across clips.
+    ui_master: (f32, bool),
     frame_to_ui: Vec<f64>,
     // thumbnails
     textures: HashMap<i64, Tex>,
@@ -429,7 +478,8 @@ impl App {
             lib: svc,
             q,
             thumbs,
-            video: Video::new(cc.egui_ctx.clone()),
+            // audible only in the interactive window: benchmarks and `--no-audio` use the silent output
+            video: Video::new(cc.egui_ctx.clone(), args.bench.is_none() && !args.no_audio),
             db_path,
             query: ClipQuery::default(),
             gen_no: 0,
@@ -472,6 +522,10 @@ impl App {
             seek_t: None,
             seek_lat: Vec::new(),
             seek_pos: 0.0,
+            review: Review::default(),
+            ui_tracks: Vec::new(),
+            seek_drag: false,
+            ui_master: (1.0, false),
             frame_to_ui: Vec::new(),
             textures: HashMap::new(),
             tex_bytes: 0,
@@ -1006,6 +1060,7 @@ impl App {
 
     fn grid(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
+        self.review.grid_rect = (ui.max_rect().min.x, ui.max_rect().width());
         let (cols, item_w, item_h) = if self.list_mode {
             (1usize, avail_w, ROW_H)
         } else {
@@ -1169,6 +1224,7 @@ impl App {
 
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         let info = self.video.info();
+        self.review.preview_rect = (ui.max_rect().min.x, ui.max_rect().width());
         ui.heading("Podgląd");
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, w * 9.0 / 16.0), Sense::hover());
@@ -1189,7 +1245,7 @@ impl App {
                     rect.center(),
                     Align2::CENTER_CENTER,
                     if self.selected.is_some() {
-                        "kliknij „Odtwórz” lub dwukrotnie klip"
+                        "kliknij „Otwórz klip” lub dwukrotnie klip"
                     } else {
                         "wybierz klip"
                     },
@@ -1201,18 +1257,24 @@ impl App {
         if let Some(n) = &self.notice {
             ui.colored_label(Color32::from_rgb(230, 150, 80), n);
         }
+        if !info.open || self.ui_tracks.len() != info.tracks.len() {
+            // a new clip: start from what the player reports (gain 1, not muted)
+            self.ui_tracks = info.tracks.iter().map(|t| (t.gain, t.muted)).collect();
+        }
         ui.horizontal(|ui| {
             let has = self.selected.is_some();
             if ui
-                .add_enabled(has && !info.open, egui::Button::new("Odtwórz klip"))
+                .add_enabled(has && !info.open, egui::Button::new("Otwórz klip"))
                 .clicked()
             {
                 self.open_selected();
             }
             let label = if info.playing {
                 "Pauza"
+            } else if info.ended {
+                "Od początku"
             } else {
-                "Wznów/Start"
+                "Odtwarzaj"
             };
             if ui
                 .add_enabled(info.open, egui::Button::new(label))
@@ -1225,20 +1287,39 @@ impl App {
                 });
             }
             if ui
+                .add_enabled(info.open, egui::Button::new("Stop"))
+                .clicked()
+            {
+                self.video.send(VCmd::Stop);
+            }
+            if ui
                 .add_enabled(info.open, egui::Button::new("Zamknij"))
                 .clicked()
             {
                 self.video.send(VCmd::Close);
             }
-            ui.label(format!(
-                "{:.1} / {:.1} s  ({}x{})",
-                info.pos_s, info.duration_s, info.src_size.0, info.src_size.1
-            ));
         });
         if info.open && info.duration_s > 0.0 {
-            let mut pos = (info.pos_s / info.duration_s) as f32;
-            let r = ui.add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false));
+            // the seek bar shows the dragged position while dragging and the player's (audio-master) position otherwise
+            let mut pos = if self.seek_drag {
+                self.seek_pos
+            } else {
+                (info.pos_s / info.duration_s).clamp(0.0, 1.0) as f32
+            };
+            // rail widths are derived from the panel width but only ever scoped, so the panel can shrink again (no feedback growth)
+            let panel_w = ui.available_width();
+            let r = ui
+                .scope(|ui| {
+                    ui.spacing_mut().slider_width = (panel_w - 24.0).max(60.0);
+                    ui.add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false))
+                })
+                .inner;
+            if r.dragged() {
+                self.seek_drag = true;
+                self.seek_pos = pos;
+            }
             if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                self.seek_drag = false;
                 self.seek_tag += 1;
                 self.seek_t = Some((self.seek_tag, Instant::now()));
                 self.video.send(VCmd::Seek {
@@ -1246,20 +1327,113 @@ impl App {
                     tag: self.seek_tag,
                 });
             }
-            ui.colored_label(
-                GREY,
-                "Wideo bez dźwięku, tylko H.264 (ograniczony odtwarzacz tej fazy).",
-            );
+            let shown = if self.seek_drag {
+                f64::from(self.seek_pos) * info.duration_s
+            } else {
+                info.pos_s
+            };
+            ui.horizontal(|ui| {
+                ui.monospace(format!(
+                    "{} / {}",
+                    clock_text(shown),
+                    clock_text(info.duration_s)
+                ));
+                ui.colored_label(GREY, format!("{}×{}", info.src_size.0, info.src_size.1));
+                if info.ended {
+                    ui.colored_label(GREY, "koniec klipu");
+                }
+            });
+            // master volume + mute (kept across clips)
+            let mut changed = false;
+            let rail = (panel_w - 210.0).clamp(60.0, 220.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().slider_width = rail;
+                changed |= ui
+                    .checkbox(&mut self.ui_master.1, "Wycisz")
+                    .on_hover_text("Wyciszenie całości (nie zmienia głośności Windows)")
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.ui_master.0, 0.0..=2.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("Głośność"),
+                    )
+                    .changed();
+            });
+            if changed {
+                self.video.send(VCmd::SetMaster {
+                    gain: self.ui_master.0,
+                    muted: self.ui_master.1,
+                });
+            }
+            // audio tracks: independent mute and gain; the name is the one the recorder wrote, never a guessed role
+            if info.tracks.is_empty() {
+                ui.colored_label(GREY, "Klip nie ma ścieżek audio.");
+            }
+            for (i, t) in info.tracks.iter().enumerate() {
+                let Some(edit) = self.ui_tracks.get_mut(i) else {
+                    break;
+                };
+                let mut ch = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = rail;
+                    ch |= ui
+                        .checkbox(&mut edit.1, "")
+                        .on_hover_text("Wycisz tę ścieżkę")
+                        .changed();
+                    let name = if t.by_rule {
+                        format!("{} ≈", t.label)
+                    } else {
+                        t.label.clone()
+                    };
+                    let l = ui.add(egui::Label::new(name).truncate()).on_hover_text(if t.by_rule {
+                        format!("{}\nNazwa przypisana wg zmierzonej reguły kolejności kontenera (parametry ścieżek są identyczne, więc nie da się jej zweryfikować z metadanych).", t.detail)
+                    } else if t.unverified {
+                        format!("{}\nNie udało się powiązać tej ścieżki z jej wpisem w kontenerze — pokazano nazwę neutralną.", t.detail)
+                    } else {
+                        t.detail.clone()
+                    });
+                    let _ = l;
+                    ch |= ui
+                        .add_enabled(
+                            t.problem.is_empty(),
+                            egui::Slider::new(&mut edit.0, 0.0..=2.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed();
+                });
+                if !t.problem.is_empty() {
+                    ui.colored_label(Color32::from_rgb(230, 150, 80), &t.problem);
+                }
+                if ch {
+                    self.video.send(VCmd::SetTrack {
+                        index: i,
+                        gain: edit.0,
+                        muted: edit.1,
+                    });
+                }
+            }
+            if let Some(w) = &info.audio_warning {
+                ui.colored_label(Color32::from_rgb(230, 150, 80), w);
+            } else if !info.audio_output.is_empty() {
+                ui.colored_label(GREY, format!("Wyjście audio: {}", info.audio_output));
+            }
+            if let Some(n) = &info.audio_note {
+                ui.colored_label(GREY, n);
+            }
         }
         ui.separator();
         let Some(c) = self.selected.clone() else {
             return;
         };
-        ui.label(egui::RichText::new(clip_chars(&c.file_name, 60)).strong());
+        ui.add(egui::Label::new(egui::RichText::new(c.file_name.as_str()).strong()).truncate())
+            .on_hover_text(c.file_name.as_str());
         egui::Grid::new("details").num_columns(2).show(ui, |ui| {
             let mut kv = |k: &str, v: String| {
                 ui.colored_label(GREY, k);
-                ui.label(v);
+                // long values are cut at the panel edge (hover shows all) instead of widening the panel
+                ui.add(egui::Label::new(v.as_str()).truncate())
+                    .on_hover_text(v.as_str());
                 ui.end_row();
             };
             kv("Ścieżka", clip_chars(&c.path, 70));
@@ -1544,8 +1718,40 @@ impl App {
                 Json::UInt(self.stale_responses),
             ),
         ]);
+        // own-process counters at the time the document is written (L-57: logical I/O of the whole run, CPU time) and the thumbnail totals
+        let io = mf_harness::win::ProcessProbe::open(std::process::id())
+            .ok()
+            .and_then(|p| p.sample().ok());
+        let totals = self.thumb_snapshot();
+        let process_io = Json::obj([
+            (
+                "counter",
+                Json::str(
+                    "own-process logical I/O (includes file-cache hits), not physical disk traffic",
+                ),
+            ),
+            (
+                "cpu_time_ms",
+                Json::opt(io.as_ref().and_then(|m| m.cpu_time_ms)),
+            ),
+            (
+                "io_read_bytes",
+                Json::opt(io.as_ref().and_then(|m| m.io_read_bytes).map(|v| v as f64)),
+            ),
+            (
+                "io_read_ops",
+                Json::opt(io.as_ref().and_then(|m| m.io_read_ops).map(|v| v as f64)),
+            ),
+            (
+                "io_write_bytes",
+                Json::opt(io.as_ref().and_then(|m| m.io_write_bytes).map(|v| v as f64)),
+            ),
+            ("thumbnails_generated_total", Json::UInt(totals[0])),
+            ("thumbnail_disk_cache_hits_total", Json::UInt(totals[1])),
+        ]);
         Json::obj([
             ("meta", meta),
+            ("process_io", process_io),
             (
                 "memory_inventory",
                 Json::Arr(
@@ -1570,6 +1776,242 @@ impl App {
             }
             None if !partial => println!("{text}"),
             None => {}
+        }
+    }
+
+    /// Asks for a screenshot of this window (egui's own frame buffer, never the monitor) and writes it as PNG into `dir`.
+    fn request_shot(&mut self, ctx: &egui::Context, dir: &std::path::Path, name: &str) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.review.shot_done = Some(Arc::clone(&done));
+        let path = dir.join(format!("{name}.png"));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+            egui::ScreenshotCallback::new(move |img| {
+                let [w, h] = img.size;
+                if let Err(e) = crate::png_out::write(&path, w as u32, h as u32, img.as_raw()) {
+                    eprintln!("ui-review: cannot write a screenshot: {e}");
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        ));
+    }
+
+    /// The scripted UI review (`--ui-review DIR`): library grid, player with several tracks, muted track + seek, unsupported clip, small window.
+    /// One step per condition, every wait is bounded; what was observed is printed, nothing is assumed.
+    fn review_tick(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.args.ui_review.clone() else {
+            return;
+        };
+        if self.review.step >= 99 {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+        let now = Instant::now();
+        let since = *self.review.since.get_or_insert(now);
+        let waited = now.duration_since(since).as_secs_f64();
+        let shot_pending = self
+            .review
+            .shot_done
+            .as_ref()
+            .is_some_and(|d| !d.load(std::sync::atomic::Ordering::Acquire));
+        if shot_pending && waited < 10.0 {
+            return;
+        }
+        let info = self.video.info();
+        let next = |r: &mut Review, name: &str, msg: String| {
+            r.log.push(format!("{name}: {msg}"));
+            eprintln!("ui-review: {name}: {msg}");
+            r.step += 1;
+            r.since = Some(Instant::now());
+            r.shot_done = None;
+        };
+        match self.review.step {
+            0 => {
+                let idle =
+                    self.thumbs.load() == (0, 0, 0) && self.cards_drawn > 0 && self.total > 0;
+                self.review.calm_frames = if idle { self.review.calm_frames + 1 } else { 0 };
+                if self.review.calm_frames >= 15 || waited > 40.0 {
+                    let msg = format!(
+                        "cards on screen {}, clips {}, thumbnails idle {}",
+                        self.cards_drawn,
+                        self.total,
+                        self.review.calm_frames >= 15
+                    );
+                    self.request_shot(ctx, &dir, "01-library-grid");
+                    next(&mut self.review, "01-library-grid", msg);
+                }
+            }
+            1 => {
+                // open the first playable H.264 clip that has the most audio tracks among the first page
+                let rows: Vec<ClipRow> = (0..self.total.min(PAGE))
+                    .filter_map(|i| self.row(i).cloned())
+                    .filter(|r| {
+                        r.state == ClipState::Available && r.video_codec.as_deref() == Some("h264")
+                    })
+                    .collect();
+                let best = rows
+                    .iter()
+                    .max_by_key(|r| r.audio_tracks.unwrap_or(0))
+                    .cloned();
+                if let Some(r) = best {
+                    self.select(&r);
+                    self.open_selected();
+                    next(
+                        &mut self.review,
+                        "open",
+                        format!(
+                            "clip with {} audio track(s) requested",
+                            r.audio_tracks.unwrap_or(0)
+                        ),
+                    );
+                } else {
+                    next(
+                        &mut self.review,
+                        "open",
+                        "BLOCKED: no playable H.264 clip in the first page".into(),
+                    );
+                    self.review.step = 4;
+                }
+            }
+            2 => {
+                if info.open && !info.tracks.is_empty() && self.preview.is_some() {
+                    self.video.send(VCmd::Play);
+                    next(
+                        &mut self.review,
+                        "play",
+                        format!(
+                            "{} tracks, source {}x{}",
+                            info.tracks.len(),
+                            info.src_size.0,
+                            info.src_size.1
+                        ),
+                    );
+                } else if waited > 15.0 {
+                    next(
+                        &mut self.review,
+                        "play",
+                        format!("TIMEOUT: open={} error={:?}", info.open, info.error),
+                    );
+                    self.review.step = 4;
+                }
+            }
+            3 => {
+                if waited > 2.0 {
+                    let msg = format!(
+                        "position {:.1} s, playing {}, presented {}, output '{}', skew p95 {:.1} ms",
+                        info.pos_s,
+                        info.playing,
+                        info.presented,
+                        info.audio_output,
+                        info.av_skew_p95_ms
+                    );
+                    self.request_shot(ctx, &dir, "02-player-playing");
+                    next(&mut self.review, "02-player-playing", msg);
+                }
+            }
+            4 => {
+                if info.tracks.len() >= 2 {
+                    if let Some(e) = self.ui_tracks.get_mut(1) {
+                        *e = (0.5, true);
+                    }
+                    self.video.send(VCmd::SetTrack {
+                        index: 1,
+                        gain: 0.5,
+                        muted: true,
+                    });
+                }
+                if info.open && info.duration_s > 0.0 {
+                    self.seek_tag += 1;
+                    self.video.send(VCmd::Seek {
+                        t: (info.duration_s * 0.5 * 1e7) as i64,
+                        tag: self.seek_tag,
+                    });
+                }
+                next(
+                    &mut self.review,
+                    "mute+seek",
+                    "track 2 muted at 50 %, seek to the middle".into(),
+                );
+            }
+            5 => {
+                if waited > 1.5 {
+                    self.video.send(VCmd::Pause);
+                    let msg = format!(
+                        "position {:.1} s of {:.1} s, track states {:?}",
+                        info.pos_s,
+                        info.duration_s,
+                        info.tracks
+                            .iter()
+                            .map(|t| (t.muted, (t.gain * 100.0) as u32))
+                            .collect::<Vec<_>>()
+                    );
+                    self.request_shot(ctx, &dir, "03-track-muted-seek");
+                    next(&mut self.review, "03-track-muted-seek", msg);
+                }
+            }
+            6 => {
+                let other: Vec<ClipRow> = (0..self.total.min(PAGE))
+                    .filter_map(|i| self.row(i).cloned())
+                    .filter(|r| {
+                        r.state == ClipState::Available && r.video_codec.as_deref() != Some("h264")
+                    })
+                    .collect();
+                if let Some(r) = other.first() {
+                    self.select(r);
+                    self.open_selected();
+                    next(
+                        &mut self.review,
+                        "unsupported",
+                        format!("clip with codec {:?} selected", r.video_codec),
+                    );
+                } else {
+                    next(
+                        &mut self.review,
+                        "unsupported",
+                        "N/A: no non-H.264 clip in the synthetic library".into(),
+                    );
+                    self.review.step = 8;
+                }
+            }
+            7 => {
+                if waited > 0.6 {
+                    let msg = format!("notice shown: {}", self.notice.is_some());
+                    self.request_shot(ctx, &dir, "04-unsupported-clip");
+                    next(&mut self.review, "04-unsupported-clip", msg);
+                }
+            }
+            8 => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(800.0, 460.0)));
+                next(
+                    &mut self.review,
+                    "resize",
+                    "window resized to 800x460 logical points".into(),
+                );
+            }
+            9 => {
+                if waited > 3.0 {
+                    let msg = format!(
+                        "pixels per point {:.2}, window {:.0} pt wide, preview panel x {:.0} w {:.0}, grid x {:.0} w {:.0}, panels {:?}, root {:?}",
+                        ctx.pixels_per_point(),
+                        ctx.content_rect().width(),
+                        self.review.preview_rect.0,
+                        self.review.preview_rect.1,
+                        self.review.grid_rect.0,
+                        self.review.grid_rect.1,
+                        self.review.panels,
+                        self.review.root
+                    );
+                    self.request_shot(ctx, &dir, "05-small-window");
+                    next(&mut self.review, "05-small-window", msg);
+                }
+            }
+            10 if waited > 1.0 => {
+                let log = self.review.log.join("\n");
+                let _ = std::fs::write(dir.join("ui-review-log.txt"), log);
+                self.video.send(VCmd::Close);
+                self.review.step = 99;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
         }
     }
 
@@ -2418,12 +2860,38 @@ impl eframe::App for App {
         self.pump_video();
         // 2. draw
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::left("folders")
+        let left_r = egui::Panel::left("folders")
             .default_size(230.0)
-            .show(ui, |ui| self.folder_panel(ui));
-        egui::Panel::right("preview")
-            .default_size(440.0)
-            .show(ui, |ui| self.preview_panel(ui));
+            .show(ui, |ui| self.folder_panel(ui))
+            .response
+            .rect;
+        // never wider than 55 % of the window (a small window keeps a usable grid); the content scrolls instead of growing the panel
+        // and it always leaves room for at least one card next to the folder panel (230 points) so the grid never draws over it
+        let win_w = ui.ctx().content_rect().width();
+        let max_preview = (win_w - 230.0 - CARD_W - 40.0).clamp(280.0, (win_w * 0.55).max(280.0));
+        let right_r = egui::Panel::right("preview")
+            .default_size(440.0_f32.min(max_preview))
+            .size_range(280.0..=max_preview)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.preview_panel(ui));
+            })
+            .response
+            .rect;
+        self.review.root = (
+            ui.max_rect().min.x,
+            ui.max_rect().max.x,
+            ui.ctx().content_rect().max.x,
+        );
+        self.review.panels = (
+            left_r.min.x,
+            left_r.max.x,
+            right_r.min.x,
+            right_r.max.x,
+            ui.available_rect_before_wrap().min.x,
+            ui.available_rect_before_wrap().max.x,
+        );
         egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
         if self.first_page_ms.is_none()
             && self.cards_drawn > 0
@@ -2438,6 +2906,7 @@ impl eframe::App for App {
         }
         let cost = ms_since(t_start);
         self.bench_tick(&ctx, cost);
+        self.review_tick(&ctx);
         if self.rec.on {
             self.rec.cpu.push(cost);
             self.rec.cards.push(self.cards_drawn as f64);

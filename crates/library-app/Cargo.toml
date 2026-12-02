@@ -14,9 +14,14 @@ path = "src/main.rs"
 [dependencies]
 library = { path = "../library", version = "0.0.0" }
 media-core = { path = "../media-core", version = "0.0.0" }
+# Phase 03-A: the multitrack player (session = video + per-track audio decoders + WASAPI output)
+player = { path = "../player", version = "0.0.0" }
+player-mf = { path = "../player-mf", version = "0.0.0" }
 # Same pins as the UI PoC (Task 008): eframe/egui 0.37.0 with its own wgpu. No bundled fonts: the system UI font is loaded at run time.
 eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "accesskit"] }
 # Reused as they are (not modified): the limited H.264 player and own-process counters (Task 006/007), JSON writer of the harness.
+# Handle census of the own process by object type (Task 004 tool, used for the L-57 analysis; no new package)
+capture-poc = { path = "../../poc/capture-poc", version = "0.0.0" }
 playback-poc = { path = "../../poc/playback-poc", version = "0.0.0" }
 measurement-harness = { path = "../../poc/measurement-harness", version = "0.0.0" }
 # Known Folders and the native folder dialog (ADR 0017). The package is already in the build (ADR 0006); only the feature list differs.

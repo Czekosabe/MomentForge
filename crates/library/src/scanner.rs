@@ -143,8 +143,8 @@ enum Decision {
 
 struct ProbeOutcome {
     result: std::result::Result<MediaMetadata, ProbeError>,
-    /// Content fingerprint (see `identity`), `None` when it could not be read.
-    fingerprint: Option<String>,
+    /// Content fingerprints (see `identity`), `None` when they could not be read.
+    fingerprint: Option<identity::Fingerprints>,
 }
 
 impl Library {
@@ -483,7 +483,7 @@ impl Library {
                                 None
                             } else {
                                 u64::try_from(c.size).ok().and_then(|sz| {
-                                    identity::fingerprint(std::path::Path::new(&c.path), sz).ok()
+                                    identity::fingerprints(std::path::Path::new(&c.path), sz).ok()
                                 })
                             };
                             if let Ok(mut slot) = outcomes[k].lock() {
@@ -524,6 +524,7 @@ impl Library {
                         folder_id,
                         folder_game: game,
                         identity: &ident,
+                        prior_identity: None,
                         same_file: false,
                     };
                     let id = stmts.upsert(&w)?;
@@ -559,10 +560,10 @@ impl Library {
                     if matches!(&outcome.result, Err(ProbeError::Cancelled)) {
                         continue; // not a statement about the file
                     }
-                    let ident = outcome
-                        .fingerprint
-                        .clone()
-                        .unwrap_or_else(|| identity::weak(&c.key, c.size, c.modified_ms));
+                    let ident = outcome.fingerprint.as_ref().map_or_else(
+                        || identity::weak(&c.key, c.size, c.modified_ms),
+                        |f| f.v2.clone(),
+                    );
                     if outcome.fingerprint.is_none() {
                         prog.identity_unresolved += 1;
                     }
@@ -580,6 +581,7 @@ impl Library {
                         folder_id,
                         folder_game: game,
                         identity: &ident,
+                        prior_identity: outcome.fingerprint.as_ref().map(|f| f.v1.as_str()),
                         same_file: *upgrade,
                     };
                     let id = stmts.upsert(&w)?;

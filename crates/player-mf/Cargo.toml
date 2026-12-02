@@ -1,0 +1,25 @@
+[package]
+name = "player-mf"
+description = "MomentForge player session (Phase 03-A): Media Foundation tracks + video presenter of the playback PoC + the backend-independent player engine + WASAPI output."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "mf-playtool"
+
+[lib]
+name = "player_mf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mf-playtool"
+path = "src/bin/mf-playtool.rs"
+
+[dependencies]
+player = { path = "../player", version = "0.0.0" }
+audio-win = { path = "../audio-win", version = "0.0.0" }
+playback-poc = { path = "../../poc/playback-poc", version = "0.0.0" }
+measurement-harness = { path = "../../poc/measurement-harness", version = "0.0.0" }
+
+[lints]
+workspace = true

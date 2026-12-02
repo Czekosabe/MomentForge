@@ -330,3 +330,11 @@ Dwie wskazane strony wsparcia — „I can't find my Moments clips” (<https://
 6. **Otwieranie klipu GG w odtwarzaczu MomentForge: `NOT RUN`** (zgoda nie obejmowała dekodowania obrazu ani odtwarzania dźwięku); zgodność dekodowania H.264 1080p z tymi plikami wynika wyłącznie z podobieństwa parametrów do klipów testowych, nie z próby.
 
 **Nierozstrzygnięte:** znaczenie wartości `STEELSERIES_META*` (nie czytane); czy inne wersje GG zapisywały datę w kontenerze (próbka to tylko 5 klipów); zachowanie przy klipach HEVC/AV1 (nie występują w próbce).
+
+## Task 011 — klucze `STEELSERIES_META*`: badanie publicznych źródeł (2026-12-02)
+
+**Potwierdzone (źródła publiczne):** strona produktu SteelSeries Moments opisuje przeglądanie klipów z nazwą gry i metadanymi, sortowanie po grze lub tagu, eksport, zmianę nazwy oraz pobranie surowego pliku; dla wybranych gier znaczniki zdarzeń na osi czasu wiążą się z GameSense. **Potwierdzone (własny, wcześniejszy odczyt struktury, Task 010):** klucze `STEELSERIES_META0000…0005` w `moov/udta/meta` w stylu `mdta`.
+
+**Niepotwierdzone:** dwa wyszukiwania (standardowe i rozszerzone) nie znalazły publicznej dokumentacji ani analizy formatu kluczy `STEELSERIES_META*` ani sposobu, w jaki GG zapisuje grę/zdarzenia w pliku. Znaczenie i format wartości pozostają **hipotezą** (np. gra, znaczniki zdarzeń, wersja) — **bez dowodu**.
+
+**Decyzja robocza:** wartości nadal nie są czytane ani interpretowane (poza zakresem zgód); aplikacja nie może od nich zależeć. Przy przyszłym eksporcie/kopiowaniu zachować blok metadanych bez zmian (edycja niedestrukcyjna). Jeśli właściciel zechce, kolejne zadanie może — za osobną zgodą — odczytać wartości z 1–2 klipów wyłącznie lokalnie i zapisać zanonimizowaną strukturę (bez treści prywatnych); wpis w FEATURE_BACKLOG (F-GG-META).

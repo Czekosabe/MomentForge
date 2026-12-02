@@ -23,6 +23,13 @@ use crate::sink::{IdReader, Presenter};
 /// Shared clock.
 pub type SharedClock = Arc<Mutex<Clock>>;
 
+/// Longest wait for the video decode thread in `VideoPlayer::close`.
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Video decode threads that did not finish within `CLOSE_LIMIT` and were detached.
+pub static DETACHED_VIDEO_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Creates a paused clock at `media`.
 #[must_use]
 pub fn new_clock(media: i64) -> SharedClock {
@@ -411,8 +418,19 @@ impl VideoPlayer {
             self.rx.try_recv(),
             Err(TryRecvError::Disconnected | TryRecvError::Empty)
         ) {}
+        // Phase 03-A (decode isolation, minimal): the wait is BOUNDED. A decode thread blocked inside a native read cannot be cancelled from here;
+        // after the limit it is detached and counted (`DETACHED_VIDEO_THREADS`) instead of freezing the caller forever. A timeout is not proof that
+        // the native call stopped.
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let t0 = Instant::now();
+            while !t.is_finished() && t0.elapsed() < CLOSE_LIMIT {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            } else {
+                DETACHED_VIDEO_THREADS.fetch_add(1, Ordering::SeqCst);
+            }
         }
         // MEASURED (Task 007, leak probe): Direct3D 11 releases the memory of a destroyed resource only when the immediate context is flushed
         // (a 1080p BGRA target stayed allocated, 8.5 MiB per instance, until a Flush). Release the presenter and the strip reader FIRST, then flush.

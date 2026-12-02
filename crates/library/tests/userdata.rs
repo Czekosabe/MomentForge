@@ -280,7 +280,7 @@ fn a_file_that_is_still_being_written_gets_a_provisional_identity_that_becomes_a
     // the file settles, the next scan resolves the identity and the user data comes along (same file, same state)
     common::set_age(&root.join("fresh.mp4"), 3600);
     let r2 = scan(&mut lib, f.id);
-    assert!(ident(&db).starts_with("fp1-"), "now {}", ident(&db));
+    assert!(ident(&db).starts_with("fp2-"), "now {}", ident(&db));
     assert!(r2.progress.new + r2.progress.changed + r2.progress.identity_resolved >= 1);
     assert!(row_named(&db, "fresh.mp4").favorite);
     assert_eq!(lib.orphaned_user_data_count().expect("orphans"), 0);

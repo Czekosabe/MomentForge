@@ -203,3 +203,9 @@ Tabela śledzenia pomysłów właściciela (§14) została sprawdzona i jest kom
 ## Status po Task 009, część C (2026-12-02; Phase 02-A, wykonane lokalnie)
 
 REQ-LIB-10…14: **ZREALIZOWANE w zakresie Phase 02-A** (wiele folderów, niedostępne dyski bez utraty wpisów, deduplikacja nakładających się folderów, indeksowanie tylko do odczytu; 0 zmian w plikach korpusu — LIB-15 PASS). REQ-SCL-04 (asynchroniczne miniatury, ograniczona równoległość, anulowanie po przewinięciu): **zrealizowane i zmierzone** (2 workery, kolejka ≤ 256, 849 zadań anulowanych w przewijaniu i skokach). Nowe pozycje do decyzji: **natywny wybór folderu**, **lokalizacja bazy** (`%LOCALAPPDATA%\MomentForge`), **zachowanie danych użytkownika po usunięciu folderu z indeksu**, **limit dysku miniatur 256 MiB**, **wydzielenie generatora miniatur do osobnego procesu** (L-52, ADR 0014/0016), „Pokaż w Eksploratorze”, tagi, grupowanie po dacie. Szczegóły: [raport](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md), [KNOWN_ISSUES](KNOWN_ISSUES.md) L-50…L-55.
+
+## Status po Task 011 (2026-12-02; Phase 03-A, lokalnie)
+
+- **F-GG-META (pomysł, niezrealizowany):** opcjonalny, lokalny import znaczników z `STEELSERIES_META*` klipów GG (np. nazwa gry, zdarzenia) — **tylko po** ustaleniu formatu za osobną zgodą właściciela (RESEARCH, Task 011); nic nie jest czytane ani zapisywane; aplikacja nie może od tego zależeć.
+- **F-HEVC (Phase 03-B, propozycja):** drugi backend dekodowania dla HEVC i innych formatów — [ADR 0022](adr/0022-second-decoder-backend-hevc-plan.md); wymaga osobnej zgody na zależność.
+- **F-PLY-DEVICE-UI (pomysł):** wybór punktu końcowego audio w interfejsie (obecnie domyślny punkt końcowy; wyjście ciche przez `--no-audio`).

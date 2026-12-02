@@ -5,7 +5,10 @@
 //! draws what is already in memory and uploads at most a few textures per frame.
 //!
 //! Usage: `mf-library [--data-dir DIR | --portable | --library-dir DIR] [--add-folder PATH]... [--no-scan] [--bench full|scroll] [--out results.json] [--scroll-secs S] [--play-secs S]
-//!        [--idle-secs S] [--thumb-mem-mib M] [--thumb-disk-mib M] [--ppp X] [--no-thumbs] [--scroll-passes N]`
+//!        [--idle-secs S] [--thumb-mem-mib M] [--thumb-disk-mib M] [--ppp X] [--no-thumbs] [--scroll-passes N] [--no-audio]
+//!        [--ui-review DIR] [--window-size WxH]
+//!        | --io-probe FILE... [--out FILE]
+//!        | --render-probe none|wgpu|empty [--backend default|dx12|vulkan|gl] [--idle-secs S] [--anim-secs S] [--out FILE]` (`--ui-review`: scripted review of this window with screenshots of the window only; use synthetic data)
 //! Without `--bench` it is an interactive window. Data lives in `%LOCALAPPDATA%\MomentForge` (Known Folder) unless `--data-dir DIR` (structured
 //! layout in DIR, used by tests), `--portable` (next to the executable) or the Phase 02-A flat `--library-dir DIR` is given; see `data_dirs`.
 
@@ -13,7 +16,10 @@
 
 mod app;
 mod data_dirs;
+mod ioprobe;
 mod memprofile;
+mod png_out;
+mod renderprobe;
 mod thumbgen;
 mod video;
 mod winshell;
@@ -30,6 +36,17 @@ use std::time::Instant;
 pub static VRAM_DEDICATED: AtomicU64 = AtomicU64::new(0);
 /// Shared GPU memory, same rules.
 pub static VRAM_SHARED: AtomicU64 = AtomicU64::new(0);
+/// Number of open handles of this process per kernel object type (`MF_HANDLE_CENSUS=1` enables it in the memory points; it walks the handle
+/// table, so it is never part of a timed section). Empty when not requested.
+#[must_use]
+pub fn handle_types(force: bool) -> std::collections::BTreeMap<String, usize> {
+    if force || std::env::var_os("MF_HANDLE_CENSUS").is_some() {
+        capture_poc::handles::by_type(&capture_poc::handles::census())
+    } else {
+        std::collections::BTreeMap::new()
+    }
+}
+
 /// Start of `main` (close to process start); first-page time is measured from here.
 pub static MAIN_START: OnceLock<Instant> = OnceLock::new();
 
@@ -72,6 +89,12 @@ pub struct Args {
     pub seed: u64,
     /// Number of scroll passes of `--bench scroll` (LIB-14R).
     pub scroll_passes: usize,
+    /// Play without a sound device (silent wall-time output).
+    pub no_audio: bool,
+    /// UI review script: write screenshots of this window (synthetic data only) into this folder.
+    pub ui_review: Option<PathBuf>,
+    /// Initial inner size of the window in points (`--window-size WxH`), default 1360x820.
+    pub window: (f32, f32),
 }
 
 fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
@@ -127,6 +150,16 @@ fn parse_args() -> Args {
         no_thumbs: argv.iter().any(|a| a == "--no-thumbs"),
         seed: num("--seed").map_or(20_261_202, |v| v as u64),
         scroll_passes: num("--scroll-passes").map_or(4, |v| v as usize),
+        no_audio: argv.iter().any(|a| a == "--no-audio"),
+        ui_review: get("--ui-review").map(PathBuf::from),
+        window: get("--window-size")
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+            })
+            .map_or((1360.0, 820.0), |(w, h)| {
+                (w.clamp(760.0, 7680.0), h.clamp(420.0, 4320.0))
+            }),
     }
 }
 
@@ -139,13 +172,23 @@ fn main() -> eframe::Result {
     {
         std::process::exit(memprofile::run(&mode));
     }
+    // read-volume probe of the thumbnail path (L-57), see `ioprobe`
+    if std::env::args().any(|a| a == "--io-probe") {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(ioprobe::run(&argv));
+    }
+    // renderer cost probe (UI-R01): an empty window / headless wgpu / no renderer, see `renderprobe`
+    if std::env::args().any(|a| a == "--render-probe") {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(renderprobe::run(&argv));
+    }
     let args = parse_args();
     // memory point "process start": before the window and the renderer exist
     let at_start = app::MemPoint::capture("process_main_start");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MomentForge — Biblioteka (Faza 02-A)")
-            .with_inner_size([1360.0, 820.0])
+            .with_title("MomentForge — Biblioteka i odtwarzacz (Faza 03-A)")
+            .with_inner_size([args.window.0, args.window.1])
             .with_min_inner_size([760.0, 420.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()

@@ -582,6 +582,12 @@ impl AudioSource {
         let idx = pos
             .and_then(|p| audio.get(p).copied())
             .ok_or_else(|| format!("audio track {ordinal} does not exist"))?;
+        Self::open_stream(path, idx)
+    }
+
+    /// Opens the audio stream with the Source Reader stream index `idx` (as listed by `inspect`) WITHOUT enumerating the file again (Phase 03-A:
+    /// the caller already has the list; every extra `inspect` re-reads the container index, which sits at the END of GG-style MP4 files).
+    pub fn open_stream(path: &str, idx: u32) -> Result<Self, String> {
         let reader = open_reader(path, None)?;
         // SAFETY: valid reader and media types.
         unsafe {

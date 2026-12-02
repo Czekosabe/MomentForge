@@ -839,6 +839,8 @@ pub struct ClipWrite<'a> {
     pub folder_game: Option<&'a str>,
     /// Clip identity (see the `identity` module).
     pub identity: &'a str,
+    /// The Task 010 fingerprint (`fp1-...`) of the same file, to recognise rows and user data written before the fingerprint was extended.
+    pub prior_identity: Option<&'a str>,
     /// The scanner established that the file is the same one the record described (size and date unchanged since the record was written).
     /// Only then may user data of a placeholder identity (`legacy-…`) move to the fingerprint.
     pub same_file: bool,
@@ -857,6 +859,7 @@ pub(crate) struct ClipStmts<'t> {
     apply_user: rusqlite::Statement<'t>,
     touch_user: rusqlite::Statement<'t>,
     rekey_user: rusqlite::Statement<'t>,
+    rekey_user_at_path: rusqlite::Statement<'t>,
 }
 
 impl<'t> ClipStmts<'t> {
@@ -900,6 +903,10 @@ impl<'t> ClipStmts<'t> {
             )?,
             // OR IGNORE: when the fingerprint already owns user data (another copy of the file) nothing is merged or overwritten
             rekey_user: tx.prepare("UPDATE OR IGNORE user_data SET identity = ?2 WHERE identity = ?1")?,
+            // user data of an old fingerprint whose clip row is gone: only when it was last seen at exactly this path
+            rekey_user_at_path: tx.prepare(
+                "UPDATE OR IGNORE user_data SET identity = ?2 WHERE identity = ?1 AND last_path = ?3",
+            )?,
         })
     }
 
@@ -972,10 +979,19 @@ impl<'t> ClipStmts<'t> {
             && prev != w.identity
             && !crate::identity::needs_upgrade(w.identity)
             && ((prev.starts_with("legacy-") && w.same_file)
+                || (w.same_file && w.prior_identity == Some(prev.as_str()))
                 || *prev == crate::identity::wip(w.key)
                 || *prev == crate::identity::weak(w.key, w.size, w.modified_ms))
         {
             self.rekey_user.execute(params![prev, w.identity])?;
+        }
+        // a file that is new to the library (folder re-added) but whose pre-Task-011 fingerprint still owns user data at this very path
+        if previous.is_none()
+            && !crate::identity::needs_upgrade(w.identity)
+            && let Some(old) = w.prior_identity
+        {
+            self.rekey_user_at_path
+                .execute(params![old, w.identity, w.path])?;
         }
         // a different film under a known path loses the previous owner's game; user data of the NEW identity (re-added folder, moved file)
         // is applied to the row
