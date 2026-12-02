@@ -6,6 +6,8 @@
 
 ## A. Media Library (LIB)
 
+> **Aktualizacja Task 010 (Phase 02-B, 2026-12-02, checkpoint rozwojowy opublikowany w Task 011):** REQ-LIB-12 (niedostępne dyski/foldery — dane użytkownika nie są tracone: testy PASS, [ADR 0018](adr/0018-clip-identity-user-data-and-migrations.md)) i REQ-LIB-04 (cache dyskowy 256 MiB, LRU, czyszczenie bez utraty danych użytkownika) — **zaimplementowane i zmierzone**; REQ-LIB-01 — natywne okno wyboru folderu (testy automatyczne; ręcznie niezweryfikowane); REQ-LIB-08 — wymaganie pamięciowe: **LIB-14R FAIL** (okno jako całość > 800 MiB, L-56). Raport: [Phase 02-B](phases/PHASE_02_B_LIBRARY_RELIABILITY.md).
+
 > **Status Phase 02-A (2026-12-02, wykonane lokalnie, niezatwierdzone):** REQ-LIB-01 (foldery, podfoldery), -03/-11 (import bez kopiowania), -04 (miniatury z budżetem na dysku), -05 (sortowanie, filtrowanie, wyszukiwanie, filtr gry i folderu; **bez grupowania po dacie i tagu**), -06 (metadane bez bitrate), -08 (wirtualizacja), -09 (biblioteka bez nagrywania), -10, -12, -13, -14 — **zaimplementowane i zmierzone** (zob. [raport](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md)); REQ-LIB-02 — **częściowo** (ręczny rescan wykrywa nowe/zmienione/brakujące; watcher i wykrywanie przeniesień **nie**); REQ-LIB-07 — **częściowo** (ulubione tak; „Pokaż w Eksploratorze” nie). Wymagania wydajnościowe: LIB-12 i LIB-14 mają FAIL w rejestrze (pamięć). Pozostałe wymagania bez zmian — status wymagań poza biblioteką nadal `NOT STARTED` poza PoC.
 
 | ID | Wymaganie | Pri | Faza |

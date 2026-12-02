@@ -35,3 +35,7 @@ SQLite przez `rusqlite = "=0.43.0"` z `default-features = false, features = ["bu
 ## Weryfikacja / warunki ponownej oceny
 
 Kryteria LIB-01…08, LIB-15 ([raport fazy](../phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md)). Ponowna ocena, gdy pomiar pokaże, że zapytania na 50 000 wpisów nie mieszczą się w zarejestrowanych progach, albo gdy pojawi się wymaganie synchronizacji między procesami wykraczające poza WAL.
+
+## Aktualizacja Task 010 (2026-12-02)
+
+Schemat v2: kolumna `clips.identity` i tabela `user_data(identity PRIMARY KEY …)` bez klucza obcego (zastępuje `clip_user`); migracje transakcyjne z migawką `VACUUM INTO`. Szczegóły i uzasadnienie: [ADR 0018](0018-clip-identity-user-data-and-migrations.md). Domyślna lokalizacja bazy: [ADR 0017](0017-data-location-and-native-folder-dialog.md).

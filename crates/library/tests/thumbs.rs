@@ -312,3 +312,174 @@ fn cache_remembers_which_entries_were_on_disk_at_open() {
     c.put(&k_new, &thumb(2)).expect("put");
     assert!(!c.was_present_at_open(&k_new));
 }
+
+#[derive(Default)]
+struct IdleFake {
+    calls: AtomicU64,
+    idles: AtomicU64,
+}
+
+impl ThumbGenerator for IdleFake {
+    fn generate(&self, _path: &Path, _max: (u32, u32)) -> Result<Thumb, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(thumb(1))
+    }
+    fn idle(&self) {
+        self.idles.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn idle_hook_runs_after_work_once_per_worker_and_never_while_busy() {
+    let t = TestDir::new("th-idle");
+    let cache = Arc::new(ThumbCache::open(&t.join("thumbs"), 10_000_000).expect("open"));
+    let g = Arc::new(IdleFake::default());
+    let svc = ThumbService::start(
+        ThumbConfig {
+            workers: 2,
+            idle_release: Some(Duration::from_millis(150)),
+            ..ThumbConfig::default()
+        },
+        cache,
+        g.clone(),
+    );
+    // workers that never decoded anything have nothing to release
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(g.idles.load(Ordering::SeqCst), 0, "hook without prior work");
+    svc.want(&wants("w", 8));
+    assert!(wait_until(|| g.calls.load(Ordering::SeqCst) == 8));
+    assert_eq!(
+        g.idles.load(Ordering::SeqCst),
+        0,
+        "hook while requests were still flowing"
+    );
+    assert!(wait_until(|| g.idles.load(Ordering::SeqCst) >= 1));
+    std::thread::sleep(Duration::from_millis(500));
+    let n = g.idles.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&n),
+        "at most once per worker that worked, got {n}"
+    );
+    // more work wakes the workers again and arms the hook again
+    svc.want(&wants("x", 4));
+    assert!(wait_until(|| g.calls.load(Ordering::SeqCst) == 12));
+    assert!(wait_until(|| g.idles.load(Ordering::SeqCst) > n));
+}
+
+#[test]
+fn idle_release_can_be_disabled() {
+    let t = TestDir::new("th-idle-off");
+    let cache = Arc::new(ThumbCache::open(&t.join("thumbs"), 10_000_000).expect("open"));
+    let g = Arc::new(IdleFake::default());
+    let svc = ThumbService::start(
+        ThumbConfig {
+            workers: 1,
+            idle_release: None,
+            ..ThumbConfig::default()
+        },
+        cache,
+        g.clone(),
+    );
+    svc.want(&wants("w", 3));
+    assert!(wait_until(|| g.calls.load(Ordering::SeqCst) == 3));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.idles.load(Ordering::SeqCst), 0);
+}
+
+// ---- LIB-22 / LIB-23 (Task 010) -------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn clearing_the_cache_removes_only_thumbnails_and_never_touches_user_data() {
+    let t = TestDir::new("th-clear");
+    // the data root as the application lays it out: database next to the (disposable) cache
+    let db = t.join("db").join("library.db");
+    let media = t.join("media");
+    std::fs::create_dir_all(&media).expect("mkdir");
+    std::fs::write(media.join("a.mp4"), common::good_mp4(60)).expect("clip");
+    common::set_age(&media.join("a.mp4"), 3600);
+    let mut lib = library::Library::open(&db).expect("open");
+    let f = lib.add_folder(&media, true, None).expect("add");
+    lib.scan_folder(
+        f.id,
+        &library::ScanOptions::default(),
+        &media_core::budget::CancelToken::new(),
+        &mut |_| {},
+    )
+    .expect("scan");
+    let id = library::query::Reader::open(&db)
+        .expect("reader")
+        .page(&library::query::ClipQuery::default(), 0, 10)
+        .expect("page")[0]
+        .id;
+    lib.set_favorite(id, true).expect("fav");
+
+    let dir = t.join("thumbs");
+    let c = ThumbCache::open(&dir, 10_000_000).expect("cache");
+    for i in 0..5u8 {
+        c.put(&format!("k{i}.mft"), &thumb(i)).expect("put");
+    }
+    std::fs::write(dir.join("zzz.1.1.tmp"), b"half").expect("leftover");
+    std::fs::write(dir.join("README.txt"), b"not ours").expect("foreign file");
+    let (files, bytes) = c.clear();
+    assert_eq!((files, bytes), (6, 5 * 43_220 + 4));
+    assert!(c.is_empty());
+    assert_eq!(c.total_bytes(), 0);
+    assert!(c.get("k0.mft").is_none());
+    assert!(
+        dir.join("README.txt").exists(),
+        "foreign files are left alone"
+    );
+    // the cache keeps working after the clear, and the database and the favourite are untouched
+    c.put("k9.mft", &thumb(9)).expect("put after clear");
+    assert_eq!(c.get("k9.mft"), Some(thumb(9)));
+    assert!(db.exists());
+    let after = library::query::Reader::open(&db)
+        .expect("reader")
+        .page(&library::query::ClipQuery::default(), 0, 10)
+        .expect("page");
+    assert!(after[0].favorite);
+    assert!(media.join("a.mp4").exists());
+}
+
+#[test]
+fn a_failed_write_is_reported_and_leaves_the_cache_consistent() {
+    let t = TestDir::new("th-nospace");
+    let dir = t.join("thumbs");
+    let c = ThumbCache::open(&dir, 10_000_000).expect("cache");
+    c.put("good.mft", &thumb(1)).expect("put");
+    let total = c.total_bytes();
+    // a directory occupies the target name: the final rename fails like a write that cannot complete (full disk, locked file)
+    std::fs::create_dir_all(dir.join("blocked.mft").join("sub")).expect("blocker");
+    assert!(c.put("blocked.mft", &thumb(2)).is_err());
+    assert_eq!(c.total_bytes(), total, "a failed write is not counted");
+    assert_eq!(c.len(), 1);
+    assert!(
+        std::fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+        "no temporary file is left behind"
+    );
+    assert_eq!(c.get("good.mft"), Some(thumb(1)), "other entries are fine");
+    // a cache directory that cannot be created is an error at open, never a panic
+    let file = t.join("not-a-dir");
+    std::fs::write(&file, b"x").expect("file");
+    assert!(ThumbCache::open(&file.join("thumbs"), 1000).is_err());
+}
+
+#[test]
+fn a_cache_already_over_a_smaller_limit_shrinks_at_open() {
+    let t = TestDir::new("th-shrink");
+    let dir = t.join("thumbs");
+    {
+        let c = ThumbCache::open(&dir, 100 * 43_220).expect("big");
+        for i in 0..30u8 {
+            c.put(&format!("k{i}.mft"), &thumb(i)).expect("put");
+        }
+    }
+    let small = 10 * 43_220;
+    let c = ThumbCache::open(&dir, small).expect("small");
+    assert!(c.total_bytes() <= small);
+    assert!(c.len() <= 10);
+}

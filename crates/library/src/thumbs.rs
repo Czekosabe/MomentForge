@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Default thumbnail size.
 pub const THUMB_W: u32 = 160;
@@ -242,6 +243,31 @@ impl ThumbCache {
         }
     }
 
+    /// Deletes every cached thumbnail (and leftovers of interrupted writes) and returns `(files, bytes)` removed. Only files that this cache
+    /// creates (`*.mft`, `*.tmp`) are touched; the cache is disposable, nothing else in the directory and no user data is affected. Entries that
+    /// are needed again are simply decoded again.
+    pub fn clear(&self) -> (usize, u64) {
+        let (mut files, mut bytes) = (0usize, 0u64);
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !(name.ends_with(".mft") || name.ends_with(".tmp")) {
+                    continue;
+                }
+                let Ok(md) = e.metadata() else { continue };
+                if md.is_file() && std::fs::remove_file(e.path()).is_ok() {
+                    files += 1;
+                    bytes += md.len();
+                }
+            }
+        }
+        if let Ok(mut i) = self.idx.lock() {
+            i.files.clear();
+            i.total = 0;
+        }
+        (files, bytes)
+    }
+
     /// Removes every entry of a clip that does not match the current key (a changed file leaves nothing stale on disk).
     pub fn remove_stale(&self, uid: &str, current_key: &str) -> usize {
         let prefix = format!("{uid}-");
@@ -291,6 +317,10 @@ pub trait ThumbGenerator: Send + Sync {
     /// # Errors
     /// A message for the user/log; the clip then shows a placeholder.
     fn generate(&self, path: &Path, max: (u32, u32)) -> std::result::Result<Thumb, String>;
+
+    /// Called on the worker thread after it has been idle for `ThumbConfig::idle_release` (no request waiting). The backend should release
+    /// everything it keeps for the next request (devices, decoder pools): measured cost of keeping them is hundreds of MiB per worker.
+    fn idle(&self) {}
 }
 
 /// One thumbnail the UI wants.
@@ -341,7 +371,9 @@ pub struct ThumbStats {
 /// Limits of the service.
 #[derive(Debug, Clone)]
 pub struct ThumbConfig {
-    /// Worker threads (decoding concurrency).
+    /// Worker threads (decoding concurrency). Every worker that decodes video owns a graphics device and a hardware decoder (about +230 MiB
+    /// private memory each at 1080p, more for larger frames; Task 010, docs/PERFORMANCE.md), so the default is 1; 2 is about 1.5x faster at roughly
+    /// twice the memory.
     pub workers: usize,
     /// Longest request queue.
     pub queue_max: usize,
@@ -351,16 +383,19 @@ pub struct ThumbConfig {
     pub size: (u32, u32),
     /// Failed keys remembered so that a broken file is not decoded again on every scroll.
     pub failed_memory: usize,
+    /// A worker that found nothing to do for this long calls `ThumbGenerator::idle` once (`None` = never).
+    pub idle_release: Option<Duration>,
 }
 
 impl Default for ThumbConfig {
     fn default() -> Self {
         Self {
-            workers: 2,
+            workers: 1,
             queue_max: 256,
             result_max: 64,
             size: (THUMB_W, THUMB_H),
             failed_memory: 4096,
+            idle_release: Some(Duration::from_secs(3)),
         }
     }
 }
@@ -508,6 +543,8 @@ impl Drop for ThumbService {
 }
 
 fn worker(inner: &Inner) {
+    // true while this worker has decoded something since it last released its backend resources
+    let mut dirty = false;
     loop {
         // take the next wanted request (waits when the queue is empty or the result queue is full)
         let want = {
@@ -525,12 +562,34 @@ fn worker(inner: &Inner) {
                     inner.stats.max_in_flight.fetch_max(n, Ordering::Relaxed);
                     break w;
                 }
-                s = match inner.cv.wait(s) {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
+                match (dirty, inner.cfg.idle_release) {
+                    (true, Some(after)) => {
+                        let (g, timeout) = match inner.cv.wait_timeout(s, after) {
+                            Ok(r) => r,
+                            Err(_) => return,
+                        };
+                        s = g;
+                        if timeout.timed_out() && s.queue.is_empty() {
+                            // nothing arrived for `after`: let the backend give its memory back (outside the lock)
+                            drop(s);
+                            inner.generator.idle();
+                            dirty = false;
+                            s = match inner.st.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    }
+                    _ => {
+                        s = match inner.cv.wait(s) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                }
             }
         };
+        dirty = true;
         let (result, from_cache) = if let Some(t) = inner.cache.get(&want.key) {
             inner.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
             (Ok(t), true)

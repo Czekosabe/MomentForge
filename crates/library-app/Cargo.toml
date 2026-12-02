@@ -19,6 +19,14 @@ eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "a
 # Reused as they are (not modified): the limited H.264 player and own-process counters (Task 006/007), JSON writer of the harness.
 playback-poc = { path = "../../poc/playback-poc", version = "0.0.0" }
 measurement-harness = { path = "../../poc/measurement-harness", version = "0.0.0" }
+# Known Folders and the native folder dialog (ADR 0017). The package is already in the build (ADR 0006); only the feature list differs.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

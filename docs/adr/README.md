@@ -29,3 +29,5 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0014](0014-process-split-library-player-editor.md) | Podział na procesy: biblioteka / odtwarzacz / edytor / worker nagrywania (D-049) | **Proposed** — rekomendacja; bez implementacji |
 | [0015](0015-container-probe-hardening.md) | Sonda metadanych: utwardzony parser kontenerów jako bramka przed MF (D-050) | **Accepted** jako zasada `media-core` (do przeglądu) |
 | [0016](0016-thumbnail-service-and-cache.md) | Usługa miniatur i pamięci podręczne: ograniczone kolejki i limity bajtowe (D-051) | **Accepted** jako zasada; limit dysku — propozycja |
+| [0017](0017-data-location-and-native-folder-dialog.md) | Lokalizacja danych aplikacji i natywne okno wyboru folderu (D-057) | **Accepted** jako zasada `library-app` (do przeglądu) |
+| [0018](0018-clip-identity-user-data-and-migrations.md) | Tożsamość klipu, dane użytkownika poza wierszami indeksu, migracje schematu (D-055) | **Accepted** jako zasada `library` (do przeglądu) |

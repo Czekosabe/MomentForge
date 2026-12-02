@@ -156,3 +156,83 @@ pub fn make_junction(link: &Path, target: &Path) -> bool {
 pub fn remove_junction(link: &Path) {
     let _ = std::fs::remove_dir(link);
 }
+
+/// Creates a database with the schema of VERSION 1 only and fills it with `n` clips (paths `<root>/clip<i>.mp4`, uid `uid<i>`) through plain SQL
+/// (the current scanner needs the v2 schema). `favorites` lists clip indexes with a favourite flag; `games` lists (index, game override).
+/// Returns the clip paths.
+pub fn seed_v1_database(
+    db: &Path,
+    root: &Path,
+    n: usize,
+    favorites: &[usize],
+    games: &[(usize, &str)],
+) -> Vec<String> {
+    let lib = library::Library::open_with(db, &[library::db::MIGRATIONS[0]]).expect("v1 database");
+    lib.close().expect("close");
+    let c = rusqlite::Connection::open(db).expect("raw connection");
+    // the folder path exactly as the scanner stores it (canonical, no verbatim prefix) so that a later scan finds these rows
+    let root = library::paths::canonical_folder(root).unwrap_or_else(|_| root.to_path_buf());
+    let rp = library::paths::strip_verbatim(&root.to_string_lossy());
+    c.execute(
+        "INSERT INTO folders(id, uid, path, path_key, display_name, added_ms) VALUES(1, 'folder-uid', ?1, ?2, 'Seed', 1000)",
+        [&rp, &library::paths::path_key(&rp)],
+    )
+    .expect("folder");
+    let mut paths = Vec::new();
+    for i in 0..n {
+        let path =
+            library::paths::strip_verbatim(&root.join(format!("clip{i}.mp4")).to_string_lossy());
+        // when the file exists the record describes it exactly (size, date), as a real v1 scan would have written it
+        let (size, modified) = std::fs::metadata(&path).map_or((1000i64, None), |m| {
+            (
+                i64::try_from(m.len()).unwrap_or(0),
+                library::paths::unix_ms(m.modified()),
+            )
+        });
+        c.execute(
+            "INSERT INTO clips(id, uid, path, path_key, file_name, name_key, folder_id, size_bytes, modified_ms, sort_date_ms, meta_state,
+               first_seen_ms, last_seen_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, 1, 1000, 2000)",
+            rusqlite::params![
+                i as i64 + 1,
+                format!("uid{i}"),
+                path,
+                library::paths::path_key(&path),
+                format!("clip{i}.mp4"),
+                format!("clip{i}.mp4"),
+                size,
+                modified,
+                10_000 + i as i64
+            ],
+        )
+        .expect("clip");
+        c.execute(
+            "INSERT INTO clip_folders(folder_id, clip_id) VALUES(1, ?1)",
+            [i as i64 + 1],
+        )
+        .expect("membership");
+        paths.push(path);
+    }
+    for &i in favorites {
+        c.execute(
+            "INSERT INTO clip_user(clip_id, favorite) VALUES(?1, 1)
+             ON CONFLICT(clip_id) DO UPDATE SET favorite = 1",
+            [i as i64 + 1],
+        )
+        .expect("favorite");
+    }
+    for (i, g) in games {
+        c.execute(
+            "INSERT INTO clip_user(clip_id, game_override) VALUES(?1, ?2)
+             ON CONFLICT(clip_id) DO UPDATE SET game_override = excluded.game_override",
+            rusqlite::params![*i as i64 + 1, g],
+        )
+        .expect("game");
+        c.execute(
+            "UPDATE clips SET game = ?2, game_source = 'user' WHERE id = ?1",
+            rusqlite::params![*i as i64 + 1, g],
+        )
+        .expect("clip game");
+    }
+    paths
+}

@@ -19,7 +19,7 @@ Zasady, które obowiązują cały projekt (stabilność przed liczbą funkcji, w
 
 ## Aktualny stan rozwoju
 
-Stan na **2026-12-02**. Projekt jest w fazie 01 („Technical Proof of Concept”), która **nie jest ukończona**. Źródło prawdy: [PROJECT_STATE](docs/PROJECT_STATE.md).
+Stan na **2026-12-02**. Projekt jest w fazie 01 („Technical Proof of Concept”), która **nie jest ukończona**; równolegle trwa faza 02 (biblioteka), też **nieukończona**. Źródło prawdy: [PROJECT_STATE](docs/PROJECT_STATE.md).
 
 ### Ukończone
 
@@ -34,11 +34,11 @@ Stan na **2026-12-02**. Projekt jest w fazie 01 („Technical Proof of Concept�
 | Kodowanie sprzętowe H.264 | Ścieżki NVENC (NVIDIA) i AMD VCN przez Media Foundation | Para AMD→AMD nie jest kwalifikowana do automatycznego wyboru; część scenariuszy ma zachowany wynik FAIL |
 | Odtwarzanie i miksowanie | Dekodowanie sprzętowe H.264, dokładne przewijanie, miksowanie 1–8 ścieżek | Bez okna odtwarzacza i bez urządzenia audio w tym PoC; HEVC nieobsługiwane przez ten backend na testowej maszynie; test cyklu życia L38-B ma zachowany wynik FAIL |
 | Interfejs i wirtualizacja listy | Okno egui/eframe, lista do 50 000 **syntetycznych** wpisów, miniaturki | To nie jest biblioteka na prawdziwych plikach; zużycie pamięci 400–660 MiB jest znanym ryzykiem |
-| Biblioteka klipów (Phase 02-A) | Foldery → indeks SQLite → metadane → lista/siatka, sortowanie, filtry, miniatury, odtwarzanie H.264 bez dźwięku; 50 000 rekordów w SQLite i 1000 rzeczywistych plików testowych | **Opublikowana jako checkpoint rozwojowy — nie ukończony ani zweryfikowany fundament produkcyjny.** Dwa wyniki FAIL (pamięć: LIB-12, LIB-14), pierwszy ekran bez miniatur nie zmierzony, brak oceny wizualnej, brak dźwięku, HEVC, edytora i eksportu — [raport](docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md) |
+| Biblioteka klipów (Phase 02-A/02-B) | Foldery → indeks SQLite → metadane → lista/siatka, sortowanie, filtry, miniatury (cache dyskowy 256 MiB z czyszczeniem), natywne okno „Dodaj folder”, dane aplikacji w `%LOCALAPPDATA%\MomentForge`, odtwarzanie H.264 bez dźwięku; **dane użytkownika (ulubione, gra) przeżywają usunięcie i ponowne dodanie folderu** (tożsamość klipu = odcisk treści, schemat v2 z migracją); 50 000 rekordów w SQLite i 1000 plików testowych | **Checkpoint rozwojowy, nie gotowy produkt.** Okno jako całość przekracza próg pamięci 800 MiB (LIB-14R: FAIL; sam renderer ≈ 452 MiB); historyczne LIB-12 i LIB-14 zachowują FAIL; wygląd interfejsu i ręczny wybór folderu nie były oceniane przez człowieka; odcisk klipu to dowód pośredni, nie gwarancja identyczności pliku |
 
 ### Planowane (jeszcze nieimplementowane)
 
-Dopracowanie biblioteki (proces pomocniczy dla miniatur, natywny wybór folderu, watcher), odtwarzacz w oknie z dźwiękiem, edytor wielofragmentowy, silnik eksportu, produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i zależności: [ROADMAP](docs/ROADMAP.md).
+Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), odtwarzacz w oknie z dźwiękiem i wieloma ścieżkami, edytor wielofragmentowy, silnik eksportu, produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
 
 ## Roadmapa
 
@@ -46,7 +46,7 @@ Dopracowanie biblioteki (proces pomocniczy dla miniatur, natywny wybór folderu,
 |---|---|---|
 | 00 | Fundament projektu | Zamknięta |
 | 01 | Prototypy techniczne (przechwytywanie, kodowanie, odtwarzanie, UI) | W toku, nieukończona |
-| 02 | Rdzeń multimediów i biblioteka | Faza 02-A opublikowana jako checkpoint rozwojowy; nieukończona (kryteria pamięci LIB-12 i LIB-14: FAIL) |
+| 02 | Rdzeń multimediów i biblioteka | Fazy 02-A i 02-B opublikowane jako checkpointy rozwojowe; nieukończona (LIB-12 i LIB-14: FAIL historycznie, LIB-14R: FAIL) |
 | 03 | Odtwarzacz | Planowana |
 | 04 | Edytor klipów | Planowana |
 | 05 | Silnik eksportu | Planowana |
@@ -68,7 +68,11 @@ Wszystkie liczby pochodzą z rzeczywistych uruchomień na jednym laptopie (Ryzen
 | Dokładne przewijanie (seek) | p95 = 114 ms, 0 błędnych klatek | Pliki syntetyczne o znanej strukturze |
 | Lista 50 000 syntetycznych wpisów | p99 interwału klatki 7,8 ms przy 144 Hz, 28 narysowanych kart | Dane sztuczne w pamięci, nie prawdziwa biblioteka; podgląd wideo skalowany do 960×540 |
 
-Biblioteka (Phase 02-A, checkpoint rozwojowy): 1000 rzeczywistych plików testowych — pierwsza strona 757 ms, przewijanie z medianą odstępu klatek 6,9 ms (monitor 144 Hz); 50 000 rekordów w SQLite — zapytania P95 ≈ 80 ms; **ale** dekodowanie miniatur w procesie okna podnosi pamięć prywatną z ≈ 470 MiB do ≈ 1,1 GiB (dwa kryteria pamięci mają status FAIL). Szczegóły i ograniczenia: [raport fazy](docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md).
+Biblioteka (Phase 02-A, checkpoint rozwojowy): 1000 rzeczywistych plików testowych — pierwsza strona 757 ms, przewijanie z medianą odstępu klatek 6,9 ms (monitor 144 Hz); 50 000 rekordów w SQLite — zapytania P95 ≈ 80 ms; **ale** dekodowanie miniatur w procesie okna kosztowało ≈ +580 MiB i dwa scenariusze pamięci (LIB-12, LIB-14) mają wynik FAIL, który pozostaje w rejestrze.
+
+Biblioteka (Phase 02-B, checkpoint rozwojowy; osobno **generator miniatur** i **całe okno**): generator miniatur — szczyt pamięci prywatnej drzewa procesów 595–604 MiB dla 562 miniatur (1 worker, zwalnianie dekodera po 3 s bezczynności; wcześniej 855 MiB dla 400 miniatur przy 2 workerach) i powrót do ≈ 10 MiB po 10 s; przyczyna: stały koszt dekodera na workera (≈ +228 MiB dla 1080p), nie wyciek (110 cykli otwarcia klipu: +11,7 MiB). **Całe okno:** maksimum 958,6 MiB (zimny cache) i 903,0 MiB (ciepły) wobec progu < 800 MiB — **LIB-14R: FAIL**; sam renderer (egui + wgpu) zajmuje ≈ 452 MiB zaraz po starcie. Dane użytkownika (ulubione, gra) przeżywają usunięcie folderu (testy automatyczne), a cache miniatur ma limit 256 MiB. Czas do ustalenia widocznych miniatur (syntetyczna biblioteka): 0,575 s zimny, 0,022 s ciepły. Nie oceniano wzrokowo interfejsu, nie sprawdzono ręcznie okna wyboru folderu, nie mierzono wykorzystania GPU. Szczegóły: [raport Phase 02-B](docs/phases/PHASE_02_B_LIBRARY_RELIABILITY.md).
+
+Odczyt metadanych 5 klipów z własnej biblioteki SteelSeries GG Moments (zanonimizowany, tylko nagłówki kontenera, **bez** dekodowania i odtwarzania): MP4, `moov` na końcu pliku, jedna ścieżka H.264 1920×1080, trzy nazwane ścieżki AAC stereo 48 kHz, brak daty nagrania w kontenerze, dodatkowe klucze `STEELSERIES_META*` o nieznanym znaczeniu. **To nie jest potwierdzenie, że takie klipy odtwarzają się w MomentForge** — odtwarzanie nie było sprawdzane (zob. [RESEARCH](docs/RESEARCH.md)).
 
 Nie deklarujemy, że MomentForge jest szybszy lub lżejszy od jakiegokolwiek innego programu. Takie twierdzenie wymaga osobnego benchmarku porównawczego.
 

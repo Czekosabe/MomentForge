@@ -287,7 +287,7 @@ impl Reader {
     pub fn page(&self, q: &ClipQuery, offset: i64, limit: i64) -> Result<Vec<ClipRow>> {
         let (w, mut p) = q.where_clause();
         let sql = format!(
-            "SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN clip_user u ON u.clip_id = c.id{w}{} LIMIT ? OFFSET ?",
+            "SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN user_data u ON u.identity = c.identity{w}{} LIMIT ? OFFSET ?",
             q.order_clause()
         );
         p.push(Value::Integer(limit.clamp(0, 1000)));
@@ -303,7 +303,7 @@ impl Reader {
     /// SQLite errors.
     pub fn clip(&self, id: i64) -> Result<Option<ClipRow>> {
         let sql = format!(
-            "SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN clip_user u ON u.clip_id = c.id WHERE c.id = ?1"
+            "SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN user_data u ON u.identity = c.identity WHERE c.id = ?1"
         );
         let mut st = self.conn.prepare(&sql)?;
         let mut rows = st.query_map([id], map_row)?;

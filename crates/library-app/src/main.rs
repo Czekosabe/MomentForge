@@ -4,16 +4,19 @@
 //! write run on the library thread, thumbnails are decoded by the thumbnail workers, a clip is decoded on the player thread; the UI thread only
 //! draws what is already in memory and uploads at most a few textures per frame.
 //!
-//! Usage: `mf-library [--library-dir DIR] [--add-folder PATH]... [--no-scan] [--bench full] [--out results.json] [--scroll-secs S] [--play-secs S]
-//!        [--idle-secs S] [--thumb-mem-mib M] [--thumb-disk-mib M] [--ppp X] [--no-thumbs]`
-//! Without `--bench` it is an interactive window. Data lives in `--library-dir` (default `./library-data`, git-ignored); the production location
-//! (`%LOCALAPPDATA%`) is an open decision.
+//! Usage: `mf-library [--data-dir DIR | --portable | --library-dir DIR] [--add-folder PATH]... [--no-scan] [--bench full|scroll] [--out results.json] [--scroll-secs S] [--play-secs S]
+//!        [--idle-secs S] [--thumb-mem-mib M] [--thumb-disk-mib M] [--ppp X] [--no-thumbs] [--scroll-passes N]`
+//! Without `--bench` it is an interactive window. Data lives in `%LOCALAPPDATA%\MomentForge` (Known Folder) unless `--data-dir DIR` (structured
+//! layout in DIR, used by tests), `--portable` (next to the executable) or the Phase 02-A flat `--library-dir DIR` is given; see `data_dirs`.
 
 #![deny(unsafe_code)]
 
 mod app;
+mod data_dirs;
+mod memprofile;
 mod thumbgen;
 mod video;
+mod winshell;
 
 use eframe::egui;
 use playback_poc::media::Gpu;
@@ -41,8 +44,8 @@ pub fn sample_vram(gpu: &Gpu) {
 /// Command line.
 #[derive(Debug, Clone)]
 pub struct Args {
-    /// Directory with `library.db` and `thumbs/`.
-    pub library_dir: PathBuf,
+    /// Where the application keeps its data (database, thumbnail cache, ...), see `data_dirs`.
+    pub dirs: data_dirs::DataDirs,
     /// Folders to add (or rescan) at start.
     pub add_folders: Vec<PathBuf>,
     /// Rescan nothing at start.
@@ -67,6 +70,31 @@ pub struct Args {
     pub no_thumbs: bool,
     /// Seed of the scripted fling.
     pub seed: u64,
+    /// Number of scroll passes of `--bench scroll` (LIB-14R).
+    pub scroll_passes: usize,
+}
+
+fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
+    let get = |name: &str| {
+        argv.iter()
+            .position(|a| a == name)
+            .and_then(|i| argv.get(i + 1))
+            .map(PathBuf::from)
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    data_dirs::DataDirs::resolve(
+        get("--data-dir").as_deref(),
+        get("--library-dir").as_deref(),
+        argv.iter().any(|a| a == "--portable"),
+        exe_dir.as_deref(),
+        winshell::local_app_data,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("mf-library: cannot determine the data folder: {e}");
+        std::process::exit(2)
+    })
 }
 
 fn parse_args() -> Args {
@@ -79,7 +107,7 @@ fn parse_args() -> Args {
     };
     let num = |name: &str| get(name).and_then(|v| v.parse::<f64>().ok());
     Args {
-        library_dir: PathBuf::from(get("--library-dir").unwrap_or_else(|| "library-data".into())),
+        dirs: resolve_dirs(&argv),
         add_folders: argv
             .iter()
             .enumerate()
@@ -98,11 +126,19 @@ fn parse_args() -> Args {
         thumb_disk_mib: num("--thumb-disk-mib").map_or(256, |v| v as u64),
         no_thumbs: argv.iter().any(|a| a == "--no-thumbs"),
         seed: num("--seed").map_or(20_261_202, |v| v as u64),
+        scroll_passes: num("--scroll-passes").map_or(4, |v| v as usize),
     }
 }
 
 fn main() -> eframe::Result {
     let _ = MAIN_START.set(Instant::now());
+    // headless cost profile (Task 010): no window, see `memprofile`
+    if let Some(mode) = std::env::args()
+        .position(|a| a == "--memprofile")
+        .and_then(|i| std::env::args().nth(i + 1))
+    {
+        std::process::exit(memprofile::run(&mode));
+    }
     let args = parse_args();
     // memory point "process start": before the window and the renderer exist
     let at_start = app::MemPoint::capture("process_main_start");

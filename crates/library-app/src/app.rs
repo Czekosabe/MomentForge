@@ -217,6 +217,8 @@ struct Tex {
 enum Step {
     WaitFirstPage,
     WaitThumbsSettled,
+    /// Bench: scroll so that the first clip that can have a thumbnail is on screen (the newest rows may all be placeholders).
+    SeekDecodable,
     Mem(&'static str),
     Scroll(&'static str),
     Fling,
@@ -306,6 +308,10 @@ pub struct App {
     only_avail: bool,
     list_mode: bool,
     add_path: String,
+    /// Include sub-folders when a folder is added (default yes).
+    add_recursive: bool,
+    /// The native folder dialog while it is open (its own thread; polled every frame).
+    picker: Option<std::sync::mpsc::Receiver<crate::winshell::Picked>>,
     confirm_remove: Option<i64>,
     game_edit: String,
     // selection / player / notices
@@ -336,6 +342,11 @@ pub struct App {
     /// Visible cards whose row data has arrived, and how many of them still wait for a thumbnail (bench: "settled" definition).
     visible_with_data: usize,
     visible_wanting: usize,
+    /// Visible cards that can have a thumbnail (not a placeholder, not failed): the bench needs some before it times the thumbnails.
+    visible_decodable: usize,
+    /// Columns and card height of the grid as last drawn (the bench scrolls by them).
+    grid_cols: usize,
+    grid_item_h: f32,
     first_idx: i64,
     last_idx: i64,
     // measurement
@@ -389,8 +400,8 @@ impl App {
             cc.egui_ctx.set_pixels_per_point(args.ppp);
         }
         let mut mem = vec![at_start, MemPoint::capture("renderer_ready")];
-        std::fs::create_dir_all(&args.library_dir)?;
-        let db_path = args.library_dir.join("library.db");
+        args.dirs.ensure()?;
+        let db_path = args.dirs.db_path();
         let t = Instant::now();
         let mut lib = Library::open(&db_path)?;
         let db_open_ms = ms_since(t);
@@ -406,10 +417,7 @@ impl App {
         };
         let svc = LibraryService::start(lib, ScanOptions::default(), Some(Arc::clone(&wake)))?;
         let q = QueryService::start(&db_path, Some(wake))?;
-        let cache = ThumbCache::open(
-            &args.library_dir.join("thumbs"),
-            args.thumb_disk_mib * 1_048_576,
-        )?;
+        let cache = ThumbCache::open(&args.dirs.thumbs, args.thumb_disk_mib * 1_048_576)?;
         let thumbs = ThumbService::start(
             ThumbConfig::default(),
             Arc::new(cache),
@@ -450,6 +458,8 @@ impl App {
             only_avail: false,
             list_mode: false,
             add_path: String::new(),
+            add_recursive: true,
+            picker: None,
             confirm_remove: None,
             game_edit: String::new(),
             selected: None,
@@ -476,6 +486,9 @@ impl App {
             cards_drawn: 0,
             visible_with_data: 0,
             visible_wanting: 0,
+            visible_decodable: 0,
+            grid_cols: 1,
+            grid_item_h: CARD_H,
             first_idx: 0,
             last_idx: 0,
             started: Instant::now(),
@@ -921,7 +934,38 @@ impl App {
             }
         }
         ui.separator();
-        ui.label("Dodaj folder (ścieżka):");
+        ui.label("Dodaj folder:");
+        ui.checkbox(&mut self.add_recursive, "Z podfolderami");
+        let dialog_open = self.picker.is_some();
+        if ui
+            .add_enabled(!dialog_open, egui::Button::new("Wybierz folder…"))
+            .on_hover_text("Standardowe okno Windows; nic nie jest kopiowane ani zmieniane")
+            .clicked()
+        {
+            self.picker = Some(crate::winshell::pick_folder(None));
+        }
+        if let Some(rx) = &self.picker {
+            match rx.try_recv() {
+                Ok(crate::winshell::Picked::Folder(path)) => {
+                    self.picker = None;
+                    self.lib.send(Cmd::AddFolder {
+                        path,
+                        recursive: self.add_recursive,
+                    });
+                }
+                Ok(crate::winshell::Picked::Cancelled) => self.picker = None,
+                Ok(crate::winshell::Picked::Failed(e)) => {
+                    self.picker = None;
+                    self.notice = Some(format!("Okno wyboru folderu: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picker = None,
+            }
+        }
+        ui.add_space(2.0);
+        ui.label("…albo wpisz ścieżkę:");
         ui.add(
             egui::TextEdit::singleline(&mut self.add_path)
                 .hint_text(r"D:\Klipy")
@@ -930,11 +974,30 @@ impl App {
         if ui.button("Dodaj i skanuj").clicked() && !self.add_path.trim().is_empty() {
             self.lib.send(Cmd::AddFolder {
                 path: PathBuf::from(self.add_path.trim()),
-                recursive: true,
+                recursive: self.add_recursive,
             });
             self.add_path.clear();
         }
-        ui.colored_label(GREY, "Natywne okno wyboru folderu: później.");
+        ui.separator();
+        ui.label("Dane aplikacji:");
+        ui.colored_label(
+            GREY,
+            clip_chars(&self.args.dirs.root.display().to_string(), 44),
+        )
+        .on_hover_text(self.args.dirs.root.display().to_string());
+        if ui
+            .small_button("Wyczyść miniatury z dysku")
+            .on_hover_text(
+                "Usuwa tylko pamięć podręczną miniatur; biblioteka, ulubione i gry zostają. Miniatury powstaną ponownie.",
+            )
+            .clicked()
+        {
+            let (files, bytes) = self.thumbs.cache().clear();
+            self.notice = Some(format!(
+                "Wyczyszczono pamięć podręczną miniatur: {files} plików, {:.1} MiB.",
+                bytes as f64 / 1_048_576.0
+            ));
+        }
     }
 
     fn total_all(&self) -> i64 {
@@ -948,6 +1011,8 @@ impl App {
         } else {
             (((avail_w / CARD_W).floor() as usize).max(1), CARD_W, CARD_H)
         };
+        self.grid_cols = cols;
+        self.grid_item_h = item_h;
         let total = self.total.max(0);
         let rows = (total as usize).div_ceil(cols);
         let total_h = rows as f32 * item_h;
@@ -963,6 +1028,7 @@ impl App {
         );
         let mut drawn = 0usize;
         let mut with_data = 0usize;
+        let mut decodable = 0usize;
         let mut needed: BTreeSet<i64> = BTreeSet::new();
         let mut wants: Vec<(i64, String, i64, Option<i64>, PathBuf)> = Vec::new();
         let mut clicked: Option<(i64, bool)> = None;
@@ -1007,6 +1073,9 @@ impl App {
                         .get(&clip.id)
                         .map(|_| "brak podglądu")
                         .or_else(|| placeholder_reason(clip));
+                    if reason.is_none() {
+                        decodable += 1;
+                    }
                     if tex.is_none() && reason.is_none() {
                         wants.push((
                             clip.id,
@@ -1041,6 +1110,7 @@ impl App {
         self.viewport_h = out.inner_rect.height();
         self.cards_drawn = drawn;
         self.visible_with_data = with_data;
+        self.visible_decodable = decodable;
         self.visible_wanting = wants.len();
         if drawn > 0 {
             self.first_idx = first_idx;
@@ -1380,11 +1450,43 @@ impl App {
         let Some(kind) = self.args.bench.clone() else {
             return;
         };
+        let idle = self.args.idle_secs;
+        self.bench.rng = self.args.seed | 1;
+        if kind == "scroll" {
+            // LIB-14R: several scroll passes while thumbnails are still being generated, then idle
+            const PASS: [&str; 8] = [
+                "pass1", "pass2", "pass3", "pass4", "pass5", "pass6", "pass7", "pass8",
+            ];
+            const AFTER: [&str; 8] = [
+                "after_scroll_pass1",
+                "after_scroll_pass2",
+                "after_scroll_pass3",
+                "after_scroll_pass4",
+                "after_scroll_pass5",
+                "after_scroll_pass6",
+                "after_scroll_pass7",
+                "after_scroll_pass8",
+            ];
+            // the visible thumbnails first (their time is LIB-24), then the passes while the rest of the library is still being generated
+            let mut steps = VecDeque::from([
+                Step::WaitFirstPage,
+                Step::Mem("first_page_shown"),
+                Step::SeekDecodable,
+                Step::WaitThumbsSettled,
+                Step::Mem("visible_thumbnails_ready"),
+            ]);
+            for i in 0..self.args.scroll_passes.clamp(1, PASS.len()) {
+                steps.push_back(Step::Scroll(PASS[i]));
+                steps.push_back(Step::Mem(AFTER[i]));
+            }
+            steps.push_back(Step::Idle(idle));
+            steps.push_back(Step::Mem("idle_end"));
+            self.bench.steps = steps;
+            return;
+        }
         if kind != "full" {
             return;
         }
-        let idle = self.args.idle_secs;
-        self.bench.rng = self.args.seed | 1;
         self.bench.steps = VecDeque::from([
             Step::WaitFirstPage,
             Step::Mem("first_page_shown"),
@@ -1431,8 +1533,8 @@ impl App {
                 Json::Num(f64::from(self.args.ppp)),
             ),
             (
-                "library_dir",
-                Json::str(self.args.library_dir.display().to_string()),
+                "data_origin",
+                Json::str(self.args.dirs.origin.label().to_string()),
             ),
             ("db_open_ms", Json::Num(self.db_open_ms)),
             ("clips_total_in_view", Json::UInt(self.total.max(0) as u64)),
@@ -1578,8 +1680,10 @@ impl App {
                 }
                 let load = self.thumbs.load();
                 // settled = rows are on screen, every visible card has a thumbnail or an explicit placeholder, and the service is idle
-                let idle =
-                    load == (0, 0, 0) && self.visible_with_data > 0 && self.visible_wanting == 0;
+                let idle = load == (0, 0, 0)
+                    && self.visible_with_data > 0
+                    && self.visible_decodable > 0
+                    && self.visible_wanting == 0;
                 // settled = nothing queued, nothing in flight, nothing waiting for the UI, for 3 consecutive checks
                 self.bench.k = if idle { self.bench.k + 1 } else { 0 };
                 if self.bench.k >= 3 || elapsed > 60.0 {
@@ -1589,8 +1693,38 @@ impl App {
                         ("timed_out", Json::Bool(self.bench.k < 3)),
                         ("thumbnail_work", self.thumb_delta(self.bench.snap)),
                         ("cards_on_screen", Json::UInt(self.cards_drawn as u64)),
+                        (
+                            "visible_decodable_cards",
+                            Json::UInt(self.visible_decodable as u64),
+                        ),
                     ]));
                 }
+            }
+            Step::SeekDecodable => {
+                ctx.request_repaint();
+                let rows = self.bench_rows();
+                finished = Some(
+                    match rows.iter().position(|r| placeholder_reason(r).is_none()) {
+                        Some(i) => {
+                            let y = (i / self.grid_cols.max(1)) as f32 * self.grid_item_h;
+                            self.scroll_set = Some(y);
+                            Json::obj([
+                                ("step", Json::str("seek_first_decodable")),
+                                ("row_index", Json::UInt(i as u64)),
+                                ("scroll_px", Json::Num(f64::from(y))),
+                            ])
+                        }
+                        None => Json::obj([
+                            ("step", Json::str("seek_first_decodable")),
+                            (
+                                "status",
+                                Json::str(
+                                    "N/A: no clip that can have a thumbnail among the first 1000 rows",
+                                ),
+                            ),
+                        ]),
+                    },
+                );
             }
             Step::Mem(label) => {
                 let j = self.mem_json(label);
@@ -1983,7 +2117,7 @@ impl App {
     /// Bench only: the first 1000 rows of the whole library (own read connection), so that the choice of the clip to open does not depend
     /// on which pages happen to be cached at the current scroll position.
     fn bench_rows(&self) -> Vec<ClipRow> {
-        let path = self.args.library_dir.join("library.db");
+        let path = self.args.dirs.db_path();
         library::query::Reader::open(&path)
             .and_then(|r| r.page(&ClipQuery::default(), 0, 1000))
             .unwrap_or_default()

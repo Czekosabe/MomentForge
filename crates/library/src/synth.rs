@@ -81,8 +81,8 @@ pub fn fill_synthetic(lib: &mut Library, spec: &SynthSpec, root: &str) -> Result
         let mut ins = tx.prepare(
             "INSERT INTO clips(uid, path, path_key, file_name, name_key, folder_id, size_bytes, created_ms, modified_ms, recorded_ms, sort_date_ms,
                duration_ms, container, video_codec, width, height, fps_milli, audio_tracks, game, game_source, meta_state, meta_error, availability,
-               seen_gen, first_seen_ms, last_seen_ms)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,1,?24,?24) RETURNING id",
+               seen_gen, first_seen_ms, last_seen_ms, identity)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,1,?24,?24,?25) RETURNING id",
         )?;
         let mut mem = tx.prepare("INSERT INTO clip_folders(folder_id, clip_id) VALUES(?1, ?2)")?;
         let two_years_ms: u64 = 2 * 365 * 86_400_000;
@@ -131,9 +131,11 @@ pub fn fill_synthetic(lib: &mut Library, spec: &SynthSpec, root: &str) -> Result
                 "mp4"
             };
             let codec = ["h264", "h264", "h264", "h264", "hevc", "av1"][rng.below(6) as usize];
+            let uid = new_uid();
+            let identity = format!("syn-{uid}");
             let id: i64 = ins.query_row(
                 params![
-                    new_uid(),
+                    uid,
                     path,
                     paths::path_key(&path),
                     name,
@@ -158,6 +160,7 @@ pub fn fill_synthetic(lib: &mut Library, spec: &SynthSpec, root: &str) -> Result
                     (state == 4).then_some("damaged: synthetic record"),
                     if rng.below(200) == 0 { 2 } else { 1 },
                     1i64.max(now / 1000),
+                    identity,
                 ],
                 |r| r.get(0),
             )?;

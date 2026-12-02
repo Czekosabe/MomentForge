@@ -4,6 +4,16 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-02 — Task 010 — Phase 02-B: niezawodność biblioteki, pamięć miniatur, dane użytkownika (checkpoint rozwojowy, opublikowany w Task 011 część A)
+**Dodano**
+- `crates/library`: tożsamość klipu (`identity.rs`), schemat v2 (`clips.identity`, `user_data`), migracja v1→v2 z migawką, `backup_to`, `purge_orphaned_user_data`, `ThumbCache::clear`, `ThumbGenerator::idle` + `ThumbConfig.idle_release`, `mf-libtool probe-files`; testy `userdata.rs` (13), `identity.rs` (5), `corrupt.rs` (4), +3 testy `thumbs.rs`.
+- `crates/library-app`: `data_dirs.rs` (`%LOCALAPPDATA%\MomentForge`, `--data-dir`, `--portable`), `winshell.rs` (Known Folder, natywne okno folderu; jedyny moduł z `unsafe`), `memprofile.rs` (`--memprofile`), `--bench scroll`, panel folderów i przycisk czyszczenia cache.
+- Skrypty: `profile-library-memory.ps1`, `run-task010-measurements.ps1`, `eval-task010.ps1`; ADR 0017, 0018; decyzje D-054…D-058; ograniczenia L-56…L-61; raport [PHASE_02_B_LIBRARY_RELIABILITY.md](docs/phases/PHASE_02_B_LIBRARY_RELIABILITY.md); sekcja RESEARCH o kompatybilności z GG (zanonimizowana).
+**Zmieniono:** domyślnie 1 worker miniatur (było 2); `Cargo.toml` biblioteki-app (funkcje crate `windows`), `Cargo.lock` (bez nowych pakietów); `UNSAFE_INVENTORY.md`, `DEPENDENCIES.md`.
+**Wyniki:** LIB-12R, 16–27 PASS (LIB-18 proces pomocniczy N/A; LIB-24 ocena wizualna NOT RUN); **LIB-14R FAIL** (958,6 / 903,0 MiB wobec < 800); szczyt drzewa 595–604 MiB dla 562 miniatur (było 855 MiB dla 400 przy 2 workerach), powrót do ≈ 10 MiB po 10 s; ≈ 16,2 min aktywnych pomiarów z 40 min. Historyczne FAIL LIB-12/LIB-14 (Task 009) bez zmian.
+**Dodano w Task 011 część A (publikacja):** rozliczenie niezgodności manifestu (oryginał skryptu runnera odtworzony lokalnie, skrót zgodny z manifestem; wersja w repozytorium zredagowana — [raport §9](docs/phases/PHASE_02_B_LIBRARY_RELIABILITY.md)), wpis L-62 (niestabilny test `pc2b_deterministic_race`, bez osłabiania), aktualizacja `README.md` (stan Phase 02-B, wyniki, ograniczenia, zanonimizowane wyniki odczytu 5 klipów GG bez deklaracji zgodności odtwarzania).
+**Brak zmian:** historia Git (opublikowany `ef7c812` bez zmian), logo, pliki korpusu i klipy GG (tylko odczyt metadanych 5 klipów), opublikowany checkpoint `ef7c812`.
+
 ### 2026-12-02 — Task 009, część C — Phase 02-A Media Core & Library (opublikowany jako checkpoint rozwojowy, commit 9)
 **Dodano**
 - `crates/media-core` (model, utwardzony parser MP4/Matroska/WebM, sonda, budżety), `crates/library` (SQLite/WAL, skaner, zapytania, usługi, miniatury, `mf-libtool`), `crates/library-app` (`mf-library`: okno biblioteki egui, odtwarzacz H.264 bez dźwięku); zależność `rusqlite` 0.43.0 `bundled`.

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod db;
+pub mod identity;
 pub mod paths;
 pub mod query;
 pub mod scanner;

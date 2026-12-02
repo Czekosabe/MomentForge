@@ -300,3 +300,33 @@ Minimalny zakres biblioteki Phase 02-A (foldery → indeks → metadane → list
 ### SQLite i rusqlite (do ADR 0013)
 
 - `rusqlite 0.43.0` — wersja z `Cargo.lock`/`cargo metadata --locked` (licencja MIT), `libsqlite3-sys 0.40.0` (MIT); sam SQLite w domenie publicznej. Funkcja `bundled` kompiluje amalgamację SQLite w buildzie (kompilator C przez `cc`), więc nie ma DLL do dystrybucji. Ocena wpływu na kompilację: pierwszy build release crate'a `library` ≈ 35 s na tej maszynie (pomiar z Task 009, nie benchmark). Dokumentacja WAL/`busy_timeout` — wiedza z dokumentacji SQLite; **nie czytano jej ponownie w tej sesji**: zachowania zweryfikowano testami (`crates/library/tests/storage.rs`).
+
+## Task 010 — kompatybilność z rzeczywistą biblioteką GG Moments (analiza metadanych, 2026-12-02)
+
+### Strony wsparcia SteelSeries (część E) — BLOCKED
+
+Dwie wskazane strony wsparcia — „I can't find my Moments clips” (<https://support.steelseries.com/hc/en-us/articles/38840490424205-I-can-t-find-my-moments-clips>) i „When I open my clips there is no sound” (<https://support.steelseries.com/hc/en-us/articles/38840631399053-When-I-open-my-clips-there-is-no-sound>) — **nie zostały odczytane**: pobranie przez agenta WWW zwróciło HTTP 403 dla obu (serwis odrzuca automatyczne klienty). Nie ponawiano pobrań i nie szukano obejść. Status: `[BLOCKED]`; wnioski z Task 009 (streszczenia wyszukiwarki) pozostają jedynym źródłem o tych artykułach i nie zyskały nowego potwierdzenia. Nie wyciągamy z tych stron żadnych wniosków poza tym, co już zapisano.
+
+### Analiza lokalna: 5 klipów (LIB-27), wyłącznie odczyt
+
+**Zakres i zgoda:** właściciel zezwolił (Task 010) na wylistowanie nazw plików, podfolderów, rozszerzeń i rozmiarów w katalogu własnej biblioteki GG Moments oraz na samodzielny wybór 5 reprezentatywnych klipów do analizy **metadanych**; tylko odczyt, bez modyfikowania, kopiowania, przenoszenia, usuwania, dekodowania obrazu i odtwarzania dźwięku, bez indeksowania całej biblioteki. Listing: 127 plików. Wybrano 5 klipów z różnych gier, okresów i rozmiarów (31 MB – 1,12 GB; 22,9 s – 302 s). Odczyt: `mf-libtool probe-files` (nagłówki pudełek MP4 i tablice metadanych przez `media_core::probe`; czas odczytu jednego klipu 0,26–0,61 ms; łącznie 0,08 s). Sprawdzono po analizie i po finalnych pomiarach, że rozmiar i data modyfikacji tych 5 plików są niezmienione (LIB-26). **Nazwy plików, ścieżki, nazwy gier i surowe wyniki nie są publikowane** — wynik surowy leży lokalnie w `perf-results/` (poza Git); poniżej wyłącznie zanonimizowane wyniki techniczne.
+
+| Cecha (5/5 klipów, o ile nie zapisano inaczej) | Obserwacja |
+|---|---|
+| Kontener | MP4; kolejność pudełek najwyższego poziomu `ftyp` → `free` → `mdat` → **`moov` na końcu pliku** (brak „fast start”): do opisu klipu potrzebny jest odczyt końca pliku (parser to robi bez czytania `mdat`); `moov` 53 KB – 619 KB (rośnie z długością klipu) |
+| Wideo | jedna ścieżka H.264, 1920×1080, nominalnie 30 lub 60 kl./s, stała liczba klatek (CFR) |
+| Audio | **trzy ścieżki AAC stereo 48 kHz**, identyfikatory ścieżek 2, 3, 4, każda z nazwą odczytaną przez sondę: „Game”, „Chat”, „Mic”; język nieokreślony (`und`); parser przypisał tożsamość po identyfikatorze (brak niejednoznaczności) |
+| Data nagrania | **brak daty w kontenerze** (sonda nie znalazła daty nagrania: `recorded_in_container = false`); data pochodzi wyłącznie z nazwy pliku (wzorzec: gra, data, godzina; przycięte klipy z sufiksem) i z czasu modyfikacji pliku |
+| Metadane własne | w `moov/udta/meta` klipy mają blok w stylu QuickTime (`mdta`) z kluczami `STEELSERIES_META0000` … `STEELSERIES_META0005` oraz `encoder`; **wartości nie były odczytywane ani zapisywane** (poza zakresem zgody: analiza nazw kluczy); ich znaczenie jest nieznane |
+| Czas trwania | wyznaczony przez sondę (stan metadanych `Complete` we wszystkich 5 klipach) |
+
+**Wnioski i wymagania zgodności dla MomentForge** (do REQUIREMENTS/backlogu; nic z tego nie zostało zaimplementowane w Task 010):
+
+1. **Data klipu:** gdy kontener jej nie ma, używać daty z nazwy pliku (jeśli rozpoznana) albo czasu modyfikacji; zawsze oznaczać źródło daty (`recorded_ms` ≠ `modified_ms` już rozdzielone w modelu).
+2. **Gra:** nazwa gry występuje w nazwie pliku GG; w listingu część przyciętych klipów nie ma prefiksu gry, więc gra z nazwy pliku to heurystyka, nie źródło prawdy (użytkownik może ją ustawić — dane użytkownika przeżywają, schemat v2).
+3. **Ścieżki audio:** trzy nazwane ścieżki (Game/Chat/Mic) to normalny przypadek, nie wyjątek — edytor i eksport muszą zachować nazwy i kolejność oraz nie zakładać jednej ścieżki; brak sztucznego limitu ścieżek (zasada projektu) potwierdza się w danych rzeczywistych.
+4. **`moov` na końcu:** odtwarzacz i miniatury muszą czytać koniec pliku; sonda to obsługuje (0,26–0,61 ms na klip z lokalnego dysku), ale **dla dysków sieciowych/wolnych** koszt losowego odczytu na końcu pliku rośnie — do obserwacji.
+5. **Klucze `STEELSERIES_META*`:** nie interpretować bez dokumentacji; w razie potrzeby zachować je przy eksporcie/kopiowaniu klipu (edycja niedestrukcyjna: oryginał nietknięty).
+6. **Otwieranie klipu GG w odtwarzaczu MomentForge: `NOT RUN`** (zgoda nie obejmowała dekodowania obrazu ani odtwarzania dźwięku); zgodność dekodowania H.264 1080p z tymi plikami wynika wyłącznie z podobieństwa parametrów do klipów testowych, nie z próby.
+
+**Nierozstrzygnięte:** znaczenie wartości `STEELSERIES_META*` (nie czytane); czy inne wersje GG zapisywały datę w kontenerze (próbka to tylko 5 klipów); zachowanie przy klipach HEVC/AV1 (nie występują w próbce).

@@ -12,7 +12,7 @@
 |---|---|---|---|
 | 00 | Project Foundation | — | **ZAMKNIĘTA 2026-11-30 (zatwierdzona przez koordynatora)** — zob. [phases/PHASE_00_FOUNDATION.md](phases/PHASE_00_FOUNDATION.md#zamknięcie-phase-00) |
 | 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — P01-0 wykonane** (toolchain + measurement harness + quality gate v1; raport: [phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md), oczekuje na przegląd koordynatora); **P01-0R wykonane; P01-A, P01-AR i Task 005 wykonane (niezatwierdzone; [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md)); P01-B…P01-Z NOT STARTED** |
-| 02 | Media Core & Library | 01 | NOT STARTED |
+| 02 | Media Core & Library | 01 | **W TOKU** — 02-A checkpoint rozwojowy opublikowany (D-053); 02-B (Task 010) opublikowana jako checkpoint rozwojowy; LIB-14R FAIL |
 | 03 | Media Player | 02 (probe/media-core), 01-G | NOT STARTED |
 | 04 | Clip Editor | 03 | NOT STARTED |
 | 05 | Export Engine | 02, 04 | NOT STARTED |
@@ -57,6 +57,8 @@
 - **Ryzyka:** R-09 (metadane/uszkodzone pliki), R-10 (cache), niespójność watcher/rzeczywistość.
 
 - **Stan (2026-12-02): Phase 02-A wykonana i opublikowana jako checkpoint rozwojowy (D-053), nie zamknięta** — zakres: media-core, SQLite, skaner (ręczny rescan), sonda, miniatury, UI biblioteki (lista/siatka, sortowanie, filtry), odtwarzanie H.264 bez dźwięku. Phase 02-A (Task 009): **LIB-01…11, 13, 15 PASS; LIB-12 FAIL** (przyrost pamięci prywatnej +29,4 MiB w 8 cyklach otwierania, próg 20 MiB; uchwyty stałe); **LIB-14 FAIL** (cold: 114,3 % > 110 %, niestabilne 120,8/106,7/114,3 %); N/A: zimny dysk; NOT RUN: ocena wizualna UI i czas do widocznych miniatur. **Nie zrealizowano:** watcher systemu plików, natywny wybór folderu, tagi, wielokrotny wybór, „Pokaż w Eksploratorze”, pomiary 100 000 pozycji (zmierzono 50 000 rekordów syntetycznych i 1000 plików), proces tła. Raport: [PHASE_02_A_MEDIA_CORE_LIBRARY.md](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md); ADR 0013–0016.
+
+- **Stan (2026-12-02, Task 010): Phase 02-B zaakceptowana jako checkpoint rozwojowy i opublikowana (Task 011 część A)** — [raport](phases/PHASE_02_B_LIBRARY_RELIABILITY.md). **LIB-12R, 16–27 PASS (LIB-18 proces pomocniczy N/A, ocena wizualna LIB-24 NOT RUN); LIB-14R FAIL** (maksimum procesu okna 958,6 / 903,0 MiB wobec < 800; sam renderer ≈ 452 MiB). Historyczne FAIL LIB-12 i LIB-14 z Task 009 bez zmian. Rozwiązane z Phase 02-A: dane użytkownika po usunięciu folderu, lokalizacja danych, natywny wybór folderu, cache 256 MiB. **Otwarte przed zamknięciem Phase 02:** koszt renderera ≈ 452 MiB (L-56), uchwyty (L-57), przegląd wzrokowy UI (L-58), watcher systemu plików, tagi, „Pokaż w Eksploratorze”, klucz miniatury po tożsamości (L-59). Następna faza wymaga osobnego zadania.
 
 ## Phase 03 — Media Player
 

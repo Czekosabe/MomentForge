@@ -179,11 +179,42 @@ CREATE TABLE clip_user(
 );
 ";
 
+/// Version 2 (Task 010): user data no longer hangs on the scanner-owned clip row. It is keyed by the clip IDENTITY (`identity` module), so removing a
+/// folder from the index, an unavailable drive or a re-created row never deletes favourites, the user's game or notes. Rows of version 1 get the
+/// placeholder identity `legacy-<uid>` (upgraded to a fingerprint by the first scan that can read the file); every `clip_user` row is copied.
+pub const SCHEMA_V2: &str = "
+ALTER TABLE clips ADD COLUMN identity TEXT;
+UPDATE clips SET identity = 'legacy-' || uid;
+CREATE INDEX clips_identity ON clips(identity);
+
+CREATE TABLE user_data(
+  identity TEXT PRIMARY KEY,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  game_override TEXT,
+  note TEXT,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL,
+  last_path TEXT,
+  last_seen_ms INTEGER
+) WITHOUT ROWID;
+
+INSERT INTO user_data(identity, favorite, game_override, note, created_ms, updated_ms, last_path, last_seen_ms)
+  SELECT c.identity, u.favorite, u.game_override, u.note, c.first_seen_ms, c.last_seen_ms, c.path, c.last_seen_ms
+  FROM clip_user u JOIN clips c ON c.id = u.clip_id;
+DROP TABLE clip_user;
+";
+
 /// The migrations of this build, in order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: SCHEMA_V1,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: SCHEMA_V1,
+    },
+    Migration {
+        version: 2,
+        sql: SCHEMA_V2,
+    },
+];
 
 /// Applies every migration newer than the database's `user_version`, each in its own transaction (the version is bumped inside it, so a
 /// failure leaves the previous version and data intact).
@@ -376,7 +407,32 @@ fn base_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Name of the snapshot taken before migrating a database that has schema version `from`.
+fn backup_path_for(db: &Path, from: i64) -> PathBuf {
+    let mut name = db.file_name().map_or_else(
+        || std::ffi::OsString::from("library.db"),
+        std::ffi::OsStr::to_os_string,
+    );
+    name.push(format!(".bak-v{from}-{}", paths::now_ms()));
+    db.with_file_name(name)
+}
+
 impl Library {
+    /// Writes a consistent snapshot of the database (including committed transactions still in the WAL) to `dest`, which must not exist.
+    ///
+    /// # Errors
+    /// `Invalid` when `dest` exists; SQLite errors.
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            return Err(LibraryError::Invalid(
+                "the backup file already exists; refusing to overwrite it".into(),
+            ));
+        }
+        self.conn
+            .execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])?;
+        Ok(())
+    }
+
     /// Opens (creating if needed) the database at `db_path` and migrates it to the newest schema.
     ///
     /// # Errors
@@ -403,6 +459,14 @@ impl Library {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         base_pragmas(&conn)?;
+        // an existing database about to be migrated is first saved as a consistent snapshot (VACUUM INTO reads through the WAL, so
+        // unwritten transactions are included; copying the .db file alone would not)
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let latest = migrations.last().map_or(0, |m| m.version);
+        if current > 0 && current < latest {
+            let backup = backup_path_for(db_path, current);
+            conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+        }
         migrate(&mut conn, migrations)?;
         Ok(Self {
             conn,
@@ -639,9 +703,15 @@ impl Library {
         let tx = self.immediate_tx()?;
         for id in clip_ids {
             tx.execute(
-                "INSERT INTO clip_user(clip_id, game_override) VALUES(?1, ?2)
-                 ON CONFLICT(clip_id) DO UPDATE SET game_override = excluded.game_override",
-                params![id, g],
+                "INSERT INTO user_data(identity, game_override, created_ms, updated_ms, last_path, last_seen_ms)
+                 SELECT identity, ?2, ?3, ?3, path, last_seen_ms FROM clips WHERE id = ?1 AND identity IS NOT NULL
+                 ON CONFLICT(identity) DO UPDATE SET game_override = excluded.game_override, updated_ms = excluded.updated_ms",
+                params![id, g, paths::now_ms()],
+            )?;
+            tx.execute(
+                "DELETE FROM user_data WHERE favorite = 0 AND game_override IS NULL AND note IS NULL
+                   AND identity = (SELECT identity FROM clips WHERE id = ?1)",
+                [id],
             )?;
             if g.is_some() {
                 tx.execute(
@@ -666,12 +736,44 @@ impl Library {
     /// # Errors
     /// SQLite errors.
     pub fn set_favorite(&mut self, clip_id: i64, favorite: bool) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO clip_user(clip_id, favorite) VALUES(?1, ?2)
-             ON CONFLICT(clip_id) DO UPDATE SET favorite = excluded.favorite",
-            params![clip_id, i64::from(favorite)],
+        let tx = self.immediate_tx()?;
+        tx.execute(
+            "INSERT INTO user_data(identity, favorite, created_ms, updated_ms, last_path, last_seen_ms)
+             SELECT identity, ?2, ?3, ?3, path, last_seen_ms FROM clips WHERE id = ?1 AND identity IS NOT NULL
+             ON CONFLICT(identity) DO UPDATE SET favorite = excluded.favorite, updated_ms = excluded.updated_ms",
+            params![clip_id, i64::from(favorite), paths::now_ms()],
         )?;
+        tx.execute(
+            "DELETE FROM user_data WHERE favorite = 0 AND game_override IS NULL AND note IS NULL
+               AND identity = (SELECT identity FROM clips WHERE id = ?1)",
+            [clip_id],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Number of user-data records (favourites, game, notes) that no clip row currently carries: the folder was removed from the index, the
+    /// drive is missing or the file is gone. They are kept; only `purge_orphaned_user_data` ever deletes them.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn orphaned_user_data_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM user_data u WHERE NOT EXISTS (SELECT 1 FROM clips c WHERE c.identity = u.identity)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Permanently deletes the orphaned user-data records. An explicit, separate operation: nothing calls it automatically.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn purge_orphaned_user_data(&mut self) -> Result<u64> {
+        Ok(self.conn.execute(
+            "DELETE FROM user_data WHERE NOT EXISTS (SELECT 1 FROM clips c WHERE c.identity = user_data.identity)",
+            [],
+        )? as u64)
     }
 
     /// Total number of clips.
@@ -735,6 +837,11 @@ pub struct ClipWrite<'a> {
     pub folder_id: i64,
     /// Game from the folder default, if any.
     pub folder_game: Option<&'a str>,
+    /// Clip identity (see the `identity` module).
+    pub identity: &'a str,
+    /// The scanner established that the file is the same one the record described (size and date unchanged since the record was written).
+    /// Only then may user data of a placeholder identity (`legacy-…`) move to the fingerprint.
+    pub same_file: bool,
 }
 
 /// Statements used while writing clips, prepared once per transaction (the `cache` feature of rusqlite is not enabled: it would add a crate).
@@ -745,6 +852,11 @@ pub(crate) struct ClipStmts<'t> {
     touch: rusqlite::Statement<'t>,
     member: rusqlite::Statement<'t>,
     primary: rusqlite::Statement<'t>,
+    prev_identity: rusqlite::Statement<'t>,
+    reset_game: rusqlite::Statement<'t>,
+    apply_user: rusqlite::Statement<'t>,
+    touch_user: rusqlite::Statement<'t>,
+    rekey_user: rusqlite::Statement<'t>,
 }
 
 impl<'t> ClipStmts<'t> {
@@ -753,15 +865,15 @@ impl<'t> ClipStmts<'t> {
             upsert: tx.prepare(
                 "INSERT INTO clips(uid, path, path_key, file_name, name_key, folder_id, size_bytes, created_ms, modified_ms, recorded_ms, sort_date_ms,
                    duration_ms, container, video_codec, width, height, fps_milli, audio_tracks, game, game_source, meta_state, meta_error, meta_notes,
-                   availability, seen_gen, first_seen_ms, last_seen_ms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,1,?24,?25,?25)
+                   availability, seen_gen, first_seen_ms, last_seen_ms, identity)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,1,?24,?25,?25,?26)
                  ON CONFLICT(path_key) DO UPDATE SET path = excluded.path, file_name = excluded.file_name, name_key = excluded.name_key,
                    size_bytes = excluded.size_bytes, created_ms = excluded.created_ms, modified_ms = excluded.modified_ms,
                    recorded_ms = excluded.recorded_ms, sort_date_ms = excluded.sort_date_ms, duration_ms = excluded.duration_ms,
                    container = excluded.container, video_codec = excluded.video_codec, width = excluded.width, height = excluded.height,
                    fps_milli = excluded.fps_milli, audio_tracks = excluded.audio_tracks, meta_state = excluded.meta_state,
                    meta_error = excluded.meta_error, meta_notes = excluded.meta_notes, availability = 1, seen_gen = excluded.seen_gen,
-                   last_seen_ms = excluded.last_seen_ms
+                   last_seen_ms = excluded.last_seen_ms, identity = excluded.identity
                  RETURNING id",
             )?,
             del_audio: tx.prepare("DELETE FROM audio_tracks WHERE clip_id = ?1")?,
@@ -772,6 +884,22 @@ impl<'t> ClipStmts<'t> {
             touch: tx.prepare("UPDATE clips SET seen_gen = ?2, last_seen_ms = ?3, availability = 1 WHERE id = ?1")?,
             member: tx.prepare("INSERT OR IGNORE INTO clip_folders(folder_id, clip_id) VALUES(?1, ?2)")?,
             primary: tx.prepare("SELECT folder_id, game_source FROM clips WHERE id = ?1")?,
+            prev_identity: tx.prepare("SELECT identity FROM clips WHERE path_key = ?1")?,
+            // the file under this path is a different clip now: the previous user's game must not follow it
+            reset_game: tx.prepare(
+                "UPDATE clips SET game = (SELECT default_game FROM folders WHERE id = clips.folder_id),
+                   game_source = CASE WHEN (SELECT default_game FROM folders WHERE id = clips.folder_id) IS NULL THEN NULL ELSE 'folder' END
+                 WHERE id = ?1",
+            )?,
+            apply_user: tx.prepare(
+                "UPDATE clips SET game = (SELECT game_override FROM user_data u WHERE u.identity = clips.identity), game_source = 'user'
+                 WHERE id = ?1 AND (SELECT game_override FROM user_data u WHERE u.identity = clips.identity) IS NOT NULL",
+            )?,
+            touch_user: tx.prepare(
+                "UPDATE user_data SET last_path = ?2, last_seen_ms = ?3 WHERE identity = ?1",
+            )?,
+            // OR IGNORE: when the fingerprint already owns user data (another copy of the file) nothing is merged or overwritten
+            rekey_user: tx.prepare("UPDATE OR IGNORE user_data SET identity = ?2 WHERE identity = ?1")?,
         })
     }
 
@@ -802,6 +930,10 @@ impl<'t> ClipStmts<'t> {
         let sort_date = recorded.or(w.modified_ms).or(w.created_ms).unwrap_or(0);
         let v = m.and_then(|m| m.video.as_ref());
         let notes = m.map(|m| m.notes.join("; ")).filter(|s| !s.is_empty());
+        let previous: Option<Option<String>> = self
+            .prev_identity
+            .query_row([w.key], |r| r.get(0))
+            .optional()?;
         let id: i64 = self.upsert.query_row(
             params![
                 new_uid(),
@@ -829,10 +961,31 @@ impl<'t> ClipStmts<'t> {
                 w.error,
                 notes,
                 w.gen_no,
-                now
+                now,
+                w.identity
             ],
             |r| r.get(0),
         )?;
+        // user data of a placeholder identity follows the clip to its fingerprint, but only when it is provably the same file: a legacy row whose
+        // size and date did not change, a file that was still being written at this very path, or a weak identity that describes exactly this state
+        if let Some(Some(prev)) = &previous
+            && prev != w.identity
+            && !crate::identity::needs_upgrade(w.identity)
+            && ((prev.starts_with("legacy-") && w.same_file)
+                || *prev == crate::identity::wip(w.key)
+                || *prev == crate::identity::weak(w.key, w.size, w.modified_ms))
+        {
+            self.rekey_user.execute(params![prev, w.identity])?;
+        }
+        // a different film under a known path loses the previous owner's game; user data of the NEW identity (re-added folder, moved file)
+        // is applied to the row
+        if let Some(prev) = &previous
+            && prev.as_deref().is_some_and(|p| p != w.identity)
+        {
+            self.reset_game.execute([id])?;
+        }
+        self.apply_user.execute([id])?;
+        self.touch_user.execute(params![w.identity, w.path, now])?;
         self.del_audio.execute([id])?;
         if let Some(m) = m {
             for a in &m.audio {

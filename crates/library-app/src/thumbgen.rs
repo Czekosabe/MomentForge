@@ -54,6 +54,15 @@ fn compose(rgba: &[u8], size: (u32, u32), tile: (u32, u32)) -> Vec<u8> {
 }
 
 impl ThumbGenerator for MfThumbGenerator {
+    fn idle(&self) {
+        // release this worker's D3D11 device, DXGI manager and (through them) the driver's decoder pools; the next request creates them again
+        GPU.with(|cell| {
+            if let Some(Ok(gpu)) = cell.borrow_mut().take() {
+                gpu.flush_and_clear();
+            }
+        });
+    }
+
     fn generate(&self, path: &Path, max: (u32, u32)) -> Result<Thumb, String> {
         let p = path.to_str().ok_or("ścieżka nie jest poprawnym Unicode")?;
         let meta = probe_file(path, &ProbeLimits::default(), None)
@@ -78,31 +87,42 @@ impl ThumbGenerator for MfThumbGenerator {
                 .get_or_insert_with(|| Gpu::new(None))
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let clock = new_clock(0);
-            let mut player = VideoPlayer::open_scaled(p, gpu, true, false, clock, Some(out), true)?;
-            player.seek(seek_hns, false);
-            let deadline = Instant::now() + FRAME_TIMEOUT;
-            let mut buf = Vec::new();
-            loop {
-                if Instant::now() > deadline {
-                    return Err("limit czasu dekodowania miniatury".into());
-                }
-                match player.step(Duration::from_millis(50), false)? {
-                    Event::Presented { .. } => break,
-                    Event::EndOfStream => return Err("brak klatki do miniatury".into()),
-                    _ => {}
-                }
-            }
-            let (w, h) = player.read_back(&mut buf)?;
-            drop(player);
-            crate::sample_vram(gpu);
-            Ok(Thumb {
-                w: max.0,
-                h: max.1,
-                rgb: compose(&buf, (w, h), max),
-            })
+            render(p, gpu, out, max, seek_hns)
         })
     }
+}
+
+/// Decodes one frame of `p` on `gpu` and composes the tile.
+fn render(
+    p: &str,
+    gpu: &Gpu,
+    out: (u32, u32),
+    max: (u32, u32),
+    seek_hns: i64,
+) -> Result<Thumb, String> {
+    let clock = new_clock(0);
+    let mut player = VideoPlayer::open_scaled(p, gpu, true, false, clock, Some(out), true)?;
+    player.seek(seek_hns, false);
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    let mut buf = Vec::new();
+    loop {
+        if Instant::now() > deadline {
+            return Err("limit czasu dekodowania miniatury".into());
+        }
+        match player.step(Duration::from_millis(50), false)? {
+            Event::Presented { .. } => break,
+            Event::EndOfStream => return Err("brak klatki do miniatury".into()),
+            _ => {}
+        }
+    }
+    let (w, h) = player.read_back(&mut buf)?;
+    drop(player);
+    crate::sample_vram(gpu);
+    Ok(Thumb {
+        w: max.0,
+        h: max.1,
+        rgb: compose(&buf, (w, h), max),
+    })
 }
 
 #[cfg(test)]

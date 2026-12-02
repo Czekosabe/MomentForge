@@ -174,3 +174,7 @@ Pamięć aplikacji w sensie danych: wiersze ≤ 3072, tekstury ≤ 32 MiB, kolej
 | Procesy-sieroty (Q-17 + runner) | **PASS** | brak `mf-*`, ffmpeg, ffprobe |
 
 Dostosowania bramek do `crates/`: DOC-06 dopuszcza kod pod `poc/` i `crates/`; Q-11 skanuje `poc/**` i `crates/**`; `measure-manifest.ps1` obejmuje źródła `crates/**` (`.rs`, `.toml`); `docs/DEPENDENCIES.md` zawiera rusqlite 0.43.0, libsqlite3-sys 0.40.0, fallible-iterator, fallible-streaming-iterator, vcpkg oraz zaktualizowane wiersze cc/shlex/find-msvc-tools/pkg-config (teraz kompilowane na Windows). `deny.toml` bez zmian (MIT / Apache-2.0).
+
+## Dopisek Task 010 (2026-12-02)
+
+Wyniki tego raportu **nie zostały zmienione**: LIB-12 i LIB-14 pozostają FAIL. Task 010 ([raport Phase 02-B](PHASE_02_B_LIBRARY_RELIABILITY.md)) zbadał przyczynę (stały koszt dekodera na workera), wprowadził zwalnianie urządzeń w bezczynności i dodał **nowe** scenariusze z osobnymi kryteriami: LIB-12R PASS, LIB-14R FAIL (maksimum procesu okna ≈ 904–959 MiB wobec < 800; sam renderer ≈ 452 MiB). Wyjaśnienie `probe_errors = 0` (§ liczniki) i rozwiązanie L-55 (4), (6), (7) są w raporcie Phase 02-B.

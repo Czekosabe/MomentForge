@@ -7,6 +7,7 @@
 //! mf-libtool gen-db      --db FILE --n N [--seed N]                          writes a synthetic library
 //! mf-libtool make-real-library --corpus DIR --links DIR --library-dir DIR --n N [--out FILE]   N hard links to real corpus files in 6 game folders, indexed by the real scanner
 //! mf-libtool hold        --db FILE --secs S                                  opens the library, runs one query, idles (memory sampling by a caller)
+//! mf-libtool probe-files --list FILE [--out FILE]                            read-only metadata of the listed files (one path per line); output labelled clip-N, no paths
 //! ```
 //!
 //! The work directory is created and emptied below the given path only if it carries the marker file written by this tool.
@@ -1301,10 +1302,191 @@ fn hold(args: &[String]) -> Res<J> {
     Ok(o(vec![("held_s", i(secs))]))
 }
 
+// ---- probe-files (LIB-27: read-only metadata inspection of externally recorded clips) -----------------------------------------------------
+
+/// Lists the box types (and sizes) found between `start` and `end` of an ISO base media file, descending into a few well-known containers.
+/// Reads headers only (seek + 16 bytes per box); never reads media payload. Bounded by `budget` entries.
+fn list_boxes(
+    f: &mut std::fs::File,
+    start: u64,
+    end: u64,
+    depth: u32,
+    budget: &mut u32,
+    out: &mut Vec<J>,
+) -> Res<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut pos = start;
+    while pos.checked_add(8).is_some_and(|p| p <= end) && *budget > 0 {
+        f.seek(SeekFrom::Start(pos))?;
+        let mut h = [0u8; 16];
+        let got = f.read(&mut h)?;
+        if got < 8 {
+            break;
+        }
+        let mut size = u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+        let kind = String::from_utf8_lossy(&h[4..8])
+            .chars()
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+            .collect::<String>();
+        let mut hdr = 8u64;
+        if size == 1 {
+            if got < 16 {
+                break;
+            }
+            size = u64::from_be_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+            hdr = 16;
+        } else if size == 0 {
+            size = end - pos;
+        }
+        if size < hdr || pos.checked_add(size).is_none_or(|e| e > end) {
+            out.push(o(vec![
+                ("depth", i(depth)),
+                ("type", s(kind)),
+                ("size", i(size)),
+                ("note", s("size outside parent; listing stopped")),
+            ]));
+            break;
+        }
+        *budget -= 1;
+        out.push(o(vec![
+            ("depth", i(depth)),
+            ("type", s(kind.clone())),
+            ("size", i(size)),
+        ]));
+        if depth < 3 && matches!(kind.as_str(), "moov" | "trak" | "mdia" | "udta" | "minf") {
+            list_boxes(f, pos + hdr, pos + size, depth + 1, budget, out)?;
+        } else if kind == "keys" && size <= 4096 {
+            // QuickTime `keys` box: version/flags(4) entry_count(4) then entries of size(4) namespace(4) name. Names are the schema, not values.
+            let mut body = vec![0u8; usize::try_from(size - hdr)?];
+            f.seek(SeekFrom::Start(pos + hdr))?;
+            f.read_exact(&mut body)?;
+            let mut names = Vec::new();
+            let mut p = 8usize;
+            while p + 8 <= body.len() && names.len() < 64 {
+                let sz = usize::try_from(u32::from_be_bytes([
+                    body[p],
+                    body[p + 1],
+                    body[p + 2],
+                    body[p + 3],
+                ]))?;
+                if sz < 8 || p + sz > body.len() {
+                    break;
+                }
+                names.push(s(String::from_utf8_lossy(&body[p + 8..p + sz]).into_owned()));
+                p += sz;
+            }
+            out.push(o(vec![
+                ("depth", i(depth + 1)),
+                ("type", s("keys-names")),
+                ("names", J::A(names)),
+            ]));
+        } else if depth < 5 && matches!(kind.as_str(), "meta" | "ilst") {
+            // `meta` is a full box (4 bytes of version/flags before its children); only box types and sizes are listed, never their contents.
+            let skip = if kind == "meta" { 4 } else { 0 };
+            list_boxes(f, pos + hdr + skip, pos + size, depth + 1, budget, out)?;
+        }
+        pos += size;
+    }
+    Ok(())
+}
+
+/// `probe-files --list FILE --out FILE`: probes every path in the list read-only. Output is labelled `clip-N`; no path or file name is written.
+fn probe_files(args: &[String]) -> Res<J> {
+    let list = arg(args, "--list").ok_or("--list FILE required")?;
+    let text = std::fs::read_to_string(&list)?;
+    let limits = media_core::ProbeLimits::default();
+    let mut clips = Vec::new();
+    for (idx, line) in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .enumerate()
+    {
+        let path = Path::new(line);
+        let label = format!("clip-{}", idx + 1);
+        let size = std::fs::metadata(path)?.len();
+        let t = Instant::now();
+        let probed = media_core::probe_file(path, &limits, None);
+        let probe_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let quick = media_core::quick_check_file(path);
+        let mut boxes = Vec::new();
+        {
+            let mut f = std::fs::File::open(path)?;
+            let mut budget = 400u32;
+            list_boxes(&mut f, 0, size, 0, &mut budget, &mut boxes)?;
+        }
+        let meta = match &probed {
+            Ok(m) => {
+                let v = m.video.as_ref();
+                let audio: Vec<J> = m
+                    .audio
+                    .iter()
+                    .map(|a| {
+                        o(vec![
+                            ("ordinal", i(a.ordinal)),
+                            ("container_track_id", i(a.container_track_id)),
+                            ("identity", s(a.identity.as_str())),
+                            ("codec", s(a.codec.clone())),
+                            ("channels", a.channels.map_or(J::Null, i)),
+                            ("sample_rate", a.sample_rate.map_or(J::Null, i)),
+                            ("language", a.language.clone().map_or(J::Null, s)),
+                            ("name", a.name.clone().map_or(J::Null, s)),
+                        ])
+                    })
+                    .collect();
+                o(vec![
+                    ("container", s(m.container.as_str())),
+                    ("state", s(format!("{:?}", m.state()))),
+                    ("duration_ms", m.duration_ms.map_or(J::Null, i)),
+                    ("recorded_in_container", J::B(m.recorded_ms.is_some())),
+                    ("video_track_count", i(m.video_track_count)),
+                    ("video_codec", v.map_or(J::Null, |v| s(v.codec.clone()))),
+                    ("width", v.and_then(|v| v.width).map_or(J::Null, i)),
+                    ("height", v.and_then(|v| v.height).map_or(J::Null, i)),
+                    (
+                        "fps_nominal",
+                        v.and_then(|v| v.fps_nominal_milli)
+                            .map_or(J::Null, |f| n(f64::from(f) / 1000.0)),
+                    ),
+                    (
+                        "timing",
+                        s(v.map_or_else(|| "none".to_string(), |v| format!("{:?}", v.timing))),
+                    ),
+                    ("audio_track_count", i(audio.len())),
+                    ("audio_mapping_ambiguous", J::B(m.audio_mapping_ambiguous())),
+                    ("audio", J::A(audio)),
+                    ("tracks_truncated", J::B(m.tracks_truncated)),
+                    (
+                        "notes",
+                        J::A(m.notes.iter().map(|x| s(x.clone())).collect()),
+                    ),
+                ])
+            }
+            Err(e) => o(vec![("error", s(format!("{e}")))]),
+        };
+        clips.push(o(vec![
+            ("label", s(label)),
+            ("size_bytes", i(size)),
+            ("probe_ms", n(probe_ms)),
+            (
+                "structural_precheck",
+                s(match &quick {
+                    Ok(k) => format!("ok:{}", k.as_str()),
+                    Err(e) => format!("fail:{e}"),
+                }),
+            ),
+            ("meta", meta),
+            ("boxes", J::A(boxes)),
+        ]));
+    }
+    Ok(o(vec![("clips", J::A(clips))]))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map_or("", String::as_str);
     let res = match cmd {
+        "probe-files" => probe_files(&args),
         "bench-core" => bench_core(&args),
         "bench-scale" => bench_scale(&args),
         "gen-db" => gen_db(&args),

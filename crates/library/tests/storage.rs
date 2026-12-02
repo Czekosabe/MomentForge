@@ -3,7 +3,7 @@
 mod common;
 
 use common::{TestDir, good_mp4, set_age, write_aged};
-use library::db::{MIGRATIONS, Migration, SCHEMA_V1};
+use library::db::{MIGRATIONS, Migration, SCHEMA_V2};
 use library::query::{ClipQuery, GameFilter, Reader};
 use library::scanner::ScanOptions;
 use library::{Library, LibraryError};
@@ -17,6 +17,10 @@ fn scan(lib: &mut Library, id: i64) -> library::ScanReport {
         &mut |_| {},
     )
     .expect("scan")
+}
+
+fn latest_version() -> i64 {
+    MIGRATIONS.last().map_or(0, |m| m.version)
 }
 
 fn sample_media(root: &std::path::Path) {
@@ -34,7 +38,7 @@ fn creates_reopens_and_keeps_everything() {
     let folder_uid;
     {
         let mut lib = Library::open(&db).expect("create");
-        assert_eq!(lib.schema_version().expect("v"), 1);
+        assert_eq!(lib.schema_version().expect("v"), latest_version());
         let f = lib.add_folder(&root, true, Some("My clips")).expect("add");
         folder_uid = f.uid.clone();
         scan(&mut lib, f.id);
@@ -49,7 +53,7 @@ fn creates_reopens_and_keeps_everything() {
         "WAL is truncated on close"
     );
     let lib = Library::open(&db).expect("reopen");
-    assert_eq!(lib.schema_version().expect("v"), 1);
+    assert_eq!(lib.schema_version().expect("v"), latest_version());
     let fs = lib.list_folders().expect("folders");
     assert_eq!(fs.len(), 1);
     assert_eq!(
@@ -129,35 +133,48 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
     let root = t.join("media");
     sample_media(&root);
     let db = t.join("data").join("library.db");
-    let v2 = Migration {
-        version: 2,
+    // a later migration used only by this test (the real list ends at the newest schema of this build)
+    let v3 = Migration {
+        version: 3,
         sql: "ALTER TABLE folders ADD COLUMN note TEXT; UPDATE meta SET value = 'x' WHERE key = 'none';",
     };
     let v1_only = [MIGRATIONS[0]];
+    common::seed_v1_database(&db, &root, 5, &[], &[]);
+    // the real v1 -> v2 upgrade keeps the data and first saves a snapshot of the v1 database
     {
-        let mut lib = Library::open_with(&db, &v1_only).expect("v1");
-        let f = lib.add_folder(&root, true, None).expect("add");
-        scan(&mut lib, f.id);
+        let lib = Library::open(&db).expect("upgrade");
+        assert_eq!(lib.schema_version().expect("v"), 2);
+        assert_eq!(lib.clip_count().expect("count"), 5);
         lib.close().expect("close");
     }
-    // upgrade keeps the data
-    let both = [MIGRATIONS[0], v2];
+    let snapshots: Vec<_> = std::fs::read_dir(t.join("data"))
+        .expect("dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("library.db.bak-v1-"))
+        .collect();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "one snapshot before the v1 -> v2 migration"
+    );
+    let three = [MIGRATIONS[0], MIGRATIONS[1], v3];
     {
-        let lib = Library::open_with(&db, &both).expect("upgrade");
-        assert_eq!(lib.schema_version().expect("v"), 2);
+        let lib = Library::open_with(&db, &three).expect("upgrade to 3");
+        assert_eq!(lib.schema_version().expect("v"), 3);
         assert_eq!(lib.clip_count().expect("count"), 5);
         lib.close().expect("close");
     }
     // a failing migration changes nothing (its transaction rolls back together with the version bump)
     let bad = Migration {
-        version: 3,
+        version: 4,
         sql: "CREATE TABLE half_done(x); INSERT INTO table_that_does_not_exist VALUES(1);",
     };
-    let r = Library::open_with(&db, &[MIGRATIONS[0], v2, bad]);
+    let r = Library::open_with(&db, &[MIGRATIONS[0], MIGRATIONS[1], v3, bad]);
     assert!(r.is_err());
     {
-        let lib = Library::open_with(&db, &both).expect("still version 2");
-        assert_eq!(lib.schema_version().expect("v"), 2);
+        let lib = Library::open_with(&db, &three).expect("still version 3");
+        assert_eq!(lib.schema_version().expect("v"), 3);
         assert_eq!(lib.clip_count().expect("count"), 5);
         let n: i64 = rusqlite::Connection::open(&db)
             .expect("raw")
@@ -173,12 +190,12 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
     // an older build must not touch a newer database
     match Library::open_with(&db, &v1_only) {
         Err(LibraryError::SchemaTooNew {
-            found: 2,
+            found: 3,
             supported: 1,
         }) => {}
         other => panic!("expected SchemaTooNew, got {other:?}"),
     }
-    assert!(MIGRATIONS.last().is_some_and(|m| m.sql == SCHEMA_V1));
+    assert!(MIGRATIONS.last().is_some_and(|m| m.sql == SCHEMA_V2));
 }
 
 #[test]
@@ -286,13 +303,15 @@ fn user_data_survives_rescans_and_game_rules_hold() {
         ),
         (4, 1, 0)
     );
-    // a change of the file triggers a re-probe; user data and the user's game stay
+    // a DIFFERENT film under the same path triggers a re-probe and is a new clip identity: the previous clip's user-assigned game does not
+    // follow it (it falls back to the folder's game); the other clips keep their user data. (The old record is kept as orphaned user data.)
     let victim = std::path::PathBuf::from(&rows[0].path);
     write_aged(&victim, &good_mp4(777), 1800);
     let r = scan(&mut lib, f.id);
     assert_eq!(r.progress.changed, 1);
     let after = q.clip(rows[0].id).expect("clip").expect("row");
-    assert_eq!(after.game.as_deref(), Some("Skyforge"));
+    assert_eq!(after.game.as_deref(), Some("Brickfall"));
+    assert_eq!(lib.orphaned_user_data_count().expect("orphans"), 1);
     assert!(q.clip(rows[1].id).expect("clip").expect("row").favorite);
     // clearing the user's game falls back to the folder's
     lib.set_clip_game(&[rows[0].id], None).expect("clear");

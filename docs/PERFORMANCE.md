@@ -315,3 +315,19 @@ Pełne tabele i zastrzeżenia: [raport P01-H](phases/PHASE_01_P01_H_UI_PERFORMAN
 ### 7.11. Task 009 — Phase 02-A: biblioteka klipów (2026-12-02; zamrożony build, manifest `manifest-lib-3.json` PASS przed i po; jedna maszyna; korpus rzeczywistych plików wygenerowany przez projekt + 50 000 rekordów syntetycznych w SQLite)
 
 Kryteria LIB-01…15 zarejestrowane **przed** pomiarem ([raport §1](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md#1-kryteria-lib-zarejestrowane-przed-pomiarem)); ocena mechaniczna `scripts/eval-library-bench.ps1`. Przebieg końcowy (run 3, 175 s aktywnie): **PASS** LIB-01…11, 13, 15; **FAIL** LIB-12 (pamięć prywatna cykl 8 vs 2: +29,4 MiB, próg 20 MiB; uchwyty stałe) i LIB-14 (cold: 114,3 % po 2. przejściu vs 1., próg 110 %; trzy przebiegi: 120,8 / 106,7 / 114,3 %). Wybrane wartości: pierwsza strona 757 ms (warm, 1000) / 769 ms (50 000); przewijanie: mediana odstępu klatek 6,9 ms, P99 ≤ 9 ms, 0 odstępów > 100 ms (monitor ≈ 144 Hz); sort/filtr UI P95 7,6 ms (1000) i 57,3 ms (50 000); baza 50 000: P95 81,8 ms; indeksowanie 5000 plików z nagłówkami 4108 plików/s, anulowanie 1,9 ms; 594 miniatury zdekodowane przy 2 workerach (cold). **Pamięć:** ≈ 470 MiB private tuż po starcie okna; ≈ 1,06–1,2 GiB po dekodowaniu miniatur (≈ +580 MiB private, ≈ +700 uchwytów — L-52); 491 MiB stałe bez dekodowania (50 000 rekordów). Metoda, definicje (private / working set / uchwyty / VRAM), inwentarz pamięci i ograniczenia: [raport §3–§6](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md#3-wyniki--przebieg-końcowy-run-3). Nie ma porównania z innymi programami.
+
+### 7.12. Task 010 — Phase 02-B: pamięć miniatur i okna (2026-12-02; zamrożony build, manifest `manifest-task010.json`; ten sam zestaw 1000 wpisów / 18 plików korpusu; jedna maszyna; n = 1 przebieg końcowy, cold ×2)
+
+Kryteria LIB-12R…27 zarejestrowane **przed** pomiarem ([raport §1](phases/PHASE_02_B_LIBRARY_RELIABILITY.md#1-kryteria-lib-zarejestrowane); skrót bloku w raporcie); ocena mechaniczna `scripts/eval-task010.ps1`; łącznie ≈ 16,2 min aktywnych pomiarów z 40 min. Pomiar obejmuje **wszystkie procesy drzewa** (pamięć prywatna; bez podwójnego liczenia pamięci współdzielonej).
+
+| Wielkość | Wynik |
+|---|---|
+| Szczyt pamięci prywatnej drzewa, 562 miniatury, 1 worker (LIB-16) | **594,9 / 604,3 MiB** (próg < 800) — PASS; przy 2 workerach 903,7 MiB (informacyjnie) |
+| Powrót po zakończeniu pracy (LIB-17) | **10,3 / 10,6 MiB** po 10 s bezczynności przy żywych workerach (Task 009: 532 MiB przy 2 workerach) |
+| Cykle otwarcia klipu (LIB-12R, 110 cykli po rozgrzewce) | 123,7 → maks. 140,2 MiB (limit 187,7), uchwyty 622 → 625 (limit 654) — PASS |
+| Okno cold / warm, maksimum pamięci prywatnej procesu (LIB-14R) | **958,6 / 903,0 MiB** wobec < 800 — **FAIL**; renderer przy starcie ≈ 452 MiB; po bezczynności 494 / 493 MiB; kryteria wzrostu między przejściami i powrotu spełnione |
+| Czas do ustalenia widocznych miniatur (LIB-24) | cold 0,575 s (15 kart), warm 0,022 s; pierwsza strona 1110 / 874 ms |
+| Płynność przewijania | p99 interwału 8,0–13,4 ms, 0 interwałów > 33 ms (≈ 144 Hz) |
+| CPU / I/O / uchwyty | 1,97 s CPU na 22 s generowania; odczyt 11,4 GiB, zapis 23,2 MiB; uchwyty po zwolnieniu usługi +457 względem startu (L-57); GPU (silniki) **NOT RUN** |
+
+Pełne tabele, model kosztu (stały koszt na workera), odrzucone warianty (wspólne urządzenie ≈ 2,2× wolniej, dekodowanie programowe ≈ 5× wolniej) i ograniczenia: [raport Phase 02-B §4–§6](phases/PHASE_02_B_LIBRARY_RELIABILITY.md#4-część-b--diagnoza-pamięci-miniatur), L-56…L-61. Nie ma porównania z innymi programami.

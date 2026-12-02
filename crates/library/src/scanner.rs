@@ -9,6 +9,7 @@
 //!   *missing* — its record (and the user's data) is kept; files are never touched.
 
 use crate::db::{ClipStmts, ClipWrite, FolderInfo, Library, LibraryError, Result, clean_game};
+use crate::identity;
 use crate::paths;
 use media_core::budget::CancelToken;
 use media_core::model::{MediaMetadata, MetaState};
@@ -88,6 +89,10 @@ pub struct ScanProgress {
     pub marked_unavailable: u64,
     /// Index records dropped because the file is no longer part of the folder (still exists on disk).
     pub detached: u64,
+    /// Clips whose placeholder identity (schema v1 migration, or a file that could not be read before) became a content fingerprint.
+    pub identity_resolved: u64,
+    /// Files that were probed but whose content fingerprint could not be read (the weak identity stays until a later scan).
+    pub identity_unresolved: u64,
 }
 
 /// How a scan ended.
@@ -112,6 +117,9 @@ pub struct ScanReport {
     pub elapsed_ms: u128,
 }
 
+/// What the index already knows about a path: (id, size, modified date, meta state, identity).
+type KnownRow = (i64, i64, Option<i64>, i64, Option<String>);
+
 struct Candidate {
     path: String,
     key: String,
@@ -123,12 +131,20 @@ struct Candidate {
 
 enum Decision {
     Unchanged(i64),
-    Probe { existing: Option<i64> },
-    Unsettled { existing: Option<i64> },
+    /// `upgrade`: the file itself did not change, only its placeholder identity is replaced by a fingerprint.
+    Probe {
+        existing: Option<i64>,
+        upgrade: bool,
+    },
+    Unsettled {
+        existing: Option<i64>,
+    },
 }
 
 struct ProbeOutcome {
     result: std::result::Result<MediaMetadata, ProbeError>,
+    /// Content fingerprint (see `identity`), `None` when it could not be read.
+    fingerprint: Option<String>,
 }
 
 impl Library {
@@ -388,29 +404,41 @@ impl Library {
         let mut decisions: Vec<Decision> = Vec::with_capacity(cands.len());
         {
             let mut st = self.conn.prepare(
-                "SELECT id, size_bytes, modified_ms, meta_state FROM clips WHERE path_key = ?1",
+                "SELECT id, size_bytes, modified_ms, meta_state, identity FROM clips WHERE path_key = ?1",
             )?;
             for c in &cands {
-                let row: Option<(i64, i64, Option<i64>, i64)> = st
+                let row: Option<KnownRow> = st
                     .query_row([&c.key], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })
                     .optional()?;
                 let unsettled = c
                     .modified_ms
                     .is_some_and(|m| now - m < opts.settle_ms && now - m > -60_000);
                 decisions.push(match row {
-                    Some((id, size, mtime, state))
+                    Some((id, size, mtime, state, ident))
                         if size == c.size
                             && mtime == c.modified_ms
-                            && state != MetaState::Pending.as_i64() =>
+                            && state != MetaState::Pending.as_i64()
+                            && ident
+                                .as_deref()
+                                .is_some_and(|i| !identity::needs_upgrade(i)) =>
                     {
                         Decision::Unchanged(id)
                     }
                     Some((id, ..)) if unsettled => Decision::Unsettled { existing: Some(id) },
                     None if unsettled => Decision::Unsettled { existing: None },
-                    Some((id, ..)) => Decision::Probe { existing: Some(id) },
-                    None => Decision::Probe { existing: None },
+                    Some((id, size, mtime, state, _)) => Decision::Probe {
+                        existing: Some(id),
+                        // same file, only the identity is a placeholder: not a change of the clip
+                        upgrade: size == c.size
+                            && mtime == c.modified_ms
+                            && state != MetaState::Pending.as_i64(),
+                    },
+                    None => Decision::Probe {
+                        existing: None,
+                        upgrade: false,
+                    },
                 });
             }
         }
@@ -450,8 +478,19 @@ impl Library {
                                     "file changed while it was being probed".into(),
                                 ));
                             }
+                            // identity: bounded read of head and tail, on this worker (never the UI thread)
+                            let fingerprint = if cancel.is_cancelled() {
+                                None
+                            } else {
+                                u64::try_from(c.size).ok().and_then(|sz| {
+                                    identity::fingerprint(std::path::Path::new(&c.path), sz).ok()
+                                })
+                            };
                             if let Ok(mut slot) = outcomes[k].lock() {
-                                *slot = Some(ProbeOutcome { result });
+                                *slot = Some(ProbeOutcome {
+                                    result,
+                                    fingerprint,
+                                });
                             }
                         }
                     });
@@ -470,6 +509,7 @@ impl Library {
                     prog.unchanged += 1;
                 }
                 Decision::Unsettled { existing } => {
+                    let ident = identity::wip(&c.key);
                     let w = ClipWrite {
                         path: &c.path,
                         key: &c.key,
@@ -483,6 +523,8 @@ impl Library {
                         gen_no,
                         folder_id,
                         folder_game: game,
+                        identity: &ident,
+                        same_file: false,
                     };
                     let id = stmts.upsert(&w)?;
                     attach(&tx, &mut stmts, folder_id, id, folder_keys, &c.key)?;
@@ -491,7 +533,7 @@ impl Library {
                         prog.new += 1;
                     }
                 }
-                Decision::Probe { existing } => {
+                Decision::Probe { existing, upgrade } => {
                     let slot = ti;
                     ti += 1;
                     let outcome = outcomes[slot].lock().ok().and_then(|mut o| o.take());
@@ -517,6 +559,13 @@ impl Library {
                     if matches!(&outcome.result, Err(ProbeError::Cancelled)) {
                         continue; // not a statement about the file
                     }
+                    let ident = outcome
+                        .fingerprint
+                        .clone()
+                        .unwrap_or_else(|| identity::weak(&c.key, c.size, c.modified_ms));
+                    if outcome.fingerprint.is_none() {
+                        prog.identity_unresolved += 1;
+                    }
                     let w = ClipWrite {
                         path: &c.path,
                         key: &c.key,
@@ -530,13 +579,19 @@ impl Library {
                         gen_no,
                         folder_id,
                         folder_game: game,
+                        identity: &ident,
+                        same_file: *upgrade,
                     };
                     let id = stmts.upsert(&w)?;
                     attach(&tx, &mut stmts, folder_id, id, folder_keys, &c.key)?;
-                    if existing.is_some() {
-                        prog.changed += 1;
-                    } else {
+                    if existing.is_none() {
                         prog.new += 1;
+                    } else if *upgrade {
+                        if outcome.fingerprint.is_some() {
+                            prog.identity_resolved += 1;
+                        }
+                    } else {
+                        prog.changed += 1;
                     }
                 }
             }

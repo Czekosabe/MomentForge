@@ -30,3 +30,7 @@ Generowanie miniatur korzysta z odtwarzacza (Media Foundation) wyłącznie dla p
 ## Weryfikacja / warunki ponownej oceny
 
 LIB-11 (cold/warm, anulowanie, limity), LIB-14 (pamięć). Testy jednostkowe `crates/library/tests/thumbs.rs` (granice kolejek, anulowanie, uszkodzony wpis, atomowość).
+
+## Aktualizacja Task 010 (2026-12-02, D-054)
+
+Domyślna liczba workerów miniatur to **1** (nie 2): koszt pamięci dekodera jest stały na workera, a drugi worker daje ≈ 1,5× szybciej kosztem ≈ 1,5× pamięci (903,7 MiB w szczycie dla 562 miniatur wobec 595–604 MiB). Worker zwalnia urządzenie D3D11 i dekoder po 3 s bez pracy (`ThumbConfig.idle_release`, hook `ThumbGenerator::idle()`), co przywraca pamięć procesu do ≈ 10 MiB w 10 s. Limit dysku 256 MiB został zatwierdzony (D-053), dodano `ThumbCache::clear()`. Dane: [raport Phase 02-B](../phases/PHASE_02_B_LIBRARY_RELIABILITY.md).
