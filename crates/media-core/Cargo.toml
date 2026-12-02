@@ -1,0 +1,16 @@
+[package]
+name = "media-core"
+description = "MomentForge Media Core (Phase 02-A): backend-independent media metadata model and a hardened, read-only container probe (MP4/MOV, Matroska/WebM). No decoding, no GUI, no unsafe."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "media_core"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

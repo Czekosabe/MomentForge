@@ -269,3 +269,34 @@ Zapis własnych odkryć PoC (m.in. odwrócona kolejność strumieni audio MP4, p
 | Źródła `eframe 0.37.0`, `egui 0.37.0`, `egui-wgpu 0.37.0` w rejestrze Cargo | fragmenty czytane lokalnie (`epi.rs`, `panel.rs`, `scroll_area.rs`, `setup.rs`) | `App::ui`, `Panel`, `ScrollArea::show_viewport`, `WGPU_BACKEND`/`WGPU_POWER_PREF`, `request_repaint_after`; API różni się od starszych wersji. `[PRZECZYTANE-PIERWOTNE]` (kod) |
 | docs.rs `wgpu` / `wgpu-hal` dx12 | `wgpu` odczytane; **`wgpu-hal` dx12: HTTP 404** | API importu tekstury D3D11 do wgpu **niezweryfikowane** (zero-copy nie podjęte); Slint ListView, iced lazy/shader — **niezweryfikowane**. `[NIEZWERYFIKOWANE]` |
 | Slint `LicenseRef-Slint-Royalty-free-2.0` | **nieprzeczytane** | warunki licencji nieznane; wymaga lektury i zgody przed użyciem |
+
+## Task 009 — analiza funkcjonalna SteelSeries GG Moments (publiczne źródła) i SQLite (2026-12-02)
+
+### Metoda i granice wiarygodności (przeczytaj najpierw)
+
+- Analiza oparta **wyłącznie na wynikach wyszukiwania ograniczonego do domen steelseries.com** (trzy zapytania; każdy wynik to streszczenie wygenerowane z fragmentów stron). **Same strony nie zostały odczytane w całości** — status: `[STRESZCZENIE-WYSZUKIWARKI]`, nie `[PRZECZYTANE-PIERWOTNE]`. Wynik wyszukiwania sam zastrzega, że część materiałów ma kilka lat i że bieżące menu mogą się różnić.
+- **Nie** otwierano lokalnej instalacji ani katalogów SteelSeries, **nie** czytano prywatnych klipów, **nie** kopiowano kodu, wyglądu ani zasobów. Brak wzmianki o funkcji w tych źródłach **nie oznacza**, że funkcja nie istnieje.
+- Źródła (adresy z wyników): <https://steelseries.com/gg/moments> · <https://steelseries.com/press/79-steelseries-launches-moments> · <https://steelseries.com/blog/how-to-clip-share-game-plays-moments-506> · <https://steelseries.com/blog/how-make-gaming-montages-using-moments-453> · <https://steelseries.com/blog/montage-video-editing-of-your-gaming-clips-with-moments> · <https://support.steelseries.com/hc/en-us/articles/24542109368973-Moments-FAQ> · <https://support.steelseries.com/hc/en-us/articles/38840490424205-I-can-t-find-my-moments-clips> · <https://support.steelseries.com/hc/en-us/articles/38840631399053-When-I-open-my-clips-there-is-no-sound> · <https://techblog.steelseries.com/2024/05/30/GG-notes-63.0.0.html> · <https://techblog.steelseries.com/2023/05/03/GG-notes-37.0.0.html>.
+
+### Co wynika ze streszczeń (obszar → obserwacja → wniosek dla MomentForge)
+
+| Obszar | Obserwacja ze streszczeń | Wniosek / decyzja w Phase 02-A |
+|---|---|---|
+| Organizacja biblioteki | galeria klipów; przełączanie widoku „wszystkie” / pogrupowane według gry; klipy w lokalnym folderze tworzonym przez aplikację (nie są związane z kontem) | model „foldery biblioteki” + widok „wszystkie” + filtr gry (w tym „bez gry”); pliki pozostają tam, gdzie są |
+| Sortowanie | najnowsze/najstarsze z listy rozwijanej; według gry lub tagu | sortowanie: data, nazwa, rozmiar, długość (+ kierunek); tagi odłożone (model przygotowany do rozszerzenia) |
+| Filtrowanie | filtr według gry; w 2021 filtry „Trimmed”/„Shared”; w 2023 pasek filtrów z wieloma kategoriami i zaznaczaniem wielu klipów | filtry: gra, folder, wyszukiwanie tekstu, minimalny rozmiar; „Trimmed/Shared” zależą od edytora/eksportu (jeszcze nie istnieją); wielokrotny wybór — później |
+| Ulubione | oznaczanie gwiazdką | pole `favorite` w danych użytkownika (backend gotowy; UI minimalne) |
+| Metadane w UI | z streszczeń nie wynika pełna lista; nazwa, gra, data, czas trwania są typowe | pokazujemy to, co rzeczywiście odczytano: nazwa, folder, data, rozmiar, długość, rozdzielczość, kodek, kontener, liczba ścieżek audio, stan metadanych; brak wartości = brak (nie zgadujemy) |
+| Otwieranie klipu | klik otwiera odtwarzacz/edytor w aplikacji; „Open File Location” z menu klipu | odtwarzacz w ograniczonym zakresie H.264 (bez dźwięku w tej fazie), jawny komunikat dla nieobsługiwanych; „pokaż w Eksploratorze” nie zaimplementowane |
+| Edycja | przycinanie w aplikacji, zapis jako nowy plik w pełnej jakości, edycja niedestrukcyjna z możliwością powrotu do oryginału; tekst, GIF-y, napisy, efekty; montaż do 50 klipów | zgodne z zasadą MomentForge „oryginał nigdy nie jest nadpisywany”; poza zakresem Task 009 (edytor w przyszłej fazie); model danych ma przewidziane wiele zakresów czasowych |
+| Eksport/udostępnianie | eksport i zmiana nazwy; przyciski udostępniania do serwisów zewnętrznych; wzmianka, że klipy w folderze aplikacji do oglądania poza nią trzeba najpierw wyeksportować | MomentForge: lokalnie, bez kont i chmury (CLAUDE.md); eksport — przyszła faza (Export Engine) |
+| Trwałość | wsparcie zaleca kopię folderu przed ponowną instalacją GG, bo klipy mogą zginąć | lekcja projektowa: **indeks to osobna baza; usunięcie folderu z indeksu nie usuwa plików; baza poza katalogiem nagrań**; deinstalacja aplikacji nie może kasować klipów |
+| Dźwięk | osobny artykuł wsparcia „brak dźwięku po otwarciu klipu” — sugeruje problemy ze ścieżkami audio | potwierdza wagę jawnej tożsamości ścieżek audio (`TrackIdentity`) przed edycją/eksportem |
+
+### Wniosek
+
+Minimalny zakres biblioteki Phase 02-A (foldery → indeks → metadane → lista/siatka → sortowanie/filtrowanie → otwarcie klipu) odpowiada podstawowemu przepływowi opisanemu w publicznych materiałach; nie kopiujemy rozwiązań wizualnych. Funkcje, których **nie** potwierdzono ani nie wykluczono w tych streszczeniach (np. dokładna lista pól metadanych, skróty klawiszowe, wielokrotny wybór), pozostają do ewentualnej weryfikacji w osobnym zadaniu po zgodzie właściciela na analizę lokalnej instalacji.
+
+### SQLite i rusqlite (do ADR 0013)
+
+- `rusqlite 0.43.0` — wersja z `Cargo.lock`/`cargo metadata --locked` (licencja MIT), `libsqlite3-sys 0.40.0` (MIT); sam SQLite w domenie publicznej. Funkcja `bundled` kompiluje amalgamację SQLite w buildzie (kompilator C przez `cc`), więc nie ma DLL do dystrybucji. Ocena wpływu na kompilację: pierwszy build release crate'a `library` ≈ 35 s na tej maszynie (pomiar z Task 009, nie benchmark). Dokumentacja WAL/`busy_timeout` — wiedza z dokumentacji SQLite; **nie czytano jej ponownie w tej sesji**: zachowania zweryfikowano testami (`crates/library/tests/storage.rs`).

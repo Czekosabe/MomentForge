@@ -32,6 +32,7 @@ Agent nie zatwierdza samodzielnie ostatecznej architektury i nie rozpoczyna kole
 | Identyfikacja wizualna | `docs/BRANDING.md` | tak |
 | Historia zmian | `CHANGELOG.md` | — |
 | Raporty faz | `docs/phases/` | — |
+| Kod biblioteki (Phase 02-A) | `crates/` (`media-core`, `library`, `library-app`); eksperymenty — `poc/` | — |
 
 Zasada: nie kopiuj treści między dokumentami — linkuj (`docs/X.md#sekcja`). Gdy zmieniasz fakt, zmień go w źródle prawdy i sprawdź linki zwrotne.
 

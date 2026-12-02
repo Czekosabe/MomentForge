@@ -6,6 +6,8 @@
 
 ## A. Media Library (LIB)
 
+> **Status Phase 02-A (2026-12-02, wykonane lokalnie, niezatwierdzone):** REQ-LIB-01 (foldery, podfoldery), -03/-11 (import bez kopiowania), -04 (miniatury z budżetem na dysku), -05 (sortowanie, filtrowanie, wyszukiwanie, filtr gry i folderu; **bez grupowania po dacie i tagu**), -06 (metadane bez bitrate), -08 (wirtualizacja), -09 (biblioteka bez nagrywania), -10, -12, -13, -14 — **zaimplementowane i zmierzone** (zob. [raport](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md)); REQ-LIB-02 — **częściowo** (ręczny rescan wykrywa nowe/zmienione/brakujące; watcher i wykrywanie przeniesień **nie**); REQ-LIB-07 — **częściowo** (ulubione tak; „Pokaż w Eksploratorze” nie). Wymagania wydajnościowe: LIB-12 i LIB-14 mają FAIL w rejestrze (pamięć). Pozostałe wymagania bez zmian — status wymagań poza biblioteką nadal `NOT STARTED` poza PoC.
+
 | ID | Wymaganie | Pri | Faza |
 |---|---|---|---|
 | REQ-LIB-01 | Dowolna liczba folderów z multimediami; opcjonalnie podfoldery | MUST | 02 |

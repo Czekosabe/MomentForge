@@ -25,3 +25,7 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0010](0010-playback-backend-poc.md) | Backend odtwarzacza w PoC P01-G: Media Foundation Source Reader (D-039) | **Accepted jako kandydat badawczy** (koordynator, Task 008; nie ostateczny backend) — wybór badawczy PoC; FFmpeg/libav i libmpv pozostają kandydatami; HEVC wymaga decyzji |
 | [0011](0011-hevc-backend-ffmpeg-lgpl.md) | Dodatkowy backend HEVC: FFmpeg/libav w konfiguracji LGPL (D-040) | **Proposed** — rekomendacja badawcza po spike'u; bez migracji i integracji |
 | [0012](0012-ui-framework-egui.md) | Technologia UI: egui/eframe 0.37.0 + wgpu jako kandydat (D-042) | **Proposed** — rekomendacja badawcza po P01-H; Slint/iced tylko z dokumentacji |
+| [0013](0013-library-storage-sqlite.md) | Magazyn biblioteki klipów: SQLite przez rusqlite (D-048) | **Accepted** (wybór biblioteki — właściciel; szczegóły do przeglądu) |
+| [0014](0014-process-split-library-player-editor.md) | Podział na procesy: biblioteka / odtwarzacz / edytor / worker nagrywania (D-049) | **Proposed** — rekomendacja; bez implementacji |
+| [0015](0015-container-probe-hardening.md) | Sonda metadanych: utwardzony parser kontenerów jako bramka przed MF (D-050) | **Accepted** jako zasada `media-core` (do przeglądu) |
+| [0016](0016-thumbnail-service-and-cache.md) | Usługa miniatur i pamięci podręczne: ograniczone kolejki i limity bajtowe (D-051) | **Accepted** jako zasada; limit dysku — propozycja |

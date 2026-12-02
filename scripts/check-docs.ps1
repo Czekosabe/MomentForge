@@ -188,11 +188,12 @@ function Test-DocTree([string]$TreeRoot, [string]$Scope, [bool]$HasGit) {
         if ($codeFiles.Count -eq 0) { $out.Add((New-Result $ids.Code 'AUTO' 'PASS' 'baseline contains no Rust sources, no .toml and no Cargo.lock' '')) }
         else { $out.Add((New-Result $ids.Code 'AUTO' 'FAIL' 'baseline contains code or Cargo files' ($codeFiles -join ', '))) }
     } else {
-        # Active rule: experimental code only under poc/; only allow-listed toolchain/config files at the root.
+        # Active rule: experimental code only under poc/, library crates only under crates/ (Phase 02-A onward); only allow-listed
+        # toolchain/config files at the root.
         $rootAllowed = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rustfmt.toml', 'clippy.toml', 'deny.toml', '.cargo/config.toml')
-        $stray = @($codeFiles | Where-Object { $_ -notmatch '^poc/' -and ($rootAllowed -notcontains $_) })
-        if ($stray.Count -eq 0) { $out.Add((New-Result $ids.Code 'AUTO' 'PASS' 'code confined to poc/ (production code not yet allowed); root contains only allow-listed Cargo/toolchain files' "code_files=$($codeFiles.Count)")) }
-        else { $out.Add((New-Result $ids.Code 'AUTO' 'FAIL' 'code or config outside poc/ and the root allow-list' ($stray -join ', '))) }
+        $stray = @($codeFiles | Where-Object { $_ -notmatch '^(poc|crates)/' -and ($rootAllowed -notcontains $_) })
+        if ($stray.Count -eq 0) { $out.Add((New-Result $ids.Code 'AUTO' 'PASS' 'code confined to poc/ (experiments) and crates/ (library crates); root contains only allow-listed Cargo/toolchain files' "code_files=$($codeFiles.Count)")) }
+        else { $out.Add((New-Result $ids.Code 'AUTO' 'FAIL' 'code or config outside poc/, crates/ and the root allow-list' ($stray -join ', '))) }
     }
 
     # --- identifiers ---

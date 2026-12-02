@@ -43,6 +43,7 @@ Nie zapisuj w dokumentach surowych transkrypcji rozmów — tylko trwałe ustale
 - Brak nieograniczonych kolejek/buforów/cache. Brak blokowania UI przez ciężkie operacje.
 - Edycja niedestrukcyjna; oryginalne nagrania nigdy nie są nadpisywane; żadnego automatycznego usuwania klipów bez skonfigurowanej zgody.
 - Brak sztucznego limitu liczby ścieżek audio; brak zależności od SteelSeries Sonar.
+- **Kod:** eksperymenty w `poc/`, biblioteka (Phase 02-A) w `crates/` (`media-core`, `library`, `library-app`; `forbid(unsafe_code)`); bramki DOC-06/Q-11/Q-12/manifest obejmują oba katalogi. Phase 02-A jest opublikowana jako **checkpoint rozwojowy** (D-053), nie jako ukończony fundament produkcyjny (LIB-12/LIB-14 FAIL); zmiany Task 010 (Phase 02-B) są lokalne do przeglądu koordynatora; stan: `docs/PROJECT_STATE.md`, raport: `docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md`.
 - Każde `unsafe`/FFI/natywna biblioteka/proces zewnętrzny wymaga uzasadnienia i zabezpieczeń (ADR).
 - Nie omijaj bramek jakości, nie wyłączaj testów, nie osłabiaj asercji. Brak testu ≠ PASS. Niedostępne narzędzie ≠ PASS.
 - Statusy kontroli wyłącznie: `PASS` / `FAIL` / `BLOCKED` / `NOT RUN` / `N/A`.

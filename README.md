@@ -34,10 +34,11 @@ Stan na **2026-12-02**. Projekt jest w fazie 01 („Technical Proof of Concept�
 | Kodowanie sprzętowe H.264 | Ścieżki NVENC (NVIDIA) i AMD VCN przez Media Foundation | Para AMD→AMD nie jest kwalifikowana do automatycznego wyboru; część scenariuszy ma zachowany wynik FAIL |
 | Odtwarzanie i miksowanie | Dekodowanie sprzętowe H.264, dokładne przewijanie, miksowanie 1–8 ścieżek | Bez okna odtwarzacza i bez urządzenia audio w tym PoC; HEVC nieobsługiwane przez ten backend na testowej maszynie; test cyklu życia L38-B ma zachowany wynik FAIL |
 | Interfejs i wirtualizacja listy | Okno egui/eframe, lista do 50 000 **syntetycznych** wpisów, miniaturki | To nie jest biblioteka na prawdziwych plikach; zużycie pamięci 400–660 MiB jest znanym ryzykiem |
+| Biblioteka klipów (Phase 02-A) | Foldery → indeks SQLite → metadane → lista/siatka, sortowanie, filtry, miniatury, odtwarzanie H.264 bez dźwięku; 50 000 rekordów w SQLite i 1000 rzeczywistych plików testowych | **Opublikowana jako checkpoint rozwojowy — nie ukończony ani zweryfikowany fundament produkcyjny.** Dwa wyniki FAIL (pamięć: LIB-12, LIB-14), pierwszy ekran bez miniatur nie zmierzony, brak oceny wizualnej, brak dźwięku, HEVC, edytora i eksportu — [raport](docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md) |
 
 ### Planowane (jeszcze nieimplementowane)
 
-Rzeczywista biblioteka klipów (indeks folderów, metadane, miniaturki), odtwarzacz w oknie, edytor wielofragmentowy, silnik eksportu, produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i zależności: [ROADMAP](docs/ROADMAP.md), [FEATURE_BACKLOG](docs/FEATURE_BACKLOG.md).
+Dopracowanie biblioteki (proces pomocniczy dla miniatur, natywny wybór folderu, watcher), odtwarzacz w oknie z dźwiękiem, edytor wielofragmentowy, silnik eksportu, produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i zależności: [ROADMAP](docs/ROADMAP.md).
 
 ## Roadmapa
 
@@ -45,7 +46,7 @@ Rzeczywista biblioteka klipów (indeks folderów, metadane, miniaturki), odtwarz
 |---|---|---|
 | 00 | Fundament projektu | Zamknięta |
 | 01 | Prototypy techniczne (przechwytywanie, kodowanie, odtwarzanie, UI) | W toku, nieukończona |
-| 02 | Rdzeń multimediów i biblioteka | Nie rozpoczęta w opublikowanym kodzie |
+| 02 | Rdzeń multimediów i biblioteka | Faza 02-A opublikowana jako checkpoint rozwojowy; nieukończona (kryteria pamięci LIB-12 i LIB-14: FAIL) |
 | 03 | Odtwarzacz | Planowana |
 | 04 | Edytor klipów | Planowana |
 | 05 | Silnik eksportu | Planowana |
@@ -66,6 +67,8 @@ Wszystkie liczby pochodzą z rzeczywistych uruchomień na jednym laptopie (Ryzen
 | Dekodowanie 1080p60 H.264, 300 s | 0 klatek spóźnionych, dekodowanie sprzętowe potwierdzone licznikami silników GPU | „Prezentacja” = konwersja do powierzchni poza ekranem, bez fizycznego wyświetlenia |
 | Dokładne przewijanie (seek) | p95 = 114 ms, 0 błędnych klatek | Pliki syntetyczne o znanej strukturze |
 | Lista 50 000 syntetycznych wpisów | p99 interwału klatki 7,8 ms przy 144 Hz, 28 narysowanych kart | Dane sztuczne w pamięci, nie prawdziwa biblioteka; podgląd wideo skalowany do 960×540 |
+
+Biblioteka (Phase 02-A, checkpoint rozwojowy): 1000 rzeczywistych plików testowych — pierwsza strona 757 ms, przewijanie z medianą odstępu klatek 6,9 ms (monitor 144 Hz); 50 000 rekordów w SQLite — zapytania P95 ≈ 80 ms; **ale** dekodowanie miniatur w procesie okna podnosi pamięć prywatną z ≈ 470 MiB do ≈ 1,1 GiB (dwa kryteria pamięci mają status FAIL). Szczegóły i ograniczenia: [raport fazy](docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md).
 
 Nie deklarujemy, że MomentForge jest szybszy lub lżejszy od jakiegokolwiek innego programu. Takie twierdzenie wymaga osobnego benchmarku porównawczego.
 

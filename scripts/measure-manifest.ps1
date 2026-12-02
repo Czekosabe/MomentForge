@@ -49,11 +49,14 @@ function Get-MfSetHash($Entries) {
     try { -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('X2') }) } finally { $sha.Dispose() }
 }
 function Get-MfSourceEntries {
-    $pocDir = Join-Path $Root 'poc'
-    if (-not (Test-Path -LiteralPath $pocDir)) { return @() }
-    Get-ChildItem -LiteralPath $pocDir -Recurse -File | Where-Object {
-        ($_.Extension -in '.rs', '.toml') -and ((Get-MfRelative $_.FullName) -notmatch '(^|/)target/')
-    } | ForEach-Object { [pscustomobject]@{ path = (Get-MfRelative $_.FullName); sha256 = (Get-MfFileHash $_.FullName) } }
+    # build-relevant sources live under poc/ (research crates) and crates/ (product crates, Phase 02-A onward)
+    foreach ($top in 'poc', 'crates') {
+        $dir = Join-Path $Root $top
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object {
+            ($_.Extension -in '.rs', '.toml') -and ((Get-MfRelative $_.FullName) -notmatch '(^|/)target/')
+        } | ForEach-Object { [pscustomobject]@{ path = (Get-MfRelative $_.FullName); sha256 = (Get-MfFileHash $_.FullName) } }
+    }
 }
 function Get-MfConfigEntries {
     foreach ($p in 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'clippy.toml', 'deny.toml', '.cargo/config.toml', 'rustfmt.toml') {
@@ -86,7 +89,7 @@ if ($Action -eq 'Create') {
     $missing = @($RequiredBinaries | Where-Object { $n = $_; -not ($bins | Where-Object { $_.path -eq $n }) })
     if ($missing.Count) { Write-Host ("ERROR: " + "required binaries missing in ${BinDir}: $($missing -join ', ')"); exit 2 }
     $src = @(Get-MfSourceEntries)
-    if ($src.Count -eq 0) { Write-Host ("ERROR: " + 'no sources found under poc/'); exit 2 }
+    if ($src.Count -eq 0) { Write-Host ("ERROR: " + 'no sources found under poc/ or crates/'); exit 2 }
     $cfg = @(Get-MfConfigEntries)
     $scr = @(Get-MfScriptEntries)
     $badScripts = @($scr | Where-Object { $_.sha256 -eq 'MISSING' })

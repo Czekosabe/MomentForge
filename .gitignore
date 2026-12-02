@@ -102,3 +102,6 @@ desktop.ini
 
 # P01-A build output (separate target dir to avoid disturbing running measurements)
 /target-poc/
+
+# Phase 02-A: local data of the library application (database, thumbnail cache) when run from the repository
+/library-data/

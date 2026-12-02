@@ -166,7 +166,9 @@ Add-Check 'Q-10' 'tests (workspace, release)' $full $true {
 Add-Check 'Q-11' 'unsafe/FFI inventory: SAFETY comments, documented files, forbid/deny(unsafe_code) elsewhere' $codeModes $true {
     $inventory = Get-Content -LiteralPath 'docs/UNSAFE_INVENTORY.md' -Raw
     # Exclusions are evaluated on the path RELATIVE to the repository root (a copy of the repo may itself live under target/).
-    $files = @(Get-ChildItem -LiteralPath 'poc' -Recurse -Filter '*.rs' -File | Where-Object { [System.IO.Path]::GetRelativePath($Root, $_.FullName).Replace('\', '/') -notmatch '(^|/)target/' })
+    $files = @(foreach ($top in 'poc', 'crates') {
+        if (Test-Path -LiteralPath $top) { Get-ChildItem -LiteralPath $top -Recurse -Filter '*.rs' -File | Where-Object { [System.IO.Path]::GetRelativePath($Root, $_.FullName).Replace('\', '/') -notmatch '(^|/)target/' } }
+    })
     if ($files.Count -eq 0 -and (Test-Path -LiteralPath 'Cargo.toml')) { return @{ Status = 'FAIL'; Detail = 'scanned 0 source files although a Cargo workspace exists (a scan that inspects nothing is not a pass)' } }
     $problems = @(); $unsafeFiles = 0; $blocks = 0
     foreach ($f in $files) {
@@ -197,7 +199,7 @@ Add-Check 'Q-11' 'unsafe/FFI inventory: SAFETY comments, documented files, forbi
         }
     }
     if ($problems.Count -eq 0) { @{ Status = 'PASS'; Detail = "scanned $($files.Count) files; $unsafeFiles with unsafe/FFI ($blocks sites), all documented" } } else { @{ Status = 'FAIL'; Detail = ($problems | Select-Object -First 5) -join ' | ' } }
-} 'scan poc/**/*.rs + docs/UNSAFE_INVENTORY.md'
+} 'scan poc/**/*.rs + crates/**/*.rs + docs/UNSAFE_INVENTORY.md'
 
 # ---- Q-12 dependency register -------------------------------------------------------------------------------------
 Add-Check 'Q-12' 'every locked external dependency has a justified entry (version, licence) in docs/DEPENDENCIES.md' $codeModes $true {

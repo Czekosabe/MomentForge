@@ -113,6 +113,10 @@ Zasady zachowane: testy nie są wyłączane (`#[ignore]` brak), asercje nie był
 - **P01-H:** `mf-ui` ze skryptem benchmarków (lib/video/idle/stab) + `scripts/run-p01h.ps1` (HUI-01…12, harness `Gpu`, manifest przed/po). Wariant wolnego I/O: `--thumb-delay-ms`.
 - Bramka: `quality.ps1 -Mode full -Strict` PASS=17 (192 testy); luki: brak automatycznego testu GPU/okna poza skryptami pomiarowymi; brak testów dostępności; brak testu z rzeczywistym dyskiem dla anulowania miniaturek.
 
+## 6e5. Stan implementacji (Task 009, część C — Phase 02-A)
+
+Testy w `crates/`: **`media-core`** — testy jednostkowe + 16 testów wrogich wejść (`tests/hostile.rs`: obcięte i puste pliki, 64-bitowy `largesize`, zagnieżdżenia, bomby tabel, przepełnienia); **`library`** — `tests/storage.rs` (7: migracje, `SchemaTooNew`, `Busy`, WAL, integralność, nakładanie folderów), `tests/scanner.rs` (10: metadane rzeczywistych plików, skan przyrostowy, niedostępny folder, anulowanie, nakładające się foldery, junctions niepodążane, długie ścieżki, pliki zmieniane przed chwilą, brak dostępu), `tests/query.rs` (3: sortowanie/filtry, generacje żądań), `tests/thumbs.rs` (6: limity bajtowe, uszkodzony wpis, atomowość, kolejki, priorytet widocznych, anulowanie, migawka startowa); **`library-app`** — 5 testów jednostkowych. Pomiary LIB-01…15: `mf-libtool bench-core/bench-scale` + `mf-library --bench full` sterowane `scripts/run-library-bench.ps1`, ocena `scripts/eval-library-bench.ps1`. Łącznie **239 testów** w `quality.ps1`, testy negatywne bramek **82/82**. Wyniki i ograniczenia: [raport](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md).
+
 ## 6f. Planowane testy i benchmarki wynikające z wymagań (Task 007)
 
 Plan (nie implementacja). Wymagania: [REQUIREMENTS K–T](REQUIREMENTS.md#dodatek-task-007-2026-12-01-wymagania-produktowe-właściciela).

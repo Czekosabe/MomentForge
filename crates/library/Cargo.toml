@@ -1,0 +1,24 @@
+[package]
+name = "library"
+description = "MomentForge media library (Phase 02-A): SQLite storage with versioned schema, incremental folder scanner, query/paging, thumbnail cache and services. No GUI, no unsafe, no media backend."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "mf-libtool"
+
+[lib]
+name = "library"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mf-libtool"
+path = "src/bin/mf-libtool.rs"
+
+[dependencies]
+media-core = { path = "../media-core", version = "0.0.0" }
+# SQLite is compiled from the bundled amalgamation (owner consent, Task 009 dialog 2): no system SQLite, no DLL to distribute.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+
+[lints]
+workspace = true

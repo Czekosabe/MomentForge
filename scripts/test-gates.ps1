@@ -164,7 +164,7 @@ function Test-Docs([string]$id, [string]$desc, [string]$root, [string[]]$dargs, 
     if (-not $ok) { Write-Host ($out -split "`r?`n" | Select-Object -Last 14 | Out-String) }
 }
 $hasBaseline = Test-Path -LiteralPath (Join-Path $Root 'docs/BASELINES.md')
-Test-Docs 'D1' 'Current mode with Rust code present passes (code under poc/ is allowed)' $Root @('-Mode', 'Current') 0 'DOC-06'
+Test-Docs 'D1' 'Current mode with Rust code present passes (code under poc/ and crates/ is allowed)' $Root @('-Mode', 'Current') 0 'DOC-06'
 if ($hasBaseline) { Test-Docs 'D2' 'Historical mode still passes although code exists now (checks the baseline commit, not the tree)' $Root @('-Mode', 'Historical') 0 'G0-06   PASS' }
 $copy = New-Copy 'D3'
 try { New-Item -ItemType Directory -Force -Path (Join-Path $copy 'src') | Out-Null; Set-Content -LiteralPath (Join-Path $copy 'src/main.rs') -Value 'fn main() {}'; Test-Docs 'D3' 'Current mode rejects Rust code outside poc/' $copy @('-Mode', 'Current') 1 'DOC-06  FAIL' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
@@ -225,9 +225,11 @@ function New-ManifestFixture([string]$name, [string[]]$bins = $fixtureBins) {
     $dir = Join-Path $work "fx-$name"
     if (-not $dir.StartsWith($work + [IO.Path]::DirectorySeparatorChar)) { throw 'unsafe fixture dir' }
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
-    foreach ($p in 'poc/a/src', 'scripts', 'target/release', 'docs') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $p) | Out-Null }
+    foreach ($p in 'poc/a/src', 'crates/b/src', 'scripts', 'target/release', 'docs') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $p) | Out-Null }
     Set-Content -LiteralPath (Join-Path $dir 'poc/a/src/lib.rs') -Value 'pub fn a() {}'
     Set-Content -LiteralPath (Join-Path $dir 'poc/a/Cargo.toml') -Value '[package]'
+    Set-Content -LiteralPath (Join-Path $dir 'crates/b/src/lib.rs') -Value 'pub fn b() {}'
+    Set-Content -LiteralPath (Join-Path $dir 'crates/b/Cargo.toml') -Value '[package]'
     foreach ($f in 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') { Set-Content -LiteralPath (Join-Path $dir $f) -Value "fixture $f" }
     foreach ($s in 'run-task005.ps1', 'run-p010-measurements.ps1', 'measure-lib.ps1', 'measure-manifest.ps1', 'quality.ps1') { Set-Content -LiteralPath (Join-Path $dir "scripts/$s") -Value "# $s" }
     foreach ($b in $bins) { Set-Content -LiteralPath (Join-Path $dir "target/release/$b") -Value "binary $b" }
@@ -334,6 +336,13 @@ Test-Script 'N68' 'script check: historical (frozen) scripts may keep R4 only as
 Test-Case 'N75' 'a GitHub Actions workflow file appears in the tree' 'Q-20' 'FAIL' 1 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '.github/workflows') | Out-Null; Set-Content -LiteralPath (Join-Path $c '.github/workflows/ci.yml') -Value 'name: ci' } @('-Only', 'Q-20')
 Test-Case 'N76' 'a configuration of an external CI service appears in the tree' 'Q-20' 'FAIL' 1 { param($c) Set-Content -LiteralPath (Join-Path $c '.gitlab-ci.yml') -Value 'stages: [build]' } @('-Only', 'Q-20')
 Test-Case 'N77' 'an update-bot configuration appears in the tree' 'Q-20' 'FAIL' 1 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '.github') | Out-Null; Set-Content -LiteralPath (Join-Path $c '.github/dependabot.yml') -Value 'version: 2' } @('-Only', 'Q-20')
+
+# ---------- Task 009 / Phase 02-A: product crates under crates/ are covered by the gates ----------
+Test-Manifest 'N78' 'a source file under crates/ changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'crates/b/src/lib.rs') -Value '// edit' }
+Test-Manifest 'N79' 'a new source file under crates/ appeared after the measurement' 1 { param($d) Set-Content -LiteralPath (Join-Path $d 'crates/b/src/extra.rs') -Value 'pub fn c() {}' }
+Test-Manifest 'N80' 'a Cargo.toml under crates/ changed after the measurement' 1 { param($d) Add-Content -LiteralPath (Join-Path $d 'crates/b/Cargo.toml') -Value 'edition = "2021"' }
+Test-Case 'N81' 'unsafe block without a SAFETY comment under crates/' 'Q-11' 'FAIL' 1 { param($c) Append $c 'crates/library/src/paths.rs' "pub fn evil() -> u32 {`n    unsafe { core::mem::zeroed() }`n}" } @('-Only', 'Q-11')
+Test-Case 'N82' 'the SQLite dependency (rusqlite) missing from the register' 'Q-12' 'FAIL' 1 { param($c) $p = Join-Path $c 'docs/DEPENDENCIES.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\|\s*`?rusqlite`?\s*\|' }) -Encoding utf8 } @('-Only', 'Q-12')
 
 # ---------- report ----------
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

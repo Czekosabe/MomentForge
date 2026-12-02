@@ -4,6 +4,15 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-02 — Task 009, część C — Phase 02-A Media Core & Library (opublikowany jako checkpoint rozwojowy, commit 9)
+**Dodano**
+- `crates/media-core` (model, utwardzony parser MP4/Matroska/WebM, sonda, budżety), `crates/library` (SQLite/WAL, skaner, zapytania, usługi, miniatury, `mf-libtool`), `crates/library-app` (`mf-library`: okno biblioteki egui, odtwarzacz H.264 bez dźwięku); zależność `rusqlite` 0.43.0 `bundled`.
+- Skrypty: `run-library-bench.ps1`, `eval-library-bench.ps1`, `make-library-corpus.ps1`; ADR 0013–0016; decyzje D-048…D-052; limity L-50…L-55; analiza SteelSeries GG Moments (ze streszczeń wyszukiwarki) w `RESEARCH.md`.
+- Testy negatywne bramek N78–N82; raport fazy [PHASE_02_A_MEDIA_CORE_LIBRARY.md](docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md).
+**Wyniki:** **LIB-01…11, 13, 15 PASS; LIB-12 FAIL** (przyrost pamięci prywatnej +29,4 MiB w 8 cyklach otwierania, próg 20 MiB; uchwyty stałe); **LIB-14 FAIL** (cold: 114,3 % > 110 %, niestabilne 120,8/106,7/114,3 %); N/A: zimny dysk; NOT RUN: ocena wizualna UI i czas do widocznych miniatur. `quality.ps1 -Mode full -Strict` PASS (239 testów), testy negatywne 82/82, manifest PASS przed/po.
+**Zmieniono:** `check-docs.ps1` (DOC-06 dopuszcza `crates/`), `quality.ps1` (Q-11 skanuje `crates/`), `measure-manifest.ps1` (źródła `crates/`), `test-gates.ps1`, `Cargo.toml`/`Cargo.lock`, `.gitignore` (`/library-data/`), `docs/*`, `README.md`.
+**Brak zmian:** historia Git (8 commitów, `23bc460`), logo, pliki korpusu; kod Phase 02-A opublikowany za zgodą właściciela jako checkpoint rozwojowy (D-053), nie jako zamknięcie fazy.
+
 ### 2026-12-02 — Task 009, części A i B — baseline'y P01-G/P01-H, zasady GitHub, przygotowanie publikacji
 **Dodano**
 - Dwa osobne lokalne commity: ograniczony baseline P01-G (`feat(poc): establish limited media playback and audio mixing baseline`) i P01-H (`feat(poc): establish virtualized UI performance baseline`); datowane uzupełnienia akceptacyjne w raportach P01-G (§18) i P01-H; HISTORYCZNE FAIL bez zmian.

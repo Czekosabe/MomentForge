@@ -56,6 +56,8 @@
 - **Akceptacja:** REQ-LIB-01…09; indeksowanie 100 000 plików bez blokowania UI i bez nieograniczonego wzrostu RAM (próg w [PERFORMANCE.md](PERFORMANCE.md)); brak kopiowania plików; gate quality = PASS dla wszystkich kontroli właściwych.
 - **Ryzyka:** R-09 (metadane/uszkodzone pliki), R-10 (cache), niespójność watcher/rzeczywistość.
 
+- **Stan (2026-12-02): Phase 02-A wykonana i opublikowana jako checkpoint rozwojowy (D-053), nie zamknięta** — zakres: media-core, SQLite, skaner (ręczny rescan), sonda, miniatury, UI biblioteki (lista/siatka, sortowanie, filtry), odtwarzanie H.264 bez dźwięku. Phase 02-A (Task 009): **LIB-01…11, 13, 15 PASS; LIB-12 FAIL** (przyrost pamięci prywatnej +29,4 MiB w 8 cyklach otwierania, próg 20 MiB; uchwyty stałe); **LIB-14 FAIL** (cold: 114,3 % > 110 %, niestabilne 120,8/106,7/114,3 %); N/A: zimny dysk; NOT RUN: ocena wizualna UI i czas do widocznych miniatur. **Nie zrealizowano:** watcher systemu plików, natywny wybór folderu, tagi, wielokrotny wybór, „Pokaż w Eksploratorze”, pomiary 100 000 pozycji (zmierzono 50 000 rekordów syntetycznych i 1000 plików), proces tła. Raport: [PHASE_02_A_MEDIA_CORE_LIBRARY.md](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md); ADR 0013–0016.
+
 ## Phase 03 — Media Player
 
 - **Zakres:** odtwarzanie, HW decode z jawnym fallbackiem, seek/frame-step/prędkość, VFR, wielościeżkowe miksowanie audio (gain/mute/solo), kontrola zasobów, odporność na uszkodzone pliki.
