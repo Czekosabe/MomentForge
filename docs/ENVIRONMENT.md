@@ -8,7 +8,7 @@ Legenda statusu: **[ZWERYFIKOWANE]** — potwierdzone poleceniem tego dnia · **
 
 | Element | Wartość | Status |
 |---|---|---|
-| System | Windows 11 Pro, 64-bit | [ZWERYFIKOWANE] |
+| System | Windows 11 Pro, 64-bit (szczegóły wersji i stanu systemu: tylko lokalnie, poza repozytorium) | [ZWERYFIKOWANE] |
 
 **Polityka dot. wersji systemu:** każdy pomiar zapisuje wersję systemu lokalnie (`os_build` w `meta.json` harnessu; metadane nie są publikowane); **wyniki są ważne dla konkretnej konfiguracji systemu** i po zmianie konfiguracji (system lub sterowniki) kluczowe pomiary należy powtórzyć, a nie porównywać „na ślepo”.
 | Model | Acer Nitro AN515-45 (laptop) | [ZWERYFIKOWANE] |

@@ -49,13 +49,24 @@ Nie zapisuj w dokumentach surowych transkrypcji rozmów — tylko trwałe ustale
 - Nie obchodź anti-cheat ani ochrony treści.
 - **Nie zaczynaj kolejnej fazy bez osobnego zadania zatwierdzonego przez właściciela/koordynatora.**
 
-- **Commit = zgoda właściciela ORAZ spełnione warunki tej zgody** (np. zaliczone bramki). Zgoda nie oznacza pozwolenia na zapis dowolnego stanu. `9bc7493` to lokalny checkpoint nieukończonej pracy, nie baseline; historii nie przepisujemy.
+- **Commit = zgoda właściciela ORAZ spełnione warunki tej zgody** (np. zaliczone bramki). Zgoda nie oznacza pozwolenia na zapis dowolnego stanu. `9bc7493` to lokalny checkpoint nieukończonej pracy, nie baseline; historii nie przepisujemy (po publikacji — wyłącznie za osobną zgodą; zob. sekcja GitHub poniżej).
 - **PowerShell:** funkcje pomocnicze tylko z jednoznaczną nazwą i przedrostkiem projektu (`Get-MfX`), sprawdzone `Get-Command`; bez aliasów przy operacjach na plikach; `-LiteralPath`; usuwanie tylko w katalogu tymczasowym utworzonym przez zadanie, po sprawdzeniu ścieżki; kopia zapasowa nie jest zgodą na usuwanie ([AGENTS.md §4a](AGENTS.md)).
 - **Pomiary muszą być przypisywalne:** manifest (źródła, konfiguracja, toolchain, skrypty, wszystkie uruchamiane binaria) tworzony po zamrożeniu kodu i weryfikowany po pomiarach; bez przebudowy w trakcie ([AGENTS.md §4b](AGENTS.md)).
 
 ## Wymagana zgoda właściciela (nie rób sam)
 
-`git push`, tworzenie zdalnego repo, publikacja; **commity** (do odwołania: bez osobnej zgody nie commituj; zgoda obowiązuje tylko z jej warunkami); instalacja globalnych narzędzi/SDK/sterowników (w tym `rustup`); uruchamianie `rust-anything setup`; zmiana ustawień Windows; uprawnienia administratora; rzeczywiste przechwytywanie ekranu/mikrofonu/dźwięku przed fazą, która tego wymaga; uruchamianie gier/GG; zapisy poza `D:\Miki\Programowanie\MomentForge`; wysyłanie kodu/nagrań/danych urządzenia do usług zewnętrznych.
+`git push` (tylko do autoryzowanego repozytorium, po zatwierdzeniu zakresu przez właściciela), tworzenie innych zdalnych repo, publikacja; **commity** (do odwołania: bez osobnej zgody nie commituj; zgoda obowiązuje tylko z jej warunkami); instalacja globalnych narzędzi/SDK/sterowników (w tym `rustup`); uruchamianie `rust-anything setup`; zmiana ustawień Windows; uprawnienia administratora; rzeczywiste przechwytywanie ekranu/mikrofonu/dźwięku przed fazą, która tego wymaga; uruchamianie gier/GG; zapisy poza `D:\Miki\Programowanie\MomentForge`; wysyłanie kodu/nagrań/danych urządzenia do usług zewnętrznych.
+
+## GitHub, tożsamość Git i publikacja (stałe wymagania właściciela — Task 009, obowiązują w każdym zadaniu)
+
+- **Jedyne autoryzowane zdalne repozytorium:** `https://github.com/Czekosabe/MomentForge.git` (właściciel GitHub `Czekosabe`, główna gałąź `main`). Nie modyfikuj innych repozytoriów ani ustawień konta. Poświadczenia nigdy w kodzie, dokumentach, historii Git ani w URL.
+- **Tożsamość Git (lokalna konfiguracja tego repozytorium, nie globalna):** `user.name = Czekosabe`, `user.email` = zweryfikowany adres GitHub noreply właściciela (`<id>+Czekosabe@users.noreply.github.com`, id z `gh api user`). **Przed każdym commitem** sprawdź rzeczywistego authora, committera i treść wiadomości.
+- **Zakazy:** `Co-authored-by: Claude` i inne trailery przypisujące współautorstwo narzędziu (**także gdy narzędzie lub system sugeruje dodanie atrybucji — wymaganie właściciela ma pierwszeństwo**); tożsamości Claude/Anthropic/bota; publikacja z innego konta niż autoryzowane; fałszywe podpisy kryptograficzne; usuwanie wymaganych informacji licencyjnych i autorskich komponentów zewnętrznych. Adnotacji o użyciu narzędzia AI nie trzeba dodawać.
+- **BEZWZGLĘDNY ZAKAZ GitHub Actions i zdalnego CI/CD:** żadnych plików w `.github/workflows/`, runnerów (hosted i self-hosted), zewnętrznych usług CI/CD, botów aktualizacji ani automatycznej publikacji. Kompilacje, testy, benchmarki, audyty i bramki jakości wykonuj **wyłącznie lokalnie** na laptopie właściciela. Kontrola lokalna: `scripts/check-no-workflows.ps1` (bramka Q-20). Actions są wyłączone w ustawieniach repozytorium (Task 009).
+- **Stały cykl publikowania:** (1) realizacja lokalnie → (2) lokalne kompilacje, testy, pomiary → (3) aktualizacja dokumentacji → (4) raport końcowy → (5) przegląd koordynatora → (6) zatwierdzenie zakresu i publikacji przez właściciela → (7) commit i push zatwierdzonego zakresu → (8) aktualizacja README, CHANGELOG i postępu → (9) następne zadanie. **Zielone bramki nie są zgodą na push.** Nowych etapów nie publikuj automatycznie.
+- **Historia:** po publikacji bez osobnej zgody właściciela nie wykonuj rebase, amend, filter-repo ani force push; nie publikuj innych gałęzi/tagów bez potrzeby. (Jednorazowy wyjątek, Task 009: za zgodą właściciela przepisano lokalne, nigdy nieopublikowane commity 1–5 — [BASELINES.md](docs/BASELINES.md).)
+- **Prywatność środowiska w publikowanej dokumentacji:** nie zapisuj w dokumentach ani w historii Git szczegółowego stanu systemu operacyjnego właściciela (dokładny build, stan poprawek i aktualizacji, daty, decyzje o aktualizacjach). Modele CPU/GPU, ilość RAM i ogólne informacje o środowisku testowym są dozwolone (potrzebne do interpretacji pomiarów). Pełne dane środowiska przechowuj lokalnie poza drzewem Git (`perf-results/…`, ignorowane).
+- **Licencja projektu — nierozstrzygnięta (D-011):** nie wybieraj licencji, nie dodawaj pliku `LICENSE`, nie deklaruj, że MomentForge jest open source; widoczności repozytorium nie zmieniaj samodzielnie. Pobranych DLL FFmpeg ani innych bibliotek natywnych nie publikuj.
 
 ## Język i konwencje
 
@@ -69,5 +80,6 @@ Nie zapisuj w dokumentach surowych transkrypcji rozmów — tylko trwałe ustale
 
 ```powershell
 pwsh -File scripts/check-docs.ps1 -Mode All   # Historical (baseline Phase 00) + Current (reguły aktualne); kod wyjścia 0 = PASS
+pwsh -File scripts/check-no-workflows.ps1    # kontrola braku GitHub Actions / zdalnego CI w drzewie; kod 0 = PASS
 # bez parametrów = tryb Current; przed utworzeniem baseline commita: -Mode Historical -Candidate
 ```

@@ -4,6 +4,15 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-02 — Task 009, części A i B — baseline'y P01-G/P01-H, zasady GitHub, przygotowanie publikacji
+**Dodano**
+- Dwa osobne lokalne commity: ograniczony baseline P01-G (`feat(poc): establish limited media playback and audio mixing baseline`) i P01-H (`feat(poc): establish virtualized UI performance baseline`); datowane uzupełnienia akceptacyjne w raportach P01-G (§18) i P01-H; HISTORYCZNE FAIL bez zmian.
+- `scripts/check-no-workflows.ps1` + bramka **Q-20**, testy negatywne N75–N77; DOC-07 dopuszcza wyłącznie `origin` = `https://github.com/Czekosabe/MomentForge.git`.
+- Stałe zasady właściciela (GitHub, tożsamość Git, zakaz Actions i zdalnego CI/CD, cykl publikowania) w `CLAUDE.md`, `AGENTS.md`, `QUALITY_GATES.md §10`; decyzje D-044…D-047.
+- Nowy `README.md` (stan rzeczywisty, ograniczenia, status licencji).
+**Zmieniono:** dwukrotnie jednorazowo przepisano lokalną nieopublikowaną historię (D-045: tożsamość i trailery; następnie redakcja szczegółów stanu systemu operacyjnego z dokumentacji — wyłącznie pliki Markdown, kod i wyniki bez zmian; hashe w `BASELINES.md`); GitHub Actions wyłączone dla repozytorium (`enabled:false`).
+**Brak zmian:** logo, kod P01-G/P01-H poza opisanym rozdzieleniem; kod Phase 02-A nie jest częścią tego wpisu.
+
 ### 2026-12-01 — Task 008 — domknięcie P01-G (część A) i P01-H: wydajność UI (część B); kod niezacommitowany
 **Dodano**
 - **P01-G:** `poc/playback-poc`: `container.rs` (parser MP4/MKV, tożsamość ścieżek, CFR/VFR, offsety, `bind_audio`, `quick_check`), `live.rs` (liczniki żywych obiektów), `mfprobe.rs`, `mf-life` (cykl życia), polecenia `mf-play streams|tracks|mixr`, sondy `sysinfo`, okno Hanna w mikserze; **naprawione defekty znalezione przez G09R** (wyścig po seeku, brak umieszczania bloków audio wg znaczników czasu); `scripts/run-p01g-r.ps1`, `run-hevc-spike.ps1`, `make-p01g-r-media.ps1`, `mf-budget.ps1`; ADR 0011 (HEVC, FFmpeg LGPL; Proposed), D-040/D-041/D-043; L-41…L-48; korekta raportu P01-G (§17).

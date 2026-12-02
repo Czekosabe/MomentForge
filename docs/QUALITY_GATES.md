@@ -49,7 +49,7 @@ Sprawdza bieżące drzewo robocze. Wymagania aktywne dla całego projektu; ich l
 | DOC-04 | Integralność logo (SHA-256) | auto |
 | DOC-05 | `.gitignore`: ignoruje nagrania/cache/logi/sekrety i surowe pomiary (`perf-results/`), nie ignoruje logo, docs, `Cargo.lock`, `rust-toolchain.toml`, kodu PoC | auto |
 | DOC-06 | **Polityka lokalizacji kodu:** `*.rs` i konfiguracje `.toml` tylko pod `poc/`; w katalogu głównym wyłącznie `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`, `.cargo/config.toml` (kod produkcyjny jeszcze niedozwolony) | auto |
-| DOC-07 | Brak zdalnego repozytorium; liczba commitów zgodna z linią „Liczba commitów” w `PROJECT_STATE.md` | auto |
+| DOC-07 | Brak **nieautoryzowanego** zdalnego repozytorium (jedyny dozwolony: `origin` = `https://github.com/Czekosabe/MomentForge.git`, Task 009); liczba commitów zgodna z linią „Liczba commitów” w `PROJECT_STATE.md` | auto |
 | DOC-08 | Identyfikatory R-xx / REQ-* / D-xxx zdefiniowane | auto |
 | DOC-M1 | Wyniki w `PERFORMANCE.md` mają ślad dowodowy (ID, data, polecenie, ścieżka danych) i nie zawierają fabrykowanych wartości | **ręczna** |
 | DOC-M2 | `PROJECT_STATE.md`/`HANDOFF.md`/raport fazy zgodne z rzeczywistością | **ręczna** |
@@ -95,6 +95,7 @@ Tryby: **quick** (domyślny; deterministyczny i szybki) · **full** (quick + bra
 | Q-13 | Podatności zależności | `cargo audit` (baza `tools/advisory-db`) | full | **tak** (brak narzędzia → `BLOCKED`, kod 2) |
 | Q-14 | Licencje/zakazy/źródła/podatności wg `deny.toml` | `cargo deny check` | full | **tak** (brak narzędzia → `BLOCKED`, kod 2) |
 | Q-16 | Długie pomiary H01–H05, H10, GPUPROBE, TESTS — wymagane **rzeczywiste** wyniki (plik wyników musi istnieć i zawierać wykonane scenariusze; niepoprawny argument `-Scenarios` = `FAIL`) | `scripts/run-p010-measurements.ps1` | measure | tak |
+| Q-20 | **Brak zdalnej automatyzacji w drzewie** (Task 009): żadnych plików `.github/workflows/`, `.github/actions/`, botów aktualizacji (`dependabot`, `renovate`) ani konfiguracji zewnętrznego CI (GitLab CI, CircleCI, Azure Pipelines, Jenkins, Travis, AppVeyor, Drone, Buildkite) w drzewie roboczym ani w indeksie Git | `scripts/check-no-workflows.ps1` | quick, full, measure | tak |
 | Q-17 | Brak pozostawionych procesów testowych (`mf-target`, `mf-harness`, `mf-source`, `mf-capture`, `mf-worker`, `mf-supervisor`, `mf-fake-worker`) — poszerzone w Task 005 | `Get-Process` | quick, full, measure | tak |
 | Q-18 | **Manifest pomiarowy** (Task 005): źródła `poc/**/*.rs`+`Cargo.toml`, `Cargo.lock`, konfiguracja Cargo/toolchaina/lintów, skrypty pomiarowe (zawierają kryteria) i **wszystkie** uruchamiane binaria (harness, target, source, capture, worker, supervisor) mają po pomiarze te same SHA-256 co w manifeście; brak wymaganego komponentu w manifeście = `BLOCKED`; brak `-ManifestPath` w trybie `measure` = `BLOCKED` | `scripts/measure-manifest.ps1 -Action Verify` (opcja `-ManifestPath` bramki) | measure | tak |
 
@@ -149,3 +150,11 @@ Wyłączanie/pomijanie testów lub kontroli, `#[ignore]` bez uzasadnienia i wpis
 - **Manifest rozszerzony:** negatywne testy N53–N60 (brak pliku, nieczytelny, bez faktów, kontrola pozytywna, zmieniony sterownik / LUID / biblioteka / moduł).
 - **Niezależność przebiegów równoległych:** `scripts/test-p01d-parallel.ps1` (nie jest częścią `quality.ps1`; uruchamiany przed pomiarami równoległymi i po zmianach orkiestratora).
 - **Twardy limit zapisu** jest egzekwowany w kodzie (`SizeGate`) i sprawdzany scenariuszami D14/D17; **bramka kodu** `-Strict`: PASS=17, 172 testy.
+
+## 10. Task 009 — wyłącznie lokalne bramki i zakaz zdalnego CI/CD
+
+- **Bezpośrednie wymaganie właściciela:** GitHub służy wyłącznie do przechowywania i prezentacji kodu. **Zakazane:** GitHub Actions (hosted i self-hosted runnery), workflow w `.github/workflows/`, zewnętrzne CI/CD, przenoszenie benchmarków na zdalne środowiska, boty publikujące bez zgody. Wszystkie kompilacje, testy, benchmarki, kontrole bezpieczeństwa, audyty licencji i bramki jakości wykonuje się **lokalnie** na laptopie właściciela.
+- **Kontrola:** bramka **Q-20** (`scripts/check-no-workflows.ps1`, tryby quick/full/measure; nic nie kontaktuje się z siecią i niczego nie tworzy zdalnie). Testy negatywne **N75–N77** w `scripts/test-gates.ps1` (workflow, konfiguracja zewnętrznego CI, bot aktualizacji → `FAIL`/exit 1).
+- **Ustawienia repozytorium:** GitHub Actions wyłączone dla `Czekosabe/MomentForge` (2026-12-02, za zgodą właściciela; weryfikacja: `gh api repos/Czekosabe/MomentForge/actions/permissions` → `enabled:false`). Ręcznie: Settings → Actions → General → Disable actions → Save.
+- **DOC-07** dopuszcza wyłącznie `origin` o adresie `https://github.com/Czekosabe/MomentForge.git`.
+- **Publikacja:** stały cykl i zakazy — [CLAUDE.md](../CLAUDE.md#github-tożsamość-git-i-publikacja-stałe-wymagania-właściciela--task-009-obowiązują-w-każdym-zadaniu). Zielone bramki nie są zgodą na push.

@@ -285,6 +285,12 @@ Add-Check 'Q-19' 'PowerShell scripts: no case-colliding variables, no undefined 
     else { @{ Status = 'FAIL'; Detail = (($o1 + $o2) -split "`r?`n" | Where-Object { $_ -match 'FINDING|ERROR' } | Select-Object -First 4) -join ' | ' } }
 } 'scripts/*.ps1'
 
+# ---- Q-20 no remote CI/CD or automation in the tree (Task 009, owner requirement) -----------------------------------
+Add-Check 'Q-20' 'no GitHub Actions workflows, update bots or external CI/CD configuration in the tree (scripts/check-no-workflows.ps1)' $true $true {
+    $o = & pwsh -NoProfile -File 'scripts/check-no-workflows.ps1' 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0) { @{ Status = 'PASS'; Detail = (Tail $o 1) } } else { @{ Status = 'FAIL'; Detail = (Tail $o 2) } }
+} 'scripts/check-no-workflows.ps1'
+
 # ---- Q-17 no leftover test processes ------------------------------------------------------------------------------
 Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness / mf-source / mf-capture / mf-worker(-dgpu) / mf-supervisor / mf-encode(-dgpu))' $true $true {
     $left = @(Get-Process -Name 'mf-target', 'mf-harness', 'mf-source', 'mf-capture', 'mf-worker', 'mf-worker-dgpu', 'mf-supervisor', 'mf-fake-worker', 'mf-encode', 'mf-encode-dgpu' -ErrorAction SilentlyContinue)

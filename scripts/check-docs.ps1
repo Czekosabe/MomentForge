@@ -315,10 +315,17 @@ function Invoke-Current {
     else {
         $state = Get-Content -LiteralPath (Join-Path $Root 'docs/PROJECT_STATE.md') -Raw -Encoding utf8
         $m = [regex]::Match($state, '(?m)^\s*Liczba commit\u00f3w:\s*(\d+)\s*$')
-        if ($facts.Remotes.Count -gt 0) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'remote repository configured (forbidden without owner consent)' ($facts.Remotes -join ','))) }
+        # Task 009: the ONLY authorized remote is 'origin' = the owner's repository (fetch and push URL, no credentials in the URL).
+        $authorizedUrl = 'https://github.com/Czekosabe/MomentForge.git'
+        $badRemotes = @($facts.Remotes | Where-Object { $_ -ne 'origin' })
+        if ($facts.Remotes -contains 'origin') {
+            $urls = @(& git -C $Root remote get-url --all origin) + @(& git -C $Root remote get-url --push --all origin)
+            if (@($urls | Where-Object { $_ -ne $authorizedUrl }).Count -gt 0) { $badRemotes += "origin=$($urls -join ',')" }
+        }
+        if ($badRemotes.Count -gt 0) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'unauthorized remote repository (only origin = the owner repository is allowed)' ($badRemotes -join ','))) }
         elseif (-not $m.Success) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'PROJECT_STATE.md lacks the line "Liczba commitow: N"' '')) }
         elseif ([int]$m.Groups[1].Value -ne $facts.Commits) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'commit count differs from PROJECT_STATE.md' "actual=$($facts.Commits) declared=$($m.Groups[1].Value)")) }
-        else { $res.Add((New-Result 'DOC-07' 'AUTO' 'PASS' 'no remote; commit count matches PROJECT_STATE.md' "commits=$($facts.Commits)")) }
+        else { $res.Add((New-Result 'DOC-07' 'AUTO' 'PASS' 'no unauthorized remote; commit count matches PROJECT_STATE.md' "commits=$($facts.Commits)")) }
     }
     return $res
 }

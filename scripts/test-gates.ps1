@@ -330,6 +330,11 @@ Test-Script 'N66' 'script check: named parameter that the project function does 
 Test-Script 'N67' 'script check: a script that does not parse is BLOCKED (exit 2), not a pass' 'check-ps-scripts' 2 { & pwsh -NoProfile -File $chkScript -Path $fBroken }
 Test-Script 'N68' 'script check: historical (frozen) scripts may keep R4 only as a NOTE when explicitly allowed (exit 0)' 'check-ps-scripts' 0 { & pwsh -NoProfile -File $chkScript -Path $fKill1 -AllowRules R4 }
 
+# ---------- Task 009: no remote automation in the tree (Q-20) ----------
+Test-Case 'N75' 'a GitHub Actions workflow file appears in the tree' 'Q-20' 'FAIL' 1 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '.github/workflows') | Out-Null; Set-Content -LiteralPath (Join-Path $c '.github/workflows/ci.yml') -Value 'name: ci' } @('-Only', 'Q-20')
+Test-Case 'N76' 'a configuration of an external CI service appears in the tree' 'Q-20' 'FAIL' 1 { param($c) Set-Content -LiteralPath (Join-Path $c '.gitlab-ci.yml') -Value 'stages: [build]' } @('-Only', 'Q-20')
+Test-Case 'N77' 'an update-bot configuration appears in the tree' 'Q-20' 'FAIL' 1 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '.github') | Out-Null; Set-Content -LiteralPath (Join-Path $c '.github/dependabot.yml') -Value 'version: 2' } @('-Only', 'Q-20')
+
 # ---------- report ----------
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutJson) | Out-Null
