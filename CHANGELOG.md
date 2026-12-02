@@ -4,6 +4,13 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-01 — Task 007, część C — P01-G: odtwarzanie i wielościeżkowe audio (PoC; kod niezacommitowany)
+**Dodano**
+- `poc/playback-poc` (nowy crate eksperymentalny): `media` (Media Foundation Source Reader, menedżer D3D11, dowody ścieżki dekodowania), `clock`, `mixer` (polityka headroomu, clip liczony), `sink` (konwersja NV12→BGRA poza ekranem), `player` (wątki, seek z generacjami), `sysinfo`; binarium `mf-play`; `scripts/run-p01g.ps1`, `scripts/make-p01g-media.ps1`; ADR 0010 (Proposed), D-039; REQ-PLY-11/12, REQ-AUD-13; L-37…L-40; raport `docs/phases/PHASE_01_P01_G_PLAYBACK.md`, wpisy w UNSAFE_INVENTORY, DEPENDENCIES, RESEARCH, TESTING, PERFORMANCE.
+**Wyniki (zamrożony build, manifest PASS przed i po, 16,2 min w dziennikach + ≈ 17 min niezarejestrowanej diagnostyki (szacunek) = ≈ 34 min):** G01–G12 **PASS**; sprzętowe dekodowanie H.264 1080p60 (V4 na NVIDIA i AMD), 300 s odtwarzania bez klatek spóźnionych, dokładny seek p95 114 ms (0 błędnych klatek), mikser 1/2/4/8 ścieżek (mute, gain, clipping liczony), 100 przełączeń plików, 50 cykli bez wzrostu pamięci po poprawce `Flush`; **HEVC nieobsługiwane na tej maszynie**; MP4 odwraca kolejność strumieni audio.
+**Zmieniono:** workspace (`Cargo.toml`: nowy członek), `FEATURE_BACKLOG` (statusy PoC), `ROADMAP`.
+**Zmieniono także:** `Cargo.lock` (wyłącznie wpis nowego członka workspace `playback-poc`; 0 nowych pakietów zewnętrznych). **Brak zmian:** zależności zewnętrzne, logo; **brak commita P01-G** (brak zgody).
+
 ### 2026-12-01 — Task 007, część A+B — wymagania właściciela i ograniczone domknięcie P01-D
 **Dodano**
 - `docs/FEATURE_BACKLOG.md` (wymagania właściciela [W], propozycje koordynatora [K], do decyzji [D], eksperymenty [E], zatwierdzone [Z]; tabela śledzenia), REQUIREMENTS sekcje K–T (REQ-MOD, LIB-10…23, SCL, PLY-07…10, EDT-08…13, SAV, SAF, STO, AUD-09…12, PERF, RES), PROJECT_VISION §7, ARCHITECTURE §11, PERFORMANCE §3a i §8, TESTING §6f, QUALITY_GATES §8; D-036, D-037, D-038.

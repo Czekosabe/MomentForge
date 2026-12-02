@@ -1,0 +1,41 @@
+[package]
+name = "playback-poc"
+description = "EXPERIMENTAL (P01-G, Task 007): playback and multitrack-audio proof of concept on the Media Foundation Source Reader. Not part of MomentForge."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "mf-play"
+
+[lib]
+name = "playback_poc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mf-play"
+path = "src/bin/mf-play.rs"
+
+[dependencies]
+measurement-harness = { path = "../measurement-harness", version = "0.0.0" }
+capture-poc = { path = "../capture-poc", version = "0.0.0" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

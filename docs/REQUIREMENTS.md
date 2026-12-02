@@ -183,6 +183,9 @@ Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie kli
 | REQ-PLY-08 | [K] Seek do klatki kluczowej i seek dokładny rozróżnione i mierzone osobno; nieaktualne żądania seek anulowane, nie kolejkowane | MUST | 01-G → 03 |
 | REQ-PLY-09 | [K] Podstawa pod podgląd wielu zaznaczonych fragmentów (pomijanie niezaznaczonych części) | SHOULD | 03/04 |
 | REQ-PLY-10 | [K] Niezależne miksowanie ścieżek (por. PLY-04) z jawną polityką clippingu i headroomu | MUST | 01-G → 03 |
+| REQ-PLY-11 | [D] Odtwarzanie HEVC: na tej maszynie dekoder HEVC w Media Foundation jest nieobecny — wymagana decyzja: rozszerzenie systemowe użytkownika albo drugi backend (np. FFmpeg LGPL) jako fallback; użytkownik jest informowany o braku dekodera (nie ma cichej degradacji) | MUST | po P01-H |
+| REQ-PLY-12 | [K] Zamknięcie odtwarzacza i przełączenie pliku zwalnia zasoby wideo/audio (w tym `Flush` kontekstu D3D11); brak trendu wzrostu pamięci i uchwytów w 50+ cyklach (zmierzone w P01-G) | MUST | 03 |
+| REQ-PLY-14 | [K] Seek do klatki w pobliżu klatki kluczowej otwartego GOP wybiera POPRZEDNIĄ klatkę kluczową, gdy klatki wiodące nie są odtwarzalne (HEVC: L-42) | MUST | 03 |
 | REQ-EDT-08 | [W] Wiele niezależnych przedziałów czasowych na osi filmu; liczba przedziałów nie jest ograniczona modelem danych (np. 0:00–1:00 i 4:00–5:00 z 5-minutowego filmu) | MUST | 04 |
 | REQ-EDT-09 | [W] Dodawanie i usuwanie zaznaczonych fragmentów; edycja początku i końca każdego | MUST | 04 |
 | REQ-EDT-10 | [W] Podgląd zaznaczonych momentów i pomijanie niezaznaczonych części w podglądzie | MUST | 04 |
@@ -235,6 +238,7 @@ Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie kli
 | REQ-AUD-10 | [W] Zachowanie niezależnych ścieżek przy zwykłym przycinaniu | MUST | 04/05 |
 | REQ-AUD-11 | [W] Wybór ścieżek przy eksporcie; eksport miksu albo niezależnych ścieżek zależnie od kontenera | MUST | 05 |
 | REQ-AUD-12 | [W] Wybór źródeł audio bez obowiązkowego SteelSeries Sonar | MUST | 01-B → 06 |
+| REQ-AUD-13 | [K] Tożsamość ścieżki audio pochodzi z metadanych kontenera (numer/nazwa/język), nie z indeksu strumienia backendu (MP4: Source Reader odwraca kolejność względem pliku) | MUST | 03/04 |
 
 ## S. Wydajność produktowa (PERF)
 

@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "playback-poc"
+version = "0.0.0"
+dependencies = [
+ "capture-poc",
+ "measurement-harness",
+ "windows",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

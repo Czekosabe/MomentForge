@@ -15,7 +15,7 @@
 ## Git (stan faktyczny)
 
 Gałąź: `main`
-Liczba commitów: 5
+Liczba commitów: 6
 Zdalne repozytorium: brak
 Uwagi: commit 1 = baseline Phase 00 (D-012); commit 2 = `feat(poc): establish validated measurement harness and quality gates` (P01-0 + P01-0R, D-017); commit 3 = `9bc7493` `feat(poc): validate video capture lifecycle and frame scheduling` — lokalny checkpoint nieukończonej pracy, **nie** zweryfikowany baseline ([D-026](DECISIONS.md)); commit 4 = `feat(poc): complete validated capture and process isolation baseline` — **zweryfikowany fundament capture** (Task 005 + Task 006 część A: izolacja procesowa Supervisor + Worker, A07R2, A11R2, A03F, A04R3, H10R, manifest pomiarowy, bramki PASS). commit 5 = `feat(poc): establish hardware video encoding baseline` — **kod i dokumentacja P01-D (Task 006 część B + domknięcie Task 007)** oraz utrwalenie wymagań właściciela (Task 007 część A), za warunkową zgodą właściciela po spełnieniu bramek; **bez kodu P01-G**. Historia nie jest przepisywana. Bez push. Hashe: `git log --oneline`. Skrypt `scripts/check-docs.ps1` porównuje linię „Liczba commitów” z rzeczywistością.
 
