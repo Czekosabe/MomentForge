@@ -18,6 +18,7 @@ pub mod clock;
 pub mod engine;
 pub mod mixer;
 pub mod model;
+pub mod seek;
 pub mod sim;
 
 pub use engine::{
@@ -25,3 +26,7 @@ pub use engine::{
     TrackSlot, TrackSnapshot, TrackSource, TrackStatus,
 };
 pub use model::{BLOCK_FRAMES, Binding, CH, HNS_PER_S, RATE, TrackInfo};
+pub use seek::{
+    AudioTrackTime, ClipTimeline, SeekMode, SeekOutcome, SeekReport, SeekSelector, Step,
+    expected_frame,
+};

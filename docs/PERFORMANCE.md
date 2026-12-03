@@ -338,3 +338,11 @@ Pełne tabele, model kosztu (stały koszt na workera), odrzucone warianty (wspó
 - Renderer (UI-R01): puste okno 450–550 MiB pamięci prywatnej na NVIDIA niezależnie od backendu; domyślny Vulkan ≈ +80 MiB względem jawnego Vulkan/DX12; bez progu — rekomendacja w raporcie.
 - Biblioteka (LIB-14R2): cold maks. 826,6 MiB (**FAIL** progu 800), warm 769,4 MiB; miniatura czyta ≤ 26 % pliku i ≤ 3,2 MiB (odczyt logiczny; dysk fizyczny NOT RUN).
 - Rzeczywiste klipy (PLY-13, 5 klipów): 3 s odtwarzania ≥ 0,85 × fps; seek 25/50 % w oknie, seek 75 % poza zarejestrowanym oknem, jeden seek 1169 ms; **FAIL**.
+
+## 10. Wyniki Task 012 (Phase 03-A2/B; przebiegi na zamrożonym buildzie; szczegóły w [PHASE_03_A2](phases/PHASE_03_A2_PLAYBACK_ACCURACY.md) i [PHASE_03_B](phases/PHASE_03_B_HEVC_BACKEND.md))
+
+* **Seek dokładny (MF, syntetyczne, 1824 seeki):** pierwsza klatka p50 166,5 / p95 439,7 / max 649,3 ms; 0 niezgodności; 300 seeków: −0,2 MiB pamięci prywatnej, uchwyty 703 → 700.
+* **Seek dokładny (FFmpeg HEVC, 1824 seeki):** p95 612 / max 911 ms; 0 niezgodności; 300 seeków: −1,6 MiB, uchwyty 611 → 609.
+* **Rzeczywiste klipy GG (5):** czas pierwszej klatki dokładnego seeku ≤ 831 ms w czterech klipach; w klipie z długim GOP 1080p60 1049 / 989 ms (próg 1000 ms; przebiegi 1 i 2).
+* **HEVC, dekodowanie sprzętowe (jedno urządzenie):** silnik „Video Codec 0” procesu max 28,4 % (1080p60) / 56,4 % (4K30); zero klatek w pamięci systemowej; pamięć prywatna stabilna; 0 uchwytów na cykl otwórz/graj/zamknij; czas otwarcia 256–267 ms. Czas procesora ≈ 1 % rdzenia — **orientacyjnie** (gruby krok pomiaru, L-67).
+* **Znalezisko:** ładowanie/zwalnianie DLL FFmpeg przecieka ≈ 34 uchwytów na cykl (L-69) — biblioteki ładowane raz na proces.

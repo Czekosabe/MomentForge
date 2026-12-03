@@ -2105,12 +2105,23 @@ version = "0.0.0"
 dependencies = [
  "capture-poc",
  "measurement-harness",
+ "player",
  "windows",
 ]
 
 [[package]]
 name = "player"
 version = "0.0.0"
+
+[[package]]
+name = "player-ffmpeg"
+version = "0.0.0"
+dependencies = [
+ "libloading",
+ "playback-poc",
+ "player",
+ "windows",
+]
 
 [[package]]
 name = "player-mf"
@@ -2120,6 +2131,7 @@ dependencies = [
  "measurement-harness",
  "playback-poc",
  "player",
+ "player-ffmpeg",
 ]
 
 [[package]]

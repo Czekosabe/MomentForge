@@ -4,6 +4,13 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-02 — Task 012 — Phase 03-A2/B: dokładność seeku, diagnoza dźwięku GG, backend FFmpeg (HEVC), kontrakt osi czasu (checkpoint rozwojowy, opublikowany w Task 013 część A)
+**Dodano**
+- `crates/player/src/seek.rs` (tryby seeku, `SeekReport`, `ClipTimeline`); `crates/player-ffmpeg` (backend FFmpeg, HEVC + D3D11VA, własne FFI, testy `ffprobe_crosscheck`); `FrameSource`/`FrameOwner`; `Session::{seek_mode, seek_report, timeline, decoder_frames}`, `Backend`; scenariusze `mf-playtool` (PLY-03R, PLY-13R-V/A, HEVC-01…05, EDIT-PRE-01); skrypty `make-task012-*.ps1`, `eval-task012-gg-audio.ps1`, `run-task012-measurements.ps1`.
+- Raporty [PHASE_03_A2](docs/phases/PHASE_03_A2_PLAYBACK_ACCURACY.md) i [PHASE_03_B](docs/phases/PHASE_03_B_HEVC_BACKEND.md); ADR 0023; decyzja D-064; ograniczenia L-62b, L-69…L-73.
+**Zmieniono:** `poc/playback-poc` (pierwsza klatka po seeku nie jest odrzucana jako spóźniona — poprawka znaleziona pomiarem PLY-08; `FrameSource`), `Cargo.toml`/`Cargo.lock` (nowy członek; `pin-project-lite` 0.2.19 — zgoda właściciela; `libloading` bezpośrednio), `DEPENDENCIES.md`, `UNSAFE_INVENTORY.md`, test `pc2b`/`pc6` w `poc/measurement-harness` (przyczyna L-62; asercje nie osłabione).
+**Wyniki:** PASS: PLY-03R, PLY-01/02/05/08, EDIT-PRE-01, HEVC-01…05, PLY-13R-A; **FAIL:** PLY-13R-V (L-71, L-72), LIB-14R2 (bez zmian). Szczegóły i odchylenia (3 przebiegi, własne błędy narzędzia): w raportach fazy. Opublikowano jako commit `feat(player): add accurate seeking and experimental FFmpeg HEVC backend` (Task 013 część A; bez DLL, `tools/`, `perf-results/`). **Backend FFmpeg: eksperymentalny, dostępny przez `mf-playtool`, nie funkcja głównego okna.** Rozliczenie CVE-2026-64831: [DEPENDENCIES](docs/DEPENDENCIES.md).
+
 ### 2026-12-02 — Task 011 — Phase 03-A: odtwarzacz wielościeżkowy, wyjście audio WASAPI, tożsamość klipu fp2 (checkpoint rozwojowy, opublikowany w Task 012 część A)
 **Dodano**
 - `crates/player` (silnik, miks, zegar, `sim`; `forbid(unsafe_code)`), `crates/audio-win` (WASAPI shared; cały `unsafe` ścieżki audio), `crates/player-mf` (`Session`, `mf-playtool` PLY-01…13); w `crates/library-app`: panel odtwarzacza (transport, seek, głośność główna, lista ścieżek z osobną głośnością i wyciszeniem), `ioprobe.rs`, `renderprobe.rs`, `png_out.rs`, `--ui-review`, `--no-audio`, `process_io` w wynikach benchmarku.

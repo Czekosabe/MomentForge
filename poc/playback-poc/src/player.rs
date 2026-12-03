@@ -5,7 +5,7 @@
 //!   are dropped (counted), never queued behind the new request.
 //! * The master clock is the system clock (there is no audio device in the PoC; the mixer output is silent).
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
 };
@@ -14,9 +14,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use capture_poc::stream_stats::Hist;
+use player::seek::{SeekMode, SeekReport, SeekSelector, Step};
 
 use crate::clock::{Clock, HNS_PER_S};
-use crate::media::{AudioSource, Gpu, HwEvidence, VFrame, VideoSource};
+use crate::media::{AudioSource, FrameSource, Gpu, HwEvidence, VFrame, VideoSource};
 use crate::mixer::{BLOCK_FRAMES, CH, RATE, Ring, TrackCtl, goertzel_amplitude, mix_block};
 use crate::sink::{IdReader, Presenter};
 
@@ -41,8 +42,15 @@ pub fn new_clock(media: i64) -> SharedClock {
 pub struct Ctl {
     generation: AtomicU64,
     target: AtomicI64,
-    accurate: AtomicBool,
+    /// `SeekMode` as 0 = fast, 1 = exact at-or-after, 2 = exact in-effect.
+    mode: AtomicU8,
+    /// When the newest seek was requested (for the elapsed time of its report).
+    requested_at: Mutex<Option<Instant>>,
+    /// Report of the newest seek (`None` until its first frame, or its end, has been delivered).
+    report: Mutex<Option<SeekReport>>,
     stop: AtomicBool,
+    /// Exact seeks that had to step back because the backend landed after the target.
+    pub seek_retries: AtomicU64,
     /// Seeks abandoned by the decode thread because a newer request arrived.
     pub seeks_cancelled: AtomicU64,
     /// Audio only: per track the last generation whose seek the audio thread has fully applied (queue emptied, source repositioned). The mixer waits
@@ -63,10 +71,90 @@ impl Ctl {
         self.acks.iter().all(|a| a.load(Ordering::SeqCst) >= g)
     }
 
-    fn request(&self, target: i64, accurate: bool) {
+    fn request(&self, target: i64, mode: SeekMode) {
+        if let Ok(mut r) = self.report.lock() {
+            *r = None;
+        }
+        if let Ok(mut t) = self.requested_at.lock() {
+            *t = Some(Instant::now());
+        }
         self.target.store(target, Ordering::SeqCst);
-        self.accurate.store(accurate, Ordering::SeqCst);
+        self.mode.store(mode_code(mode), Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn publish(&self, make: impl FnOnce(f64) -> SeekReport) {
+        let elapsed = self
+            .requested_at
+            .lock()
+            .ok()
+            .and_then(|t| t.map(|i| i.elapsed().as_secs_f64() * 1e3))
+            .unwrap_or(0.0);
+        if let Ok(mut r) = self.report.lock() {
+            *r = Some(make(elapsed));
+        }
+    }
+}
+
+/// Default step back of every exact seek before the first positioning (ms). Measured, not derived (Task 012, PLY-03R): without it, an exact seek that
+/// follows a fast seek in an OPEN-GOP stream delivered the right PTS with a damaged picture in about 1 % of the seeks (2 of 258, deterministic
+/// positions); with 2.5 s of preroll the same 1824 seeks over 7 files had no mismatch, at a cost of roughly +110..150 ms per exact seek. It is a
+/// mitigation tuned on synthetic material, not a guarantee for every stream.
+pub const EXACT_PREROLL_MS: i64 = 2500;
+
+/// Preroll in 100 ns; `MF_SEEK_PREROLL_MS` overrides it (experiments and the PLY-03R comparison only).
+fn exact_preroll_hns() -> i64 {
+    std::env::var("MF_SEEK_PREROLL_MS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(EXACT_PREROLL_MS)
+        .clamp(0, 60_000)
+        * 10_000
+}
+
+/// Most step-backs of one exact seek (each doubles the distance, so the whole clip is covered long before this).
+const MAX_SEEK_RETRIES: u32 = 12;
+
+fn mode_code(m: SeekMode) -> u8 {
+    match m {
+        SeekMode::Fast => 0,
+        SeekMode::ExactAtOrAfter => 1,
+        SeekMode::ExactInEffect => 2,
+    }
+}
+
+fn mode_from(c: u8) -> SeekMode {
+    match c {
+        1 => SeekMode::ExactAtOrAfter,
+        2 => SeekMode::ExactInEffect,
+        _ => SeekMode::Fast,
+    }
+}
+
+/// Outcome of handing a message to the presenter channel.
+enum Flow {
+    Sent,
+    Stop,
+    NewGeneration,
+}
+
+/// Sends one message, waiting while the (bounded) channel is full; gives up when the player stops or a newer seek arrives.
+fn send_msg(tx: &SyncSender<Msg>, ctl: &Ctl, my_gen: u64, mut msg: Msg) -> Flow {
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return Flow::Sent,
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                if ctl.stop.load(Ordering::SeqCst) {
+                    return Flow::Stop;
+                }
+                if ctl.generation.load(Ordering::SeqCst) != my_gen {
+                    return Flow::NewGeneration;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => return Flow::Stop,
+        }
     }
 }
 
@@ -78,31 +166,45 @@ enum Msg {
 
 type Counters = Arc<Mutex<(u64, u64)>>;
 
-fn video_thread(mut src: VideoSource, ctl: Arc<Ctl>, tx: SyncSender<Msg>, counters: Counters) {
+fn video_thread(
+    mut src: Box<dyn FrameSource>,
+    ctl: Arc<Ctl>,
+    tx: SyncSender<Msg>,
+    counters: Counters,
+) {
     let _live = crate::live::Guard::new(&crate::live::THREADS);
-    // half a frame period; refined from the real spacing of consecutive frames because container metadata can be wrong (MKV reported 30 fps for
-    // a 60 fps stream in this PoC)
-    let mut half_frame = HNS_PER_S * i64::from(src.fps.1.max(1)) / i64::from(src.fps.0.max(1)) / 2;
-    let mut prev_ts: Option<i64> = None;
+    // Seek logic is the pure `SeekSelector` (crates/player): it sees only presentation timestamps (no nominal frame rate is consulted, so VFR and
+    // irregular spacing are handled) and keeps at most ONE held frame here.
     let mut my_gen = ctl.generation.load(Ordering::SeqCst);
     let mut ended = false;
+    let mut sel: Option<(SeekSelector, Option<VFrame>)> = None;
+    // Exact seeks must see a frame at or before the target (or the true start of the stream): some demuxers land AFTER the requested time (e.g. on the
+    // next key frame when the stream has a start offset), which would silently skip frames that exist. `back` is the current step back (100 ns);
+    // `check_first` tells that the next frame is the first one after a (re)positioning.
+    let preroll = exact_preroll_hns();
+    let (mut seek_target, mut seek_mode_now, mut back, mut check_first, mut retries) =
+        (0i64, SeekMode::Fast, 0i64, false, 0u32);
     'outer: loop {
         if ctl.stop.load(Ordering::SeqCst) {
             break;
         }
         let g = ctl.generation.load(Ordering::SeqCst);
-        let (mut seeking, mut target, mut accurate) = (false, 0i64, false);
         if g != my_gen {
             my_gen = g;
             ended = false;
-            prev_ts = None;
-            target = ctl.target.load(Ordering::SeqCst);
-            accurate = ctl.accurate.load(Ordering::SeqCst);
-            if let Err(e) = src.seek(target) {
+            let target = ctl.target.load(Ordering::SeqCst);
+            let mode = mode_from(ctl.mode.load(Ordering::SeqCst));
+            seek_target = target;
+            seek_mode_now = mode;
+            back = if mode.is_exact() { preroll } else { 0 };
+            retries = 0;
+            let point = (target - back).max(0);
+            check_first = mode.is_exact() && point > 0;
+            if let Err(e) = src.seek(point) {
                 let _ = tx.send(Msg::Error(e));
                 break;
             }
-            seeking = true;
+            sel = Some((SeekSelector::new(mode, target), None));
         }
         if ended {
             std::thread::sleep(Duration::from_millis(2));
@@ -113,47 +215,88 @@ fn video_thread(mut src: VideoSource, ctl: Arc<Ctl>, tx: SyncSender<Msg>, counte
                 break 'outer;
             }
             if ctl.generation.load(Ordering::SeqCst) != my_gen {
-                if seeking {
+                if sel.is_some() {
                     ctl.seeks_cancelled.fetch_add(1, Ordering::SeqCst);
                 }
                 continue 'outer;
             }
             match src.read_next() {
-                Ok(Some(mut f)) => {
+                Ok(Some(f)) => {
                     if let Ok(mut c) = counters.lock() {
-                        *c = (src.evidence.gpu_frames, src.evidence.system_memory_frames);
+                        *c = src.counters();
                     }
-                    if let Some(p) = prev_ts
-                        && f.ts > p
-                        && (f.ts - p) / 2 < half_frame
-                    {
-                        half_frame = (f.ts - p) / 2;
-                    }
-                    prev_ts = Some(f.ts);
-                    if seeking && accurate && f.ts + half_frame < target {
-                        continue; // exact seek: advance from the keyframe to the requested frame
-                    }
-                    f.generation = my_gen;
-                    let mut msg = Msg::Frame(Box::new(f));
-                    loop {
-                        match tx.try_send(msg) {
-                            Ok(()) => break,
-                            Err(TrySendError::Full(m)) => {
-                                msg = m;
-                                if ctl.stop.load(Ordering::SeqCst) {
-                                    break 'outer;
-                                }
-                                if ctl.generation.load(Ordering::SeqCst) != my_gen {
-                                    continue 'outer;
-                                }
-                                std::thread::sleep(Duration::from_millis(1));
+                    if check_first {
+                        check_first = false;
+                        if seek_mode_now.is_exact()
+                            && f.ts > seek_target + player::seek::EXACT_TOLERANCE_HNS
+                            && retries < MAX_SEEK_RETRIES
+                        {
+                            // landed after the target: step back and look again (the frame is dropped; nothing is held)
+                            retries += 1;
+                            back = (back * 2).max(HNS_PER_S / 2);
+                            let point = (seek_target - back).max(0);
+                            check_first = point > 0;
+                            if let Some((_, held)) = sel.as_mut() {
+                                *held = None;
                             }
-                            Err(TrySendError::Disconnected(_)) => break 'outer,
+                            if let Err(e) = src.seek(point) {
+                                let _ = tx.send(Msg::Error(e));
+                                break 'outer;
+                            }
+                            ctl.seek_retries.fetch_add(1, Ordering::SeqCst);
+                            continue;
+                        }
+                    }
+                    let mut out: Vec<VFrame> = Vec::with_capacity(2);
+                    if let Some((s, held)) = sel.as_mut() {
+                        match s.push(f.ts) {
+                            Step::Drop => continue,
+                            Step::Hold => {
+                                *held = Some(f);
+                                continue;
+                            }
+                            Step::Emit => {
+                                ctl.publish(|ms| s.report(Some(f.ts), false, ms));
+                                out.push(f);
+                            }
+                            Step::EmitHeldThenThis => {
+                                if let Some(h) = held.take() {
+                                    ctl.publish(|ms| s.report(Some(h.ts), false, ms));
+                                    out.push(h);
+                                }
+                                out.push(f);
+                            }
+                        }
+                        sel = None;
+                    } else {
+                        out.push(f);
+                    }
+                    for mut fr in out {
+                        fr.generation = my_gen;
+                        match send_msg(&tx, &ctl, my_gen, Msg::Frame(Box::new(fr))) {
+                            Flow::Sent => {}
+                            Flow::Stop => break 'outer,
+                            Flow::NewGeneration => continue 'outer,
                         }
                     }
                     break;
                 }
                 Ok(None) => {
+                    if let Some((mut s, held)) = sel.take() {
+                        match (s.end_of_stream(), held) {
+                            (Some(pts), Some(h)) => {
+                                ctl.publish(|ms| s.report(Some(pts), true, ms));
+                                let mut h = h;
+                                h.generation = my_gen;
+                                match send_msg(&tx, &ctl, my_gen, Msg::Frame(Box::new(h))) {
+                                    Flow::Sent => {}
+                                    Flow::Stop => break 'outer,
+                                    Flow::NewGeneration => continue 'outer,
+                                }
+                            }
+                            _ => ctl.publish(|ms| s.report(None, true, ms)),
+                        }
+                    }
                     let _ = tx.send(Msg::Eos(my_gen));
                     ended = true;
                     continue 'outer;
@@ -222,6 +365,9 @@ pub struct VideoPlayer {
     /// Shared clock.
     pub clock: SharedClock,
     cur_gen: u64,
+    /// The next frame of the current generation is the answer to a seek: it is shown even when the clock has moved past it while it was being
+    /// decoded (found in Task 012: an exact seek during playback took ~400 ms and its frame was dropped as late, so the picture jumped ahead of the target).
+    first_after_seek: bool,
     last_present: Option<Instant>,
     /// Frame period (100 ns).
     pub period: i64,
@@ -262,14 +408,46 @@ impl VideoPlayer {
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let src = VideoSource::open(path, if use_gpu_decode { Some(gpu) } else { None })?;
-        let fps = if src.fps.0 == 0 { (60, 1) } else { src.fps };
-        let presenter = Presenter::new_scaled(gpu, src.size, fps, out.unwrap_or(src.size), rgba)?;
+        let (size, fps, codec, evidence) =
+            (src.size, src.fps, src.codec.clone(), src.evidence.clone());
+        Self::open_source(
+            Box::new(src),
+            size,
+            fps,
+            codec,
+            evidence,
+            gpu,
+            read_ids,
+            clock,
+            out,
+            rgba,
+            t0,
+        )
+    }
+
+    /// Starts the player on any frame source (Media Foundation or an alternative backend): presenter, decode thread and control block are the
+    /// same for every backend, so seek semantics, stale-frame rejection and bounded queues do not depend on the decoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_source(
+        src: Box<dyn FrameSource>,
+        size: (u32, u32),
+        fps: (u32, u32),
+        codec: String,
+        evidence: HwEvidence,
+        gpu: &Gpu,
+        read_ids: bool,
+        clock: SharedClock,
+        out: Option<(u32, u32)>,
+        rgba: bool,
+        t0: Instant,
+    ) -> Result<Self, String> {
+        let fps = if fps.0 == 0 { (60, 1) } else { fps };
+        let presenter = Presenter::new_scaled(gpu, size, fps, out.unwrap_or(size), rgba)?;
         let ids = if read_ids {
             Some(IdReader::new(gpu)?)
         } else {
             None
         };
-        let (size, codec, evidence) = (src.size, src.codec.clone(), src.evidence.clone());
         let ctl = Arc::new(Ctl::default());
         let (tx, rx) = sync_channel::<Msg>(3);
         let counters: Counters = Arc::new(Mutex::new((0, 0)));
@@ -287,6 +465,7 @@ impl VideoPlayer {
             gpu: gpu.clone(),
             clock,
             cur_gen: 0,
+            first_after_seek: false,
             last_present: None,
             period: HNS_PER_S * i64::from(fps.1) / i64::from(fps.0),
             stats: VideoStats {
@@ -312,21 +491,46 @@ impl VideoPlayer {
         self.counters.lock().map_or((0, 0), |g| *g)
     }
 
-    /// Requests a seek. `accurate = false`: nearest keyframe before `t`; `true`: decode forward to the requested frame. A newer request cancels an
-    /// older one that has not finished.
+    /// Requests a seek. `accurate = false` is [`SeekMode::Fast`] (nearest random-access point at or before `t`); `true` is
+    /// [`SeekMode::ExactAtOrAfter`] (first frame with PTS not earlier than `t`). A newer request cancels an older one that has not finished.
     pub fn seek(&mut self, t: i64, accurate: bool) {
+        self.seek_mode(
+            t,
+            if accurate {
+                SeekMode::ExactAtOrAfter
+            } else {
+                SeekMode::Fast
+            },
+        );
+    }
+
+    /// Requests a seek with explicit semantics (see `player::seek`).
+    pub fn seek_mode(&mut self, t: i64, mode: SeekMode) {
         if let Ok(mut c) = self.clock.lock() {
             c.seek(t, Instant::now());
         }
-        self.ctl.request(t, accurate);
+        self.ctl.request(t, mode);
         self.cur_gen = self.ctl.generation.load(Ordering::SeqCst);
+        self.first_after_seek = true;
         self.last_present = None;
+    }
+
+    /// Report of the newest seek once the decode thread has delivered its first frame (or found that none exists); `None` before that.
+    #[must_use]
+    pub fn seek_report(&self) -> Option<SeekReport> {
+        self.ctl.report.lock().ok().and_then(|r| *r)
     }
 
     /// Seeks abandoned inside the decode thread.
     #[must_use]
     pub fn seeks_cancelled(&self) -> u64 {
         self.ctl.seeks_cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Exact seeks that stepped back because the backend landed after the target.
+    #[must_use]
+    pub fn seek_retries(&self) -> u64 {
+        self.ctl.seek_retries.load(Ordering::SeqCst)
     }
 
     /// Handles one message. With `paced` the frame waits for its due time (frames more than one period late are dropped).
@@ -370,7 +574,7 @@ impl VideoPlayer {
                         }
                         lateness =
                             Instant::now().saturating_duration_since(due).as_secs_f64() * 1e3;
-                        if lateness > self.period as f64 / 1e4 {
+                        if lateness > self.period as f64 / 1e4 && !self.first_after_seek {
                             self.stats.dropped_late += 1;
                             return Ok(Event::DroppedLate);
                         }
@@ -384,6 +588,7 @@ impl VideoPlayer {
                 self.stats.present_ms.add(p0.elapsed().as_secs_f64() * 1e3);
                 let id = self.ids.as_ref().and_then(|r| r.read(tex, *sub));
                 self.stats.presented += 1;
+                self.first_after_seek = false;
                 if paced {
                     self.stats.lateness_ms.add(lateness);
                     let now = Instant::now();
@@ -704,7 +909,7 @@ impl AudioSet {
         if let Ok(mut c) = self.clock.lock() {
             c.seek(t, Instant::now());
         }
-        self.ctl.request(t, true);
+        self.ctl.request(t, SeekMode::ExactAtOrAfter);
     }
 
     /// Waits for the mixer to finish (all tracks ended or `max_frames` reached).

@@ -1,0 +1,28 @@
+[package]
+name = "player-ffmpeg"
+description = "MomentForge alternative decoder backend (Task 012, Phase 03-B): FFmpeg n8.1 (LGPL shared build, ABI 62/62/60/6) loaded dynamically through a narrow hand-written FFI. HEVC + D3D11VA hardware decode. The only place with FFmpeg FFI."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "player_ffmpeg"
+path = "src/lib.rs"
+
+[dependencies]
+player = { path = "../player", version = "0.0.0" }
+playback-poc = { path = "../../poc/playback-poc", version = "0.0.0" }
+# Task 012, owner-approved variant B1: `libloading` 0.8.9 (ISC, MSRV 1.71) is ALREADY in Cargo.lock as a transitive dependency; it becomes a direct one.
+# No new package version enters the lock file; no FFmpeg binding crate, no bindgen/libclang.
+libloading = "=0.8.9"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

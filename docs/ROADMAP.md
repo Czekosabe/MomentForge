@@ -69,6 +69,9 @@
 - **Akceptacja:** REQ-PLY-01…06; test 1000× otwórz/zamknij bez trendu wzrostu zasobów; seek p95 poniżej budżetu (po pomiarze); brak crashu na korpusie uszkodzonych plików.
 - **Ryzyka:** R-05 (zero-copy), A/V sync przy VFR.
 
+**Aktualizacja Task 012 (2026-12-02, lokalnie):** 03-A2 (dokładność seeku, diagnoza dźwięku GG) i 03-B (backend FFmpeg: HEVC, D3D11VA) wykonane **lokalnie jako checkpoint do przeglądu**: PLY-03R, HEVC-01…05, EDIT-PRE-01, PLY-13R-A PASS; PLY-13R-V i LIB-14R2 FAIL (zachowane). Backend nie jest podłączony do okna biblioteki; dystrybucja FFmpeg nierozstrzygnięta. Phase 04 wymaga osobnego zadania.
+
+
 ## Phase 04 — Clip Editor
 
 - **Zakres:** oś czasu, przycinanie, wycinanie ze środka, undo/redo, wizualizacja audio (waveform), niedestrukcyjna edycja (EDL), zapis/odzyskiwanie projektów.

@@ -338,3 +338,10 @@ Dwie wskazane strony wsparcia — „I can't find my Moments clips” (<https://
 **Niepotwierdzone:** dwa wyszukiwania (standardowe i rozszerzone) nie znalazły publicznej dokumentacji ani analizy formatu kluczy `STEELSERIES_META*` ani sposobu, w jaki GG zapisuje grę/zdarzenia w pliku. Znaczenie i format wartości pozostają **hipotezą** (np. gra, znaczniki zdarzeń, wersja) — **bez dowodu**.
 
 **Decyzja robocza:** wartości nadal nie są czytane ani interpretowane (poza zakresem zgód); aplikacja nie może od nich zależeć. Przy przyszłym eksporcie/kopiowaniu zachować blok metadanych bez zmian (edycja niedestrukcyjna). Jeśli właściciel zechce, kolejne zadanie może — za osobną zgodą — odczytać wartości z 1–2 klipów wyłącznie lokalnie i zapisać zanonimizowaną strukturę (bez treści prywatnych); wpis w FEATURE_BACKLOG (F-GG-META).
+
+## Task 012 — wnioski badawcze (2026-12-02)
+
+* **Media Foundation vs FFmpeg jako źródło PTS:** na klipie H.264 z B-klatkami i `start_pts` ≠ 0 oba odczyty różnią się o jedno tyknięcie `time_base` (≈ 65 µs); dla edytora potrzebna decyzja o referencji (L-71). Na pozostałych klipach (CFR/VFR/offset/open-GOP, syntetycznych i rzeczywistych) zgodność dokładna.
+* **Seek po `SetCurrentPosition` w MF** ląduje blisko lub po celu (przy plikach z przesunięciem startu — po); wymagany jest powrót do wcześniejszej klatki kluczowej i preroll; w open-GOP po `Fast` zdarzała się błędna klatka (stan dekodera) — 2,5 s preroll jako zmierzona heurystyka.
+* **FFmpeg n8.1.3 LGPL + D3D11VA przez własne FFI** jest wykonalny bez generatora wiązań (offsety z nagłówków + test krzyżowy z `ffprobe`); sprzętowe dekodowanie dowodzone licznikiem silnika wideo procesu, nie utworzeniem urządzenia. Ładowanie/zwalnianie DLL przecieka uchwyty (L-69). CVE-2026-64831 (dekoder Vulkan HEVC, 8.0–8.1.2) nie dotyczy wariantu; poprawka w n8.1.3 niezweryfikowana.
+* **Cisza w klipach GG** to cisza zapisana w plikach (potwierdzona niezależnym dekoderem), nie usterka odtwarzacza.

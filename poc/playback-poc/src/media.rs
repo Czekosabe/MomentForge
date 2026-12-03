@@ -350,6 +350,62 @@ unsafe impl Send for AudioSource {}
 // SAFETY: see the comment above (a frame is handed over to the presenter; the decoder does not touch it afterwards).
 unsafe impl Send for VFrame {}
 
+/// Whatever keeps the memory behind a frame valid (the backend's sample/frame reference); dropped together with the frame.
+pub struct FrameOwner(#[allow(dead_code)] Box<dyn std::any::Any>);
+
+impl std::fmt::Debug for FrameOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameOwner")
+    }
+}
+
+impl FrameOwner {
+    /// Wraps the backend object that must stay alive as long as the frame.
+    pub fn new<T: 'static>(owner: T) -> Self {
+        FrameOwner(Box::new(owner))
+    }
+}
+
+// SAFETY: the owner is only dropped (never used) by whichever thread drops the frame; the backends' objects (COM samples, FFmpeg frame references)
+// are released from any thread (free-threaded COM, reference-counted AVBuffer); see the comment on `VFrame`.
+unsafe impl Send for FrameOwner {}
+
+/// A source of decoded video frames in presentation order: Media Foundation (`VideoSource`) or an alternative backend (FFmpeg, Task 012).
+/// The decode thread of the player owns it; it is never used from two threads at once.
+pub trait FrameSource: Send {
+    /// Repositions to the nearest random-access point at or before `t` (100 ns); the player's selector advances to the requested frame.
+    fn seek(&mut self, t: i64) -> Result<(), String>;
+    /// Next frame in presentation order; `Ok(None)` at the end of the stream.
+    fn read_next(&mut self) -> Result<Option<VFrame>, String>;
+    /// (frames delivered as GPU textures, frames delivered in system memory) so far.
+    fn counters(&self) -> (u64, u64);
+}
+
+impl FrameSource for VideoSource {
+    fn seek(&mut self, t: i64) -> Result<(), String> {
+        VideoSource::seek(self, t)
+    }
+    fn read_next(&mut self) -> Result<Option<VFrame>, String> {
+        VideoSource::read_next(self)
+    }
+    fn counters(&self) -> (u64, u64) {
+        (self.evidence.gpu_frames, self.evidence.system_memory_frames)
+    }
+}
+
+impl VFrame {
+    /// A frame of any backend: presentation time (100 ns), the GPU texture and array slice if the frame lives in a texture, and the owner keeping it valid.
+    pub fn new(ts: i64, tex: Option<(ID3D11Texture2D, u32)>, owner: FrameOwner) -> Self {
+        VFrame {
+            ts,
+            tex,
+            _owner: owner,
+            generation: 0,
+            _live: crate::live::Guard::new(&crate::live::FRAMES),
+        }
+    }
+}
+
 /// One decoded video frame.
 #[derive(Debug)]
 pub struct VFrame {
@@ -357,8 +413,8 @@ pub struct VFrame {
     pub ts: i64,
     /// GPU texture and subresource (array slice) of the decoder output, if the sample is a DXGI buffer.
     pub tex: Option<(ID3D11Texture2D, u32)>,
-    /// Keeps the decoder surface alive until the frame is dropped.
-    pub _sample: IMFSample,
+    /// Keeps the decoder surface alive until the frame is dropped (an `IMFSample` for Media Foundation, an `AVFrame` reference for FFmpeg).
+    pub _owner: FrameOwner,
     /// Seek/control generation the frame belongs to (set by the player).
     pub generation: u64,
     _live: crate::live::Guard,
@@ -522,13 +578,7 @@ impl VideoSource {
             } else {
                 self.evidence.system_memory_frames += 1;
             }
-            return Ok(Some(VFrame {
-                ts,
-                tex,
-                _sample: s,
-                generation: 0,
-                _live: crate::live::Guard::new(&crate::live::FRAMES),
-            }));
+            return Ok(Some(VFrame::new(ts, tex, FrameOwner::new(s))));
         }
         Err("no sample after 64 empty reads".into())
     }

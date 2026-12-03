@@ -209,3 +209,23 @@ REQ-LIB-10…14: **ZREALIZOWANE w zakresie Phase 02-A** (wiele folderów, niedos
 - **F-GG-META (pomysł, niezrealizowany):** opcjonalny, lokalny import znaczników z `STEELSERIES_META*` klipów GG (np. nazwa gry, zdarzenia) — **tylko po** ustaleniu formatu za osobną zgodą właściciela (RESEARCH, Task 011); nic nie jest czytane ani zapisywane; aplikacja nie może od tego zależeć.
 - **F-HEVC (Phase 03-B, propozycja):** drugi backend dekodowania dla HEVC i innych formatów — [ADR 0022](adr/0022-second-decoder-backend-hevc-plan.md); wymaga osobnej zgody na zależność.
 - **F-PLY-DEVICE-UI (pomysł):** wybór punktu końcowego audio w interfejsie (obecnie domyślny punkt końcowy; wyjście ciche przez `--no-audio`).
+
+## Status po Task 012 (2026-12-02; Phase 03-A2/B, lokalnie, do przeglądu koordynatora)
+
+**Priorytety właściciela dla edytora (przypomnienie; bez zmian, nic z tego nie jest jeszcze zaimplementowane):**
+
+1. Zaznaczanie **wielu rozłącznych fragmentów** jednego filmu (REQ-EDT-08…10).
+2. **Łączenie** wybranych fragmentów w jeden klip (REQ-EDT-11).
+3. Zapis fragmentów jako **osobnych klipów** (REQ-EDT-11).
+4. Szybkie **„Wytnij i zapisz”** obok oryginału (Tryb A, REQ-SAV-01/02).
+5. Zachowanie **kontenera, kodeków i ścieżek audio** tam, gdzie jest to technicznie możliwe (REQ-SAV-*, REQ-EDT-12).
+6. Osobna funkcja **eksportu** z wyborem parametrów i lokalizacji (Tryb B).
+7. **Brak automatycznego usuwania lub nadpisywania oryginału** (REQ-SAF-*).
+
+**Nie obiecujemy dokładnego cięcia bez rekompresji niezależnie od struktury GOP:** cięcie bez rekompresji jest możliwe tylko na klatkach kluczowych (granice przedziałów dokładne co do klatki wymagają ponownego kodowania krótkiego fragmentu przy granicy albo zgody na przesunięcie do klatki kluczowej — decyzja Phase 04/05).
+
+**Kontrakt osi czasu (EDIT-PRE-01, [PHASE_03_B](phases/PHASE_03_B_HEVC_BACKEND.md)):** `Session` udostępnia długość, dokładną pozycję, rzeczywisty PTS (`SeekReport`), `timeline()` (czas źródła; stabilne identyfikatory ścieżek), seek dokładny (`ExactAtOrAfter` dla granicy początku, `ExactInEffect` dla „co widać w chwili t”), odczyt pojedynczej klatki w pauzie, niezależne wyciszenie/wzmocnienie ścieżek i unieważnianie starych seeków.
+
+- **F-EDT-AUDIO-OFFSET (warunek wstępny edytora, otwarty):** API nie raportuje przesunięć startu ścieżek audio (`start_offset = None`); odtwarzacz je uwzględnia (HEVC-04, PLY-05), ale edytor będzie potrzebował jawnych wartości (REQ-EDT-12).
+- **F-EDT-PRESENTATION-TIME (do projektu w Phase 04):** czas prezentacji = czas źródła przesunięty o listę przedziałów; model w `docs/ARCHITECTURE.md` §3.4; implementacja dopiero z edytorem.
+- **F-HEVC:** zrealizowane lokalnie jako backend FFmpeg w tym samym modelu odtwarzacza ([ADR 0023](adr/0023-ffmpeg-backend-in-shared-player-model.md)); dystrybucja FFmpeg w produkcie **nierozstrzygnięta** (obowiązki LGPL). Okno biblioteki nadal otwiera tylko klipy obsługiwane przez Media Foundation, dopóki wybór backendu nie zostanie podłączony do interfejsu (decyzja koordynatora).

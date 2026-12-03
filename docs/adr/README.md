@@ -35,3 +35,4 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0020](0020-decode-isolation-minimal-safeguards.md) | Izolacja dekodowania: minimalne zabezpieczenia w procesie, bez procesu pomocniczego (D-061) | **Rekomendowana** (Task 011, do przeglądu) |
 | [0021](0021-clip-identity-fp2.md) | Tożsamość klipu v2 (`fp2`), egzemplarz a treść (D-062; uzupełnia 0018) | **Rekomendowana** (Task 011, do przeglądu) |
 | [0022](0022-second-decoder-backend-hevc-plan.md) | Drugi backend dekodowania (HEVC): plan Phase 03-B (D-063) | **Proponowany** — wymaga zgody właściciela |
+| [0023](0023-ffmpeg-backend-in-shared-player-model.md) | Backend FFmpeg (HEVC, D3D11VA) w modelu odtwarzacza, w procesie (D-064; uzupełnia 0022) | **Rekomendowany** (Task 012, do przeglądu) |

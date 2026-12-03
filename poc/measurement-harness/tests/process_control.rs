@@ -112,14 +112,20 @@ fn run_tree(s: &Scratch, extra: &[&str], duration: &str) -> (i32, String) {
         "--pid-dir",
         &pid_dir,
     ]);
-    let o = Command::new(HARNESS)
+    // The harness output goes to FILES, not to pipes: `Command::output()` waits until every holder of the pipe handles has closed them, and a
+    // process that escaped the job inherits them, so the call would return only when the escapees exit (about their whole lifetime) and a check made
+    // afterwards could never see them alive reliably (the L-62 flake). With files the call returns when the harness itself has ended.
+    let err_path = s.0.join("harness.stderr.txt");
+    let status = Command::new(HARNESS)
         .args(&a)
         .stdin(Stdio::null())
-        .output()
+        .stdout(std::fs::File::create(s.0.join("harness.stdout.txt")).expect("stdout file"))
+        .stderr(std::fs::File::create(&err_path).expect("stderr file"))
+        .status()
         .expect("spawn harness");
     (
-        o.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&o.stderr).into_owned(),
+        status.code().unwrap_or(-1),
+        std::fs::read_to_string(&err_path).unwrap_or_default(),
     )
 }
 
@@ -259,7 +265,11 @@ fn pc6_cancel_stops_the_whole_tree() {
         .stdout(Stdio::null())
         .spawn()
         .expect("spawn harness");
-    std::thread::sleep(Duration::from_millis(1500));
+    // cancel only after the whole tree exists (an event, not a guessed delay): a loaded machine may need longer than 1.5 s to start 7 processes
+    let t_tree = Instant::now();
+    while s.pids().len() < 7 && t_tree.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
     std::fs::write(&cancel, b"x").expect("cancel file");
     let t0 = Instant::now();
     let status = loop {

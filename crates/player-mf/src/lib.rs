@@ -30,8 +30,11 @@ use playback_poc::player::{
 use player::sim::SilentOutput;
 use player::{
     AudioBlock, AudioOutput, Binding, Engine, EngineCfg, EngineSnapshot, EngineState, Event,
-    ShutdownReport, TrackInfo, TrackSlot, TrackSource, TrackStatus,
+    SeekMode, SeekReport, ShutdownReport, TrackInfo, TrackSlot, TrackSource, TrackStatus,
 };
+
+/// Longest wait for the first frame inside `Session::open` (FFmpeg backend).
+pub const FIRST_FRAME_WAIT: Duration = Duration::from_millis(2000);
 
 /// Re-anchor the video clock when it differs from the audio position by more than this (ms). Smaller values make the picture follow device jitter,
 /// larger ones let it drift visibly.
@@ -224,6 +227,71 @@ fn open_slot(path: &str, stream_index: u32, info: TrackInfo) -> TrackSlot {
     }
 }
 
+/// Opens video and audio through FFmpeg: the same `VideoPlayer` (presenter, decode thread, seek selector) and the same `TrackSlot`s/engine as the
+/// Media Foundation path, only the decoders differ.
+fn open_ffmpeg(
+    path: &str,
+    gpu: &Gpu,
+    o: &player_ffmpeg::FfmpegOptions,
+    opts: &OpenOptions,
+    clock: SharedClock,
+) -> Result<(VideoPlayer, OpenedAudio), String> {
+    let t0 = Instant::now();
+    let ff = player_ffmpeg::Ffmpeg::load(o)?;
+    let probe = ff.probe(path)?;
+    let v = probe.video.clone().ok_or("brak strumienia wideo")?;
+    let src = ff.open_video(path, gpu, &v)?;
+    let evidence = src.evidence();
+    let video = VideoPlayer::open_source(
+        Box::new(src),
+        v.size,
+        v.fps,
+        v.codec.clone(),
+        evidence,
+        gpu,
+        opts.read_ids,
+        clock,
+        opts.video_out,
+        opts.rgba,
+        t0,
+    )?;
+    let mut slots = Vec::new();
+    for a in &probe.audio {
+        let info = TrackInfo {
+            ordinal: a.ordinal,
+            container_track_id: a.id,
+            name: a.name.clone(),
+            codec: codec_name(&a.codec),
+            channels: a.channels,
+            sample_rate: a.rate,
+            language: a.language.clone(),
+            binding: Binding::Verified(
+                "demuxer FFmpeg: indeks strumienia = kolejność ścieżek kontenera".into(),
+            ),
+        };
+        slots.push(match ff.open_audio(path, a) {
+            Ok(src) => TrackSlot {
+                info,
+                source: Ok(Box::new(src) as Box<dyn TrackSource>),
+            },
+            Err(e) => {
+                let ord = info.ordinal;
+                unavailable(ord, info, &format!("nie można zdekodować ścieżki: {e}"))
+            }
+        });
+    }
+    Ok((
+        video,
+        OpenedAudio {
+            slots,
+            binding_note: "przypisanie ścieżek przez demuxer FFmpeg (indeks strumienia)".into(),
+            container: None,
+            duration: probe.duration,
+            open_ms: t0.elapsed().as_secs_f64() * 1e3,
+        },
+    ))
+}
+
 /// Which output to use.
 #[derive(Debug)]
 pub enum OutputChoice {
@@ -237,9 +305,21 @@ pub enum OutputChoice {
     Silent,
 }
 
+/// Which decoder backend a session uses. Chosen explicitly by the caller; a failing backend is an error, never silently replaced by the other one.
+#[derive(Debug, Clone, Default)]
+pub enum Backend {
+    /// Media Foundation (system decoders; H.264 on the supported machines, no HEVC without the paid system extension).
+    #[default]
+    MediaFoundation,
+    /// FFmpeg (LGPL shared build loaded from a folder; HEVC and H.264, D3D11VA hardware decode on the application's device).
+    Ffmpeg(player_ffmpeg::FfmpegOptions),
+}
+
 /// Session options.
 #[derive(Debug)]
 pub struct OpenOptions {
+    /// Decoder backend.
+    pub backend: Backend,
     /// Start with the master muted (the pipeline runs, the device receives digital silence): the default for every automated check.
     pub start_muted: bool,
     /// Read the frame number from the test strip of synthetic media (test mode; costs a GPU read-back per frame).
@@ -259,6 +339,7 @@ pub struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
+            backend: Backend::MediaFoundation,
             start_muted: false,
             read_ids: false,
             video_out: None,
@@ -406,22 +487,29 @@ pub struct Session {
     output_error: Option<String>,
     video_eos: bool,
     pending_frame: bool,
+    first_video_pts: Option<i64>,
 }
 
 impl Session {
     /// Opens `path`: video presenter first (it decides whether the clip is playable at all), then the audio tracks, then the output.
     pub fn open(path: &str, gpu: &Gpu, opts: OpenOptions) -> Result<Self, String> {
         let clock = new_clock(0);
-        let video = VideoPlayer::open_scaled(
-            path,
-            gpu,
-            true,
-            opts.read_ids,
-            clock.clone(),
-            opts.video_out,
-            opts.rgba,
-        )?;
-        let audio = open_audio_tracks(path)?;
+        let opts_backend_is_ffmpeg = matches!(opts.backend, Backend::Ffmpeg(_));
+        let (video, audio) = match &opts.backend {
+            Backend::MediaFoundation => (
+                VideoPlayer::open_scaled(
+                    path,
+                    gpu,
+                    true,
+                    opts.read_ids,
+                    clock.clone(),
+                    opts.video_out,
+                    opts.rgba,
+                )?,
+                open_audio_tracks(path)?,
+            ),
+            Backend::Ffmpeg(o) => open_ffmpeg(path, gpu, o, &opts, clock.clone())?,
+        };
         let duration = if audio.duration > 0 {
             audio.duration
         } else {
@@ -468,14 +556,55 @@ impl Session {
             output_error,
             video_eos: false,
             pending_frame: true,
+            first_video_pts: None,
         };
         s.video.seek(0, true);
         s.pending_frame = true;
+        if opts_backend_is_ffmpeg {
+            s.wait_first_frame(FIRST_FRAME_WAIT);
+        }
         Ok(s)
+    }
+
+    /// Pumps until the first frame of the clip has been presented (or `limit` has passed): the cold start of a hardware decoder (device, surface pool,
+    /// reorder delay) is paid inside `open` instead of as skipped picture when playback starts right after opening. The wait is bounded; a clip whose
+    /// first frame does not arrive in time still opens (the player then behaves as before).
+    fn wait_first_frame(&mut self, limit: Duration) {
+        let t0 = Instant::now();
+        while t0.elapsed() < limit {
+            match self.pump(Duration::from_millis(4), false) {
+                Ok(VideoEvent::Presented { .. } | VideoEvent::EndOfStream) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
     }
 
     fn eng(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Timeline facts an editor needs (source timeline, 100 ns): duration, PTS of the first video frame (`None` until it was presented), the nominal
+    /// frame period is not reported (VFR clips have none) and every audio track with its stable id (`id:<container id>`, or `ordinal:<n>` when the
+    /// container states none) and its start offset (`None`: not reported by the backends yet).
+    #[must_use]
+    pub fn timeline(&self) -> player::ClipTimeline {
+        player::ClipTimeline {
+            duration: self.duration,
+            first_video_pts: self.first_video_pts,
+            nominal_frame_period: None,
+            audio: self
+                .tracks
+                .iter()
+                .map(|t| player::AudioTrackTime {
+                    id: if t.container_track_id > 0 {
+                        format!("id:{}", t.container_track_id)
+                    } else {
+                        format!("ordinal:{}", t.ordinal)
+                    },
+                    start_offset: None,
+                })
+                .collect(),
+        }
     }
 
     /// Track metadata.
@@ -523,16 +652,49 @@ impl Session {
         self.ended = false;
     }
 
-    /// Seeks (clamped to the verified range of the clip). `accurate` decodes forward to the exact frame.
+    /// Legacy seek (clamped to `duration - 100 ms`). `accurate` = `SeekMode::ExactAtOrAfter`, otherwise `SeekMode::Fast`.
     pub fn seek(&mut self, t: i64, accurate: bool) {
         let max = (self.duration - HNS_PER_S / 10).max(0);
         let t = t.clamp(0, if self.duration > 0 { max } else { i64::MAX });
+        self.seek_mode(
+            t,
+            if accurate {
+                SeekMode::ExactAtOrAfter
+            } else {
+                SeekMode::Fast
+            },
+        );
+    }
+
+    /// Seeks with explicit semantics (see `player::seek`). The audio engine is repositioned to the same target; the video side delivers the frame the
+    /// mode defines and never an earlier one in disguise. [`Session::seek_report`] tells what was delivered.
+    pub fn seek_mode(&mut self, t: i64, mode: SeekMode) {
+        // Unlike the legacy `seek` there is no 100 ms safety margin at the end: a target after the last frame must be answered honestly
+        // (`SeekOutcome::NoFrameAtOrAfter`), not by a frame that is earlier than the target.
+        let t = t.clamp(
+            0,
+            if self.duration > 0 {
+                self.duration
+            } else {
+                i64::MAX
+            },
+        );
         self.eng().seek(t);
-        self.video.seek(t, accurate);
+        self.video.seek_mode(t, mode);
         self.pending_frame = true;
         self.ended = false;
         self.video_eos = false;
         self.last_frame_ts = None;
+    }
+
+    /// (frames the decoder delivered as GPU textures, frames delivered in system memory) so far: the evidence of hardware decoding.
+    pub fn decoder_frames(&self) -> (u64, u64) {
+        self.video.decoder_frames()
+    }
+
+    /// Report of the newest seek (`None` until its frame, or its end, has been produced by the decode thread).
+    pub fn seek_report(&self) -> Option<SeekReport> {
+        self.video.seek_report()
     }
 
     /// Sets the gain of audio track `i` (linear).
@@ -605,6 +767,8 @@ impl Session {
             VideoEvent::Presented { ts, .. } => {
                 self.pending_frame = false;
                 self.last_frame_ts = Some(ts);
+                // the open-time seek is "first frame at or after 0": the first frame ever presented is the first frame of the clip
+                self.first_video_pts.get_or_insert(ts);
                 if self.playing && !self.ended {
                     let pos = self.eng().position();
                     self.skew.add((ts - pos) as f64 / 1e4);

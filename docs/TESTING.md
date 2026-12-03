@@ -146,3 +146,7 @@ Plan (nie implementacja). Wymagania: [REQUIREMENTS K–T](REQUIREMENTS.md#dodate
 ## 7. Środowiska testowe
 
 Laptop referencyjny: [ENVIRONMENT.md](ENVIRONMENT.md) (AMD Ryzen 5 5600H + RTX 3060 Laptop, Windows 11). Ograniczenia: jedna konfiguracja sprzętowa (brak Intel QSV, brak AMD dGPU, brak Windows 10) — zakres wsparcia w dokumentacji musi to odzwierciedlać (R-12). CI zdalne: nie ustalono (brak zdalnego repo; wymaga zgody właściciela).
+
+## 6e8. Stan implementacji (Task 012, Phase 03-A2/B)
+
+Nowe testy: `crates/player` — 9 testów jednostkowych selektora seeku; `crates/player-ffmpeg/tests/ffprobe_crosscheck.rs` — 2 testy negatywne zawsze (zły/pusty folder bibliotek, nieudane ładowanie nie jest buforowane) i 2 testy `#[ignore]` z powodem (potrzebują lokalnej kompilacji FFmpeg LGPL i mediów syntetycznych: zgodność pól i offsetów FFI z niezależnym `ffprobe`, kontrola ABI/licencji) uruchamiane jawnie `cargo test -p player-ffmpeg -- --include-ignored` (ignorowane = NOT RUN, nie PASS). Scenariusze `mf-playtool`: PLY-03R, PLY-13R-V/A (tylko na wyraźne żądanie), HEVC-01…05, EDIT-PRE-01, narzędzia deweloperskie `skprobe`/`startup`/`leak`. Runner `scripts/run-task012-measurements.ps1` (weryfikuje manifest przed i po, kryteria, media, metadane rzeczywistych klipów, budżety, procesy). Testy wykrywają brak wykonania zamierzonego scenariusza (brak backendu = BLOCKED).
