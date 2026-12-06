@@ -21,6 +21,16 @@ pub enum SortKey {
     Name,
     /// Duration (unknown durations sort as the smallest values).
     Duration,
+    /// File modification date (never a guessed recording date).
+    Modified,
+    /// Game name (clips without a game sort as the smallest values).
+    Game,
+    /// Pixel count (width x height); unknown sizes sort as the smallest values.
+    Resolution,
+    /// Frame rate; unknown rates sort as the smallest values.
+    Fps,
+    /// Video codec name.
+    Codec,
 }
 
 impl SortKey {
@@ -30,6 +40,11 @@ impl SortKey {
             Self::Size => "c.size_bytes",
             Self::Name => "c.name_key",
             Self::Duration => "c.duration_ms",
+            Self::Modified => "c.modified_ms",
+            Self::Game => "c.game COLLATE NOCASE",
+            Self::Resolution => "(COALESCE(c.width, 0) * COALESCE(c.height, 0))",
+            Self::Fps => "c.fps_milli",
+            Self::Codec => "c.video_codec COLLATE NOCASE",
         }
     }
     /// Label for the UI.
@@ -40,6 +55,11 @@ impl SortKey {
             Self::Size => "Size",
             Self::Name => "Name",
             Self::Duration => "Length",
+            Self::Modified => "Modified",
+            Self::Game => "Game",
+            Self::Resolution => "Resolution",
+            Self::Fps => "FPS",
+            Self::Codec => "Codec",
         }
     }
 }
@@ -56,6 +76,53 @@ pub enum GameFilter {
     Named(String),
 }
 
+/// Which folders of the library the list shows (Task 017, LIB-24/25). The states are distinct on purpose: `All` = every clip of every added folder;
+/// `Selected` with ids = those folders only; `Selected` with NO ids = nothing is ticked and the list is EMPTY (the UI must say so; it never silently
+/// turns into "all").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FolderScope {
+    /// Every folder.
+    #[default]
+    All,
+    /// Only these folders (sorted, without duplicates).
+    Selected {
+        /// Folder row ids.
+        ids: Vec<i64>,
+        /// Include the clips of sub-folders (the membership of a recursive folder); `false` = only files directly inside the folder.
+        subfolders: bool,
+    },
+}
+
+impl FolderScope {
+    /// A selection of folders; ids are sorted and deduplicated so that equal selections compare equal.
+    #[must_use]
+    pub fn selected(ids: impl IntoIterator<Item = i64>, subfolders: bool) -> Self {
+        let mut v: Vec<i64> = ids.into_iter().collect();
+        v.sort_unstable();
+        v.dedup();
+        Self::Selected { ids: v, subfolders }
+    }
+    /// One folder, with its sub-folders.
+    #[must_use]
+    pub fn single(id: i64) -> Self {
+        Self::selected([id], true)
+    }
+    /// Nothing is selected (the list is empty).
+    #[must_use]
+    pub fn is_nothing(&self) -> bool {
+        matches!(self, Self::Selected { ids, .. } if ids.is_empty())
+    }
+}
+
+/// A directory below an added folder (a node of the folder tree). The key is the lower-case path key (`paths::path_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirFilter {
+    /// Path key of the directory.
+    pub key: String,
+    /// Include everything below it; `false` = only files directly inside it.
+    pub subfolders: bool,
+}
+
 /// A complete description of what the list shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipQuery {
@@ -63,8 +130,12 @@ pub struct ClipQuery {
     pub sort: SortKey,
     /// Descending order.
     pub descending: bool,
-    /// Only clips that belong to this folder (including through overlapping folders).
-    pub folder_id: Option<i64>,
+    /// Which folders are shown (a clip that belongs to several selected, overlapping folders is listed ONCE).
+    pub scope: FolderScope,
+    /// Optional directory below the folders (a tree node); combined with `scope` by AND.
+    pub dir: Option<DirFilter>,
+    /// Only favourites.
+    pub favorites_only: bool,
     /// Game filter.
     pub game: GameFilter,
     /// Minimum size in bytes.
@@ -86,7 +157,9 @@ impl Default for ClipQuery {
         Self {
             sort: SortKey::Date,
             descending: true,
-            folder_id: None,
+            scope: FolderScope::All,
+            dir: None,
+            favorites_only: false,
             game: GameFilter::Any,
             min_size: None,
             max_size: None,
@@ -113,9 +186,38 @@ impl ClipQuery {
     fn where_clause(&self) -> (String, Vec<Value>) {
         let mut w: Vec<String> = Vec::new();
         let mut p: Vec<Value> = Vec::new();
-        if let Some(f) = self.folder_id {
-            w.push("c.id IN (SELECT clip_id FROM clip_folders WHERE folder_id = ?)".into());
-            p.push(Value::Integer(f));
+        if let FolderScope::Selected { ids, subfolders } = &self.scope {
+            if ids.is_empty() {
+                w.push("0".into()); // nothing ticked = nothing shown (distinct from "all folders")
+            } else {
+                let marks = vec!["?"; ids.len()].join(",");
+                if *subfolders {
+                    w.push(format!(
+                        "c.id IN (SELECT clip_id FROM clip_folders WHERE folder_id IN ({marks}))"
+                    ));
+                } else {
+                    // only files directly inside the folder: the path below the folder key has no further separator
+                    w.push(format!(
+                        "c.id IN (SELECT cf.clip_id FROM clip_folders cf JOIN folders f ON f.id = cf.folder_id JOIN clips cc ON cc.id = cf.clip_id \
+                         WHERE cf.folder_id IN ({marks}) AND instr(substr(cc.path_key, length(rtrim(f.path_key, char(92))) + 2), char(92)) = 0)"
+                    ));
+                }
+                p.extend(ids.iter().map(|i| Value::Integer(*i)));
+            }
+        }
+        if let Some(d) = &self.dir {
+            let prefix = format!("{}\\", d.key.trim_end_matches('\\'));
+            let n = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+            w.push("substr(c.path_key, 1, ?) = ?".into());
+            p.push(Value::Integer(n));
+            p.push(Value::Text(prefix));
+            if !d.subfolders {
+                w.push("instr(substr(c.path_key, ?), char(92)) = 0".into());
+                p.push(Value::Integer(n + 1));
+            }
+        }
+        if self.favorites_only {
+            w.push("COALESCE(u.favorite, 0) = 1".into());
         }
         match &self.game {
             GameFilter::Any => {}
@@ -242,6 +344,17 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
     })
 }
 
+/// A directory below an added folder, as derived from the index (a node of the folder tree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubDir {
+    /// Name to show (original case).
+    pub name: String,
+    /// Path key (lower case) usable in a [`DirFilter`].
+    pub key: String,
+    /// Clips below it (recursively).
+    pub clips: i64,
+}
+
 /// Distinct games with their clip counts (`None` = clips without game information).
 pub type GameCounts = Vec<(Option<String>, i64)>;
 
@@ -273,7 +386,12 @@ impl Reader {
     /// SQLite errors.
     pub fn count(&self, q: &ClipQuery) -> Result<i64> {
         let (w, p) = q.where_clause();
-        let sql = format!("SELECT COUNT(*) FROM clips c{w}");
+        let join = if q.favorites_only {
+            " LEFT JOIN user_data u ON u.identity = c.identity"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT COUNT(*) FROM clips c{join}{w}");
         Ok(self
             .conn
             .prepare(&sql)?
@@ -322,6 +440,58 @@ impl Reader {
             Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Immediate sub-directories of `dir_key` (or of the folder root when `None`), as far as the INDEX knows them: derived from the paths of the
+    /// folder's clips, so expanding a tree node never touches the disk. Returns the directories (with the number of clips below each, recursively)
+    /// and the number of clips directly inside the directory itself. Directories without any indexed clip do not appear (documented limit).
+    ///
+    /// # Errors
+    /// Unknown folder or SQLite errors.
+    pub fn subdirs(&self, folder_id: i64, dir_key: Option<&str>) -> Result<(Vec<SubDir>, i64)> {
+        let root_key: String = self.conn.query_row(
+            "SELECT path_key FROM folders WHERE id = ?1",
+            [folder_id],
+            |r| r.get(0),
+        )?;
+        let base = dir_key
+            .unwrap_or(&root_key)
+            .trim_end_matches('\\')
+            .to_string();
+        let prefix = format!("{base}\\");
+        let n = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+        // the key part decides the grouping; the same offset in the original-case path gives the name to display
+        let mut st = self.conn.prepare(
+            "SELECT seg_key, MIN(seg_name), COUNT(*) FROM (
+               SELECT CASE WHEN instr(substr(c.path_key, ?1 + 1), char(92)) = 0 THEN NULL
+                           ELSE substr(c.path_key, ?1 + 1, instr(substr(c.path_key, ?1 + 1), char(92)) - 1) END AS seg_key,
+                      CASE WHEN instr(substr(c.path_key, ?1 + 1), char(92)) = 0 THEN NULL
+                           ELSE substr(c.path, ?1 + 1, instr(substr(c.path_key, ?1 + 1), char(92)) - 1) END AS seg_name
+               FROM clips c JOIN clip_folders cf ON cf.clip_id = c.id
+               WHERE cf.folder_id = ?2 AND substr(c.path_key, 1, ?1) = ?3)
+             GROUP BY seg_key ORDER BY seg_key",
+        )?;
+        let rows = st.query_map(rusqlite::params![n, folder_id, prefix], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut dirs = Vec::new();
+        let mut direct = 0;
+        for r in rows {
+            let (k, name, c) = r?;
+            match k {
+                None => direct = c,
+                Some(k) => dirs.push(SubDir {
+                    name: name.unwrap_or_else(|| k.clone()),
+                    key: format!("{prefix}{k}"),
+                    clips: c,
+                }),
+            }
+        }
+        Ok((dirs, direct))
     }
 
     /// Library folders.

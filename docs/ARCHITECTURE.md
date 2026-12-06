@@ -195,3 +195,10 @@ Warstwy: `edit-core` (`exact` — czysty plan; `recovery` — rejestr zapisów; 
 * **`mf-mediahelper`** (proces pomocniczy, [ADR 0037](adr/0037-media-helper-process-for-scan-and-remux.md)): skan pliku źródłowego i szybki zapis (remux) poza procesem okna; protokół tekstowy (`editor::helperproto`), klient `editor::isolated`; Job Object kill-on-close, limity linii/czasu, anulowanie, ≤ 2 równolegle, brak cichego powrotu do ścieżki w procesie. Granice zaufania: pomocnik ma uprawnienia użytkownika (nie piaskownica); biblioteki FFmpeg ładowane z zapisywalnego folderu (FFI-R01, L-95).
 * **UI:** `library-app/src/export_ui.rs` (panel eksportu w oknie edytora; podsumowanie, estymacja vs gwarancja, postęp, próba, anulowanie, wynik) — wątek roboczy, UI nie blokuje się.
 * **Środowisko:** `scripts/resource-guard.ps1` (RES-01) chroni kosztowne operacje programistyczne; nie jest częścią aplikacji.
+
+## Task 016 — eksport: możliwości, kolejka, helper (Phase 05-B, lokalnie)
+
+* `Capabilities::builtin()` (dowód) → `resolve(&Environment)` (sonda `probe_environment`: obecność i uruchamianie kodera, wersja FFmpeg) — wspólne dla okna i `mf-edittool` (ADR 0041).
+* `export_core::queue::ExportQueue` — czysty model (statusy, limit 16, jedno aktywne, anulowanie, zamknięcie aplikacji); wykonanie w oknie (`editor_ui`) przez `editor::export` (ADR 0044).
+* `editor::helperguard` + `isolated::Isolation::new_verified` — helper uruchamiany tylko z zestawu artefaktów (ADR 0040); `proc-job` uruchamia z katalogiem roboczym helpera.
+* Graf filtrów eksportu: `interleave → fps=N/D:eof_action=pass` (ścisłe CFR), audio: osobne / `amix`+`alimiter` / `anullsink` (ADR 0042, 0043).

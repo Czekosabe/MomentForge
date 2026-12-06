@@ -242,3 +242,12 @@ REQ-LIB-10…14: **ZREALIZOWANE w zakresie Phase 02-A** (wiele folderów, niedos
 ## Task 015 — pozycje dodane (wymagania właściciela z uzupełnienia; wyłącznie plan, bez implementacji)
 
 Wykrywanie gier i adaptery launcherów (GDI), tryby wyboru źródła (SRC), profile i bezwzględna blacklista (PRF), przełączanie źródeł i tożsamość generacji Instant Replay (SWT), status nagrywania (STS), autostart/zasobnik (TRY), widoki biblioteki: foldery, drzewo, zapisane widoki, kolekcje wirtualne (LIB-24…27), plan testów kosztu (PERF-06). Szczegóły: [REQUIREMENTS §U](REQUIREMENTS.md), [ADR 0039](adr/0039-game-discovery-and-source-selection-plan.md). Z eksportu nie zrealizowano: kolejka eksportów, HEVC/MKV (po weryfikacji), presety (1080p60, 1080p30, 720p30, kompaktowy), kalibracja modelu narzutu na więcej scen, wybór kodera Media Foundation w panelu.
+
+## Task 016 — pozycje
+
+Zrealizowane lokalnie (do przeglądu): presety eksportu, tryby audio, kolejka, tabela możliwości z rozstrzyganiem w czasie działania. **Zaplanowane, nierozpoczęte:** „Library & Editor UX — Practical Desktop Workflow” (po fazie 05, osobne zadanie), smart rendering (ADR 0033), Game Discovery / wybór źródła (REQUIREMENTS §U), nagrywanie, Instant Replay, instalator.
+
+## Task 017-S — pozycje backlogu z konkretnymi kryteriami akceptacji
+- **Pełna obsługa źródeł VFR i HEVC w eksporcie (L-110/L-115):** kryteria w KNOWN_ISSUES L-115 (≥ 5 niezależnych materiałów VFR, zgodność numerów i czasów obrazów, audio ≤ 30 ms, pełne dekodowanie = plan; HEVC: próbki NVDEC/programowe, B-klatki piramidalne, 10 bit/HDR odrzucane do czasu dowodu). Do tego czasu niezweryfikowane warianty są odrzucane przed kodowaniem.
+- **Zapis szybki z otwartym GOP (L-114):** kryterium: cięcie na klatce kluczowej odzyskiwania z pominięciem obrazów wiodących (lub przejście na zapis dokładny z jawną zgodą) tak, by obrazy zdekodowane = pakiety dla `film_opengop.mp4` bez komunikatów dekodera.
+- **Zapis z poziomu pytania o niezapisane zmiany (L-116):** dopiero razem z modelem projektów/autosave (poza zakresem).

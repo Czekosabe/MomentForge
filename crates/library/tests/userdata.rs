@@ -300,7 +300,10 @@ fn a_version_1_database_migrates_keeping_user_data_and_upgrades_identities_at_th
     common::seed_v1_database(&db, &root, 3, &[0], &[(1, "Skyforge")]);
 
     let mut lib = Library::open(&db).expect("migrate");
-    assert_eq!(lib.schema_version().expect("v"), 2);
+    assert_eq!(
+        lib.schema_version().expect("v"),
+        library::db::MIGRATIONS.last().map_or(0, |m| m.version)
+    );
     // right after the migration: placeholder identities, user data copied, nothing orphaned
     assert_eq!(user_data_rows(&db), 2);
     assert_eq!(lib.orphaned_user_data_count().expect("orphans"), 0);
@@ -402,7 +405,10 @@ fn an_interrupted_migration_leaves_the_old_database_intact_and_the_next_open_com
     assert_eq!(still, 3);
     drop(raw);
     let lib = Library::open(&db).expect("migration completes on the next open");
-    assert_eq!(lib.schema_version().expect("v"), 2);
+    assert_eq!(
+        lib.schema_version().expect("v"),
+        library::db::MIGRATIONS.last().map_or(0, |m| m.version)
+    );
     assert_eq!(user_data_rows(&db), 3);
     assert_eq!(lib.clip_count().expect("count"), 4);
     assert!(lib.integrity_check().expect("check").is_ok());

@@ -41,6 +41,8 @@ struct Args {
     ffmpeg_dir: PathBuf,
     input: PathBuf,
     ranges: Vec<(i64, i64)>,
+    /// Ranges given as exact fractions of a second (`--range-exact N/D-N/D`): what the window's own model holds, with no rounding to milliseconds.
+    ranges_exact: Vec<(Time, Time)>,
     policy: SnapPolicy,
     separate: bool,
     exclude: Vec<String>,
@@ -53,6 +55,10 @@ struct Args {
     quality: u8,
     gains: Vec<(String, f32)>,
     cancel_after_ms: Option<u64>,
+    /// xport-verify: an existing file to check against the plan of the request (nothing is written)
+    verify_file: Option<PathBuf>,
+    /// xport: cancel as soon as the validation of the written file starts (OUT-CANCEL-01)
+    cancel_at_validation: bool,
     print_args: bool,
     registry_dir: Option<PathBuf>,
     remove_abandoned: bool,
@@ -63,13 +69,32 @@ struct Args {
 }
 
 fn parse() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+    // `--args-file FILE` is replaced by the lines of FILE (one argument per line; empty lines and lines starting with `#` are skipped): the serialized
+    // request of the window (MF_EXPORT_TRACE_DIR) replays through the same code without clicking
+    let mut expanded: Vec<String> = Vec::new();
+    let mut raw = std::env::args().skip(1);
+    while let Some(t) = raw.next() {
+        if t == "--args-file" {
+            let f = raw.next().ok_or("--args-file needs a file")?;
+            let text = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+            expanded.extend(
+                text.lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_string),
+            );
+        } else {
+            expanded.push(t);
+        }
+    }
+    let mut it = expanded.into_iter();
     let cmd = it.next().ok_or("missing command (scan|plan|save)")?;
     let mut a = Args {
         cmd,
         ffmpeg_dir: PathBuf::new(),
         input: PathBuf::new(),
         ranges: vec![],
+        ranges_exact: vec![],
         policy: SnapPolicy::Cover,
         separate: false,
         exclude: vec![],
@@ -82,6 +107,8 @@ fn parse() -> Result<Args, String> {
         quality: 21,
         gains: vec![],
         cancel_after_ms: None,
+        verify_file: None,
+        cancel_at_validation: false,
         print_args: false,
         registry_dir: None,
         remove_abandoned: false,
@@ -102,6 +129,20 @@ fn parse() -> Result<Args, String> {
                     s.parse().map_err(|_| "bad range start")?,
                     e.parse().map_err(|_| "bad range end")?,
                 ));
+            }
+            "--range-exact" => {
+                let v = val()?;
+                let frac = |s: &str| -> Result<Time, String> {
+                    let (n, d) = s.split_once('/').ok_or("exact time is N/D (seconds)")?;
+                    Time::new(
+                        n.parse().map_err(|_| "bad numerator")?,
+                        d.parse().map_err(|_| "bad denominator")?,
+                    )
+                    .map_err(|e| e.to_string())
+                };
+                // N/D-N/D: the separator is the '-' that follows a '/'-fraction (numerators are not negative)
+                let (s, e) = v.split_once('-').ok_or("range is N/D-N/D")?;
+                a.ranges_exact.push((frac(s)?, frac(e)?));
             }
             "--policy" => {
                 a.policy = match val()?.as_str() {
@@ -133,7 +174,7 @@ fn parse() -> Result<Args, String> {
             "--experimental-capabilities" => a.experimental = true,
             "--container" | "--codec" | "--resolution" | "--fps" | "--mode" | "--profile"
             | "--video-kbps" | "--limit" | "--audio-kbps" | "--audio-kbps-track"
-            | "--max-attempts" => {
+            | "--max-attempts" | "--preset" | "--audio-mode" => {
                 let v = val()?;
                 a.export_opts.push((k.clone(), v));
             }
@@ -147,13 +188,20 @@ fn parse() -> Result<Args, String> {
             "--print-args" => a.print_args = true,
             "--registry-dir" => a.registry_dir = Some(PathBuf::from(val()?)),
             "--remove-abandoned" => a.remove_abandoned = true,
+            "--verify-file" => a.verify_file = Some(PathBuf::from(val()?)),
+            "--cancel-at-validation" => a.cancel_at_validation = true,
             "--cancel-after-ms" => {
                 a.cancel_after_ms = Some(val()?.parse().map_err(|_| "bad --cancel-after-ms")?)
             }
             o => return Err(format!("unknown argument {o}")),
         }
     }
-    if a.cmd != "recover" && (a.ffmpeg_dir.as_os_str().is_empty() || a.input.as_os_str().is_empty())
+    if a.cmd == "caps" {
+        if a.ffmpeg_dir.as_os_str().is_empty() {
+            return Err("--ffmpeg-dir is required".into());
+        }
+    } else if a.cmd != "recover"
+        && (a.ffmpeg_dir.as_os_str().is_empty() || a.input.as_os_str().is_empty())
     {
         return Err("--ffmpeg-dir and --input are required".into());
     }
@@ -283,6 +331,9 @@ fn run(a: &Args) -> Result<(String, bool), String> {
     if a.cmd == "recover" {
         return run_recover(a);
     }
+    if a.cmd == "caps" {
+        return run_caps(a);
+    }
     let t0 = Instant::now();
     let ff = Ffmpeg::load(&FfmpegOptions {
         dir: a.ffmpeg_dir.clone(),
@@ -299,7 +350,7 @@ fn run(a: &Args) -> Result<(String, bool), String> {
             .ok_or("mf-mediahelper.exe was not found next to mf-edittool.exe (pass --in-process only to compare)")?;
         let dir =
             std::fs::canonicalize(&a.ffmpeg_dir).map_err(|e| format!("ffmpeg folder: {e}"))?;
-        Some(Isolation::new(helper, dir))
+        Some(Isolation::new_verified(&helper, dir)?)
     };
     let opened = match &iso {
         Some(i) => open_for_edit_isolated(i, &a.input, &never)?,
@@ -375,6 +426,9 @@ fn run(a: &Args) -> Result<(String, bool), String> {
         doc.add(Time::from_millis(*s), Time::from_millis(*e))
             .map_err(|e| format!("range refused: {e}"))?;
     }
+    for (s, e) in &a.ranges_exact {
+        doc.add(*s, *e).map_err(|e| format!("range refused: {e}"))?;
+    }
     for t in &a.exclude {
         doc.set_include_in_output(t, false)
             .map_err(|e| e.to_string())?;
@@ -391,7 +445,7 @@ fn run(a: &Args) -> Result<(String, bool), String> {
     if a.cmd == "exact-plan" || a.cmd == "exact-save" {
         return run_exact(a, &ff, &opened, &doc, t_load, t_scan);
     }
-    if a.cmd == "export-plan" || a.cmd == "export" {
+    if a.cmd == "export-plan" || a.cmd == "export" || a.cmd == "export-verify" {
         return run_export(a, &ff, &opened, &doc, t_load, t_scan);
     }
     let plan = match plan_fast_save(&doc, &prep.facts, a.policy) {
@@ -752,6 +806,30 @@ fn parse_export(a: &Args) -> Result<ExportRequest, String> {
             .find(|(kk, _)| kk == k)
             .map(|(_, v)| v.as_str())
     };
+    // a preset only FILLS the request (like the buttons of the panel); every other option below still overrides it
+    if let Some(v) = get("--preset") {
+        r = match v {
+            "preferred" => export_core::request::Preset::PreferredQuality,
+            "compact" => export_core::request::Preset::CompactFile,
+            "1080p60" => export_core::request::Preset::Hd1080p60,
+            "1080p30" => export_core::request::Preset::Hd1080p30,
+            "720p30" => export_core::request::Preset::Hd720p30,
+            o => {
+                return Err(format!(
+                    "unknown preset '{o}' (preferred|compact|1080p60|1080p30|720p30)"
+                ));
+            }
+        }
+        .request();
+    }
+    if let Some(v) = get("--audio-mode") {
+        r.audio_mode = match v {
+            "separate" => export_core::request::AudioMode::Separate,
+            "mix" => export_core::request::AudioMode::Mix,
+            "none" => export_core::request::AudioMode::None,
+            o => return Err(format!("unknown audio mode '{o}' (separate|mix|none)")),
+        };
+    }
     if let Some(v) = get("--container") {
         r.container = match v {
             "mp4" => Container::Mp4,
@@ -794,7 +872,9 @@ fn parse_export(a: &Args) -> Result<ExportRequest, String> {
         "compact" => QualityProfile::Compact,
         o => return Err(format!("unknown profile '{o}'")),
     };
-    r.quality = match get("--mode").unwrap_or("quality") {
+    let explicit_quality =
+        get("--mode").is_some() || get("--profile").is_some() || get("--preset").is_none();
+    let quality = match get("--mode").unwrap_or("quality") {
         "quality" => QualityMode::Preferred(profile),
         "bitrate" => QualityMode::TargetBitrate {
             video_kbps: get("--video-kbps")
@@ -810,6 +890,9 @@ fn parse_export(a: &Args) -> Result<ExportRequest, String> {
         ),
         o => return Err(format!("unknown mode '{o}' (quality|bitrate|size)")),
     };
+    if explicit_quality {
+        r.quality = quality;
+    }
     if let Some(v) = get("--audio-kbps") {
         r.audio_kbps = v.parse().map_err(|_| "bad --audio-kbps")?;
     }
@@ -856,14 +939,7 @@ fn run_export(
     let never = || false;
     let streams = editor::export::probe_streams(&tools, &a.input, &never)?;
     let source = editor::export::source_for_export(prep, &streams)?;
-    let files: Vec<FileInput> = plan
-        .files
-        .iter()
-        .map(|f| FileInput {
-            index: f.index,
-            duration_us: (f.duration.as_secs_f64() * 1_000_000.0).round().max(0.0) as u64,
-        })
-        .collect();
+    let files: Vec<FileInput> = editor::export::file_inputs(&plan);
     let tracks: Vec<TrackInput> = plan
         .tracks
         .iter()
@@ -877,11 +953,14 @@ fn run_export(
             gain: t.gain,
         })
         .collect();
+    // the table as it holds on THIS computer (Task 016): withdrawn entries for encoders that are missing or do not start here
+    let env = editor::export::probe_environment(&tools);
+    let resolved = export_core::caps::Capabilities::builtin().resolve(&env);
     // `--experimental-capabilities` is for the scenario that verifies a capability; the result is labelled as an experiment in the JSON
     let caps = if a.experimental {
-        export_core::caps::Capabilities::builtin().into_experimental()
+        resolved.into_experimental()
     } else {
-        export_core::caps::Capabilities::builtin()
+        resolved
     };
     let ex = match export_core::plan::build(
         &req,
@@ -929,8 +1008,38 @@ fn run_export(
             )
         })
         .collect();
+    // what the exact plan decided per segment (exact fractions): frames, first/last frame, the picture span and the requested range
+    let seg_rows: Vec<String> = plan
+        .files
+        .iter()
+        .flat_map(|f| {
+            f.segments.iter().map(move |s| {
+                format!(
+                    "{{\"file\":{},\"frames\":{},\"first_rank\":{},\"first_pts\":{},\"last_rank\":{},\"last_pts\":{},\"requested\":[{},{}],\"span\":[{},{}],\"out_start\":{}}}",
+                    f.index,
+                    s.frames,
+                    s.first_frame.rank,
+                    s.first_frame.pts,
+                    s.last_frame.rank,
+                    s.last_frame.pts,
+                    ms(s.requested.start()),
+                    ms(s.requested.end()),
+                    ms(s.start),
+                    ms(s.end),
+                    ms(s.out_start)
+                )
+            })
+        })
+        .collect();
+    let segment_frames: usize = plan
+        .files
+        .iter()
+        .flat_map(|f| f.segments.iter())
+        .map(|s| s.frames)
+        .sum();
     let plan_part = format!(
-        "\"summary\":[{}],\"plan_files\":[{}],\"geometry\":{{\"width\":{},\"height\":{},\"scaled\":{}}},\"encoder\":{},\"experimental\":{}",
+        "\"segment_frames_total\":{segment_frames},\"segments\":[{}],\"summary\":[{}],\"plan_files\":[{}],\"geometry\":{{\"width\":{},\"height\":{},\"scaled\":{}}},\"encoder\":{},\"experimental\":{}",
+        seg_rows.join(","),
         rows.join(","),
         per_file.join(","),
         ex.geometry.width,
@@ -941,6 +1050,51 @@ fn run_export(
     );
     if a.cmd == "export-plan" {
         return Ok((format!("{{\"command\":\"export-plan\",{plan_part}}}"), true));
+    }
+    if a.cmd == "export-verify" {
+        // the production check (decoded pictures, streams, durations, size) applied to an EXISTING file, against the plan of this request; nothing is written
+        let file = a.verify_file.as_ref().ok_or("--verify-file is required")?;
+        let cancel = CancelToken::new();
+        if let Some(ms_) = a.cancel_after_ms {
+            let c = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms_));
+                c.cancel();
+            });
+        }
+        let t3 = Instant::now();
+        let res = editor::export::verify_export_output(
+            ff,
+            &tools,
+            file,
+            prep,
+            &plan,
+            &plan.files[0],
+            &ex,
+            &|| cancel.is_cancelled(),
+            &mut |_| {},
+        );
+        let secs = t3.elapsed().as_secs_f64();
+        let (ok, err, c) = match &res {
+            Ok(c) => (
+                true,
+                "null".to_string(),
+                format!(
+                    "{{\"bytes\":{},\"frames\":{},\"video_duration_ms\":{}}}",
+                    c.bytes,
+                    c.video_frames,
+                    ms(c.video_duration)
+                ),
+            ),
+            Err(e) => (false, esc(e), "null".to_string()),
+        };
+        return Ok((
+            format!(
+                "{{\"command\":\"export-verify\",\"ok\":{ok},\"error\":{err},\"check\":{c},\"planned_frames\":{},\"verify_seconds\":{secs:.2}}}",
+                ex.files[0].video_frames
+            ),
+            ok,
+        ));
     }
     let out_dir = a
         .out_dir
@@ -987,7 +1141,13 @@ fn run_export(
         None,
         &cancel,
         registry.as_ref().map(|r| (r, owner)),
-        &mut |_| {},
+        &mut |st| {
+            if a.cancel_at_validation
+                && matches!(st, editor::export::ExportStatus::Validating { .. })
+            {
+                cancel.cancel();
+            }
+        },
         &mut |_| {},
     )?;
     let t_save = t2.elapsed();
@@ -1046,6 +1206,71 @@ fn run_export(
             t_save.as_secs_f64() * 1e3
         ),
         ok,
+    ))
+}
+
+/// `caps`: what the verified FFmpeg set and this computer offer, and the capability table that follows (EXP-CAP-01). Needs only `--ffmpeg-dir`.
+fn run_caps(a: &Args) -> Result<(String, bool), String> {
+    use export_core::caps::{Capabilities, Verification};
+    use export_core::request::{AudioCodec, Container, VideoCodec};
+    let tools = HelperTools::verify(&a.ffmpeg_dir)?;
+    let t = Instant::now();
+    let env = editor::export::probe_environment(&tools);
+    let secs = t.elapsed().as_secs_f64();
+    let caps = Capabilities::builtin().resolve(&env);
+    let v = |x: Verification| match x {
+        Verification::Verified(e) => format!("{{\"state\":\"verified\",\"evidence\":{}}}", esc(e)),
+        Verification::NotVerified => "{\"state\":\"not_verified\"}".to_string(),
+        Verification::Unsupported(w) => format!("{{\"state\":\"unsupported\",\"why\":{}}}", esc(w)),
+    };
+    let quote = |l: &[String]| l.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",");
+    let encs: Vec<String> = caps
+        .encoders
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"encoder\":{},\"codec\":{},\"quality\":{},\"bitrate\":{},\"max_size\":{},\"hardware\":{}}}",
+                esc(e.id.ffmpeg_name()),
+                esc(e.codec.label()),
+                v(e.quality),
+                v(e.bitrate),
+                v(e.max_size),
+                v(e.hardware)
+            )
+        })
+        .collect();
+    let mut pairs = Vec::new();
+    for c in [Container::Mp4, Container::Matroska, Container::WebM] {
+        for vc in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+            for ac in [AudioCodec::Aac, AudioCodec::Opus] {
+                pairs.push(format!(
+                    "{{\"container\":{},\"video\":{},\"audio\":{},\"verdict\":{}}}",
+                    esc(c.label()),
+                    esc(vc.label()),
+                    esc(&format!("{ac:?}")),
+                    v(caps.container_allows(c, vc, ac))
+                ));
+            }
+        }
+    }
+    Ok((
+        format!(
+            "{{\"command\":\"caps\",\"ffmpeg_version\":{},\"evidence_build_ok\":{},\"encoders_present_known\":[{}],\"encoders_working\":[{}],\"probe_seconds\":{:.2},\"encoders\":[{}],\"container_pairs\":[{}]}}",
+            esc(&env.ffmpeg_version),
+            caps.evidence_build_ok,
+            quote(
+                &env.encoders_present
+                    .iter()
+                    .filter(|n| ["h264_nvenc", "hevc_nvenc", "h264_mf"].contains(&n.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            ),
+            quote(&env.encoders_working),
+            secs,
+            encs.join(","),
+            pairs.join(",")
+        ),
+        true,
     ))
 }
 

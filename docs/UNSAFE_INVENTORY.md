@@ -130,3 +130,7 @@ Nowy crate `crates/proc-job` (`#![allow(unsafe_code)]` na poziomie modułu; cał
 ## Task 015
 
 Brak nowego `unsafe` i nowego FFI: `export-core` ma `forbid(unsafe_code)`; `editor::{export,helperproto,isolated}` i `mf-mediahelper` korzystają z istniejących, już zinwentaryzowanych modułów (`player-ffmpeg`, `proc-job`). Zmiana architektoniczna: skan i szybki zapis wykonują się w procesie pomocniczym ([ADR 0037](adr/0037-media-helper-process-for-scan-and-remux.md)); ryzyko resztkowe FFI-R01: [KNOWN_ISSUES L-95](KNOWN_ISSUES.md).
+
+## Task 016
+
+Brak nowych miejsc `unsafe`/FFI. `editor::helperguard` korzysta wyłącznie z bezpiecznego API (`player_ffmpeg::ffi::verify_pinned` — otwarcie z `FILE_SHARE_READ` przez `OpenOptionsExt::share_mode` — oraz `symlink_metadata`); `forbid(unsafe_code)` w `crates/editor` bez zmian (Q-11 PASS).

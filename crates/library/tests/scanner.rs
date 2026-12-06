@@ -313,13 +313,13 @@ fn overlapping_folders_index_each_file_once() {
     let q = Reader::open(&db).expect("reader");
     let in_inner = q
         .count(&ClipQuery {
-            folder_id: Some(inner.id),
+            scope: library::query::FolderScope::single(inner.id),
             ..ClipQuery::default()
         })
         .expect("count");
     let in_outer = q
         .count(&ClipQuery {
-            folder_id: Some(outer.id),
+            scope: library::query::FolderScope::single(outer.id),
             ..ClipQuery::default()
         })
         .expect("count");

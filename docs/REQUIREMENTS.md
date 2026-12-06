@@ -356,3 +356,8 @@ Stan realizacji wymagań edytora (checkpoint rozwojowy, materiał syntetyczny, s
 | ID | Typ | Wymaganie | Pri | Faza | Status |
 |---|---|---|---|---|---|
 | REQ-OPS-01 | [W] | Przed kosztownymi operacjami (kompilacje, pełne bramki, pomiary) sprawdzana jest dostępna pamięć/commit/dysk wg kryteriów zarejestrowanych z góry; kosztowne operacje wykonywane sekwencyjnie; własne operacje zatrzymywane kontrolowanie przy presji pamięci (tylko własny proces po PID + czasie utworzenia); brak zamykania gier i procesów użytkownika, brak zmian pagefile i globalnej konfiguracji; brak automatycznych powtórzeń | MUST | 05-A | **WYKONANE (RES-01: `scripts/resource-guard.ps1`, 12/12 PASS)** |
+
+## V. Task 016 (2026-12-05): status wymagań eksportu i kontrola unikalności identyfikatorów
+
+* REQ-EXP-02/03/04/05/07 — zrealizowane lokalnie dla MP4/MKV × H.264/HEVC + AAC (PHASE_05_B §12); AV1/WebM/Opus, Main10/HDR — niezweryfikowane (nie twierdzimy wsparcia). Wymagania §U (Game Discovery, źródła, profile, widoki) **bez zmian i nierozpoczęte**.
+* Kontrola unikalności: identyfikatory REQ-LIB-24…27 występują jednokrotnie (sprawdzono `grep` po całym pliku; brak duplikatów).

@@ -22,6 +22,9 @@ if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "BLOCKED: $Exe missing (car
 # since Task 015 the scan and the fast save run in the helper process, which must sit next to the window program (no silent fall-back)
 $helperExe = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path) 'mf-mediahelper.exe'
 if (-not (Test-Path -LiteralPath $helperExe)) { Write-Host "BLOCKED: $helperExe missing (cargo build --release -p editor -p library-app)"; exit 2 }
+# since Task 016 the helper is started only as part of a verified artifact set (mf-artifacts.txt next to it): written here for the build that is going to run
+& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'write-artifact-manifest.ps1') -Dir (Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path) | Out-Host
+if ($LASTEXITCODE -ne 0) { Write-Host 'BLOCKED: the artifact manifest could not be written'; exit 2 }
 if (-not (Test-Path -LiteralPath (Join-Path $media 'film5min.mp4'))) { Write-Host 'BLOCKED: synthetic corpus missing (scripts/make-task013-media.ps1)'; exit 2 }
 $dll = Get-ChildItem -LiteralPath (Join-Path $repo 'tools/ffmpeg-lgpl') -Recurse -Filter avcodec-62.dll -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $dll) { Write-Host 'BLOCKED: tools/ffmpeg-lgpl not found'; exit 2 }

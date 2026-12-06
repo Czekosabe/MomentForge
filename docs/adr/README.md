@@ -52,3 +52,12 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0037](0037-media-helper-process-for-scan-and-remux.md) | Proces pomocniczy mediów: skan źródła i zapis szybki poza procesem okna (D-082; zmienia D-076) | **Rekomendowany** (Task 015, do przeglądu) |
 | [0038](0038-resource-guard-res01.md) | Strażnik zasobów RES-01 dla kosztownych operacji (D-083) | **Rekomendowany** (Task 015, do przeglądu) |
 | [0039](0039-game-discovery-and-source-selection-plan.md) | Wykrywanie gier, wybór źródła, profile i widoki biblioteki — wyłącznie plan (D-084) | **Proponowany** — nie zaimplementowany |
+| [0040](0040-helper-artifact-sets-and-verified-launch.md) | Zestawy artefaktów i zweryfikowane uruchomienie `mf-mediahelper` (D-085; część L-95) | **Rekomendowany** (Task 016, do przeglądu) |
+| [0041](0041-runtime-capability-resolution.md) | Rozstrzyganie tabeli możliwości w czasie działania (D-086; rozszerza 0036) | **Rekomendowany** (Task 016, do przeglądu) |
+| [0042](0042-constant-rate-labelling-after-interleave.md) | Etykieta stałej częstotliwości po `interleave` (L-92, D-087) | **Rekomendowany** (Task 016, do przeglądu) |
+| [0043](0043-audio-modes-and-mix-limiter.md) | Tryby audio eksportu i limiter miksu (D-088) | **Rekomendowany** (Task 016, do przeglądu) |
+| [0044](0044-bounded-export-queue.md) | Ograniczona lokalna kolejka eksportu (D-089) | **Rekomendowany** (Task 016, do przeglądu) |
+| [0045](0045-folder-scope-and-saved-views.md) | Zakres folderów i zapisane widoki biblioteki (D-090) | **Rekomendowany** (Task 017, stan roboczy) |
+| [0046](0046-doc07-commit-delta.md) | Dwufazowe sprawdzanie liczby commitów DOC-07 (D-091) | **Rekomendowany** (Task 017, poprawka bramki) |
+| [0047](0047-picture-count-and-mp4-without-edit-list.md) | Liczba obrazów wyniku eksportu i MP4 bez listy edycji (D-092, D-093) | **Rekomendowany** (Task 017-R) |
+| [0048](0048-output-integrity-validation.md) | Integralność pliku wynikowego: przepisanie MP4 i walidacja przez dekodowanie (D-094, D-095, D-096) | **Rekomendowany** (Task 017-S) |

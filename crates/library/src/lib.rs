@@ -10,6 +10,7 @@ pub mod scanner;
 pub mod service;
 pub mod synth;
 pub mod thumbs;
+pub mod views;
 
 pub use db::{ClipState, FolderInfo, FolderState, Library, LibraryError, Migration, Result};
 pub use query::{ClipQuery, ClipRow, GameFilter, Reader, SortKey};

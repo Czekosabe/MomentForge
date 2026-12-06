@@ -3,7 +3,12 @@
 //! The table below is an evidence table, not a wish list: an entry is [`Verification::Verified`] only with the id of the scenario that demonstrated
 //! it on this build (the id is part of the entry and is shown in the reports). A combination that exists in the model but was not demonstrated is
 //! [`Verification::NotVerified`] and is refused as "not available yet", never offered because its name appears in a menu. A request that the table
-//! forbids by construction (WebM with H.264, MP4 with AV1 in this build) is [`Verification::Unsupported`] with the reason.
+//! forbids by construction (WebM with H.264) is [`Verification::Unsupported`] with the reason. AV1 and Opus are NOT "unsupported by the build" (the pinned
+//! FFmpeg contains libraries for them): they are [`Verification::NotVerified`], because no scenario of this project demonstrated them.
+//!
+//! Evidence is bound to a BUILD and a MACHINE (Task 016): [`Capabilities::resolve`] takes what the computer really offers ([`Environment`]: the FFmpeg
+//! version, the encoders that exist, the encoders that really start here) and withdraws every entry that does not hold on this machine. The table says what
+//! was demonstrated on the evidence machine; it is not a promise about every GPU, and the size limit never depends on it (the file is measured).
 
 use std::fmt;
 
@@ -90,6 +95,8 @@ impl EncoderCap {
 pub struct Capabilities {
     /// Encoders in order of preference for `Auto`.
     pub encoders: Vec<EncoderCap>,
+    /// False when the FFmpeg build in use is not the one the evidence was gathered with ([`EVIDENCE_FFMPEG_PREFIX`]): then no container pair is verified.
+    pub evidence_build_ok: bool,
     /// MEASUREMENT ONLY (`mf-edittool --experimental-capabilities`): entries that are not verified are treated as verified so that the scenario that is meant
     /// to verify them can run. The product never sets it; every result produced this way is labelled as an experiment.
     pub experimental: bool,
@@ -101,13 +108,14 @@ impl Capabilities {
     pub fn builtin() -> Self {
         Capabilities {
             experimental: false,
+            evidence_build_ok: true,
             encoders: vec![
                 EncoderCap {
                     id: EncoderId::H264Nvenc,
                     codec: VideoCodec::H264,
                     quality: Verification::Verified("EDIT-15..20 (Task 014)"),
-                    bitrate: Verification::NotVerified,
-                    max_size: Verification::NotVerified,
+                    bitrate: Verification::Verified("EXP-CAP-01 (Task 016, normal path)"),
+                    max_size: Verification::Verified("EXP-CAP-01 (Task 016, normal path)"),
                     min_size: (146, 146),
                     max_size_px: (4096, 4096),
                     hardware: Verification::Verified(
@@ -127,9 +135,9 @@ impl Capabilities {
                 EncoderCap {
                     id: EncoderId::HevcNvenc,
                     codec: VideoCodec::Hevc,
-                    quality: Verification::NotVerified,
-                    bitrate: Verification::NotVerified,
-                    max_size: Verification::NotVerified,
+                    quality: Verification::Verified("EXP-FMT-01 (Task 016, normal path)"),
+                    bitrate: Verification::Verified("EXP-FMT-01 (Task 016, normal path)"),
+                    max_size: Verification::Verified("EXP-FMT-01 (Task 016, normal path)"),
                     min_size: (144, 144),
                     max_size_px: (8192, 8192),
                     hardware: Verification::NotVerified,
@@ -158,7 +166,10 @@ impl Capabilities {
     /// Whether the muxer can hold this pair, and whether that was demonstrated.
     #[must_use]
     pub fn container_allows(&self, c: Container, v: VideoCodec, a: AudioCodec) -> Verification {
-        let r = self.container_allows_verified(c, v, a);
+        let mut r = self.container_allows_verified(c, v, a);
+        if !self.evidence_build_ok && matches!(r, Verification::Verified(_)) {
+            r = Verification::NotVerified;
+        }
         if self.experimental && r == Verification::NotVerified {
             return Verification::Verified("EXPERIMENT (not verified)");
         }
@@ -179,13 +190,79 @@ impl Capabilities {
                 Container::Mp4 | Container::Matroska,
                 VideoCodec::H264 | VideoCodec::Hevc,
                 AudioCodec::Aac,
-            ) => Verification::NotVerified,
-            (Container::WebM, _, _) => Verification::Unsupported(
-                "WebM needs VP8/VP9/AV1 video and Vorbis/Opus audio; this build has no such encoder",
+            ) => Verification::Verified("EXP-FMT-01 (Task 016, normal path)"),
+            (Container::WebM, VideoCodec::H264 | VideoCodec::Hevc, _)
+            | (Container::WebM, _, AudioCodec::Aac) => Verification::Unsupported(
+                "WebM holds only VP8/VP9/AV1 video and Vorbis/Opus audio, not H.264/HEVC or AAC",
             ),
-            (_, VideoCodec::Av1, _) => Verification::Unsupported("this build has no AV1 encoder"),
-            (_, _, AudioCodec::Opus) => Verification::Unsupported("this build has no Opus encoder"),
+            // not "impossible in this build": the pinned FFmpeg contains libraries for them, but no scenario of this project demonstrated them
+            (Container::WebM, _, _) | (_, VideoCodec::Av1, _) | (_, _, AudioCodec::Opus) => {
+                Verification::NotVerified
+            }
         }
+    }
+}
+
+/// FFmpeg version the evidence of [`Capabilities::builtin`] was gathered with (the pinned LGPL build).
+pub const EVIDENCE_FFMPEG_PREFIX: &str = "n8.1.3";
+
+/// What this computer and the FFmpeg build really offer (read by the editor; plain data so that this crate needs no media code).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Environment {
+    /// Version token of `ffmpeg -version` (`n8.1.3-1018-g945159fc5b-20261130`).
+    pub ffmpeg_version: String,
+    /// Encoder names present in the build (`h264_nvenc` ...).
+    pub encoders_present: Vec<String>,
+    /// Encoders that really started on this computer (a 0.1 s test encode succeeded).
+    pub encoders_working: Vec<String>,
+}
+
+impl Capabilities {
+    /// The table as it holds on THIS computer: an encoder that is not in the build, or does not start here, loses every entry; a different FFmpeg build than
+    /// the one the evidence was gathered with turns every verified entry back into "not verified".
+    #[must_use]
+    pub fn resolve(mut self, env: &Environment) -> Self {
+        let same_build = env.ffmpeg_version.starts_with(EVIDENCE_FFMPEG_PREFIX);
+        self.evidence_build_ok = same_build;
+        for e in &mut self.encoders {
+            let name = e.id.ffmpeg_name();
+            let down = |v: &mut Verification, to: Verification| *v = to;
+            if !env.encoders_present.iter().any(|n| n == name) {
+                let gone = Verification::Unsupported("tego kodera nie ma w używanej wersji FFmpeg");
+                for v in [
+                    &mut e.quality,
+                    &mut e.bitrate,
+                    &mut e.max_size,
+                    &mut e.hardware,
+                ] {
+                    down(v, gone);
+                }
+            } else if !env.encoders_working.iter().any(|n| n == name) {
+                let gone = Verification::Unsupported(
+                    "koder nie uruchamia się na tym komputerze (brak odpowiedniego sprzętu lub sterownika)",
+                );
+                for v in [
+                    &mut e.quality,
+                    &mut e.bitrate,
+                    &mut e.max_size,
+                    &mut e.hardware,
+                ] {
+                    down(v, gone);
+                }
+            } else if !same_build {
+                for v in [
+                    &mut e.quality,
+                    &mut e.bitrate,
+                    &mut e.max_size,
+                    &mut e.hardware,
+                ] {
+                    if matches!(v, Verification::Verified(_)) {
+                        down(v, Verification::NotVerified);
+                    }
+                }
+            }
+        }
+        self
     }
 }
 
@@ -455,6 +532,67 @@ mod tests {
         c
     }
 
+    fn env(version: &str, present: &[&str], working: &[&str]) -> Environment {
+        Environment {
+            ffmpeg_version: version.into(),
+            encoders_present: present.iter().map(|s| (*s).into()).collect(),
+            encoders_working: working.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn resolve_keeps_the_evidence_on_the_evidence_build_with_working_encoders() {
+        let all = ["h264_nvenc", "hevc_nvenc", "h264_mf"];
+        let c = Capabilities::builtin().resolve(&env("n8.1.3-1018-gabc", &all, &all));
+        assert!(c.evidence_build_ok);
+        let r = ExportRequest {
+            container: Container::Matroska,
+            video_codec: VideoCodec::Hevc,
+            ..ExportRequest::default()
+        };
+        assert_eq!(
+            validate(&r, &src(), &c).map(|v| v.encoder.id),
+            Ok(EncoderId::HevcNvenc)
+        );
+    }
+
+    #[test]
+    fn resolve_withdraws_an_encoder_that_is_missing_or_does_not_start_here() {
+        let hevc = ExportRequest {
+            video_codec: VideoCodec::Hevc,
+            ..ExportRequest::default()
+        };
+        // present in the build but does not start on this computer (no suitable hardware or driver)
+        let c = Capabilities::builtin().resolve(&env(
+            "n8.1.3",
+            &["h264_nvenc", "hevc_nvenc"],
+            &["h264_nvenc"],
+        ));
+        assert!(validate(&hevc, &src(), &c).is_err());
+        assert!(validate(&ExportRequest::default(), &src(), &c).is_ok());
+        // absent from the build
+        let c = Capabilities::builtin().resolve(&env("n8.1.3", &["h264_nvenc"], &["h264_nvenc"]));
+        assert!(validate(&hevc, &src(), &c).is_err());
+        // nothing starts: even the default request is refused (no encoder), never offered
+        let c = Capabilities::builtin().resolve(&env("n8.1.3", &[], &[]));
+        assert!(validate(&ExportRequest::default(), &src(), &c).is_err());
+    }
+
+    #[test]
+    fn another_ffmpeg_build_turns_every_verified_entry_back_into_not_verified() {
+        let all = ["h264_nvenc", "hevc_nvenc", "h264_mf"];
+        let c = Capabilities::builtin().resolve(&env("n9.0.0", &all, &all));
+        assert!(!c.evidence_build_ok);
+        assert!(
+            !c.container_allows(Container::Mp4, VideoCodec::H264, AudioCodec::Aac)
+                .is_verified()
+        );
+        assert!(validate(&ExportRequest::default(), &src(), &c).is_err());
+        // an empty probe (the program could not be asked) is not the evidence build either
+        let c = Capabilities::builtin().resolve(&Environment::default());
+        assert!(validate(&ExportRequest::default(), &src(), &c).is_err());
+    }
+
     #[test]
     fn the_default_request_is_valid_with_the_builtin_table() {
         let r = validate(&ExportRequest::default(), &src(), &Capabilities::builtin());
@@ -491,13 +629,20 @@ mod tests {
 
     #[test]
     fn an_unverified_combination_is_refused_not_offered() {
+        // AV1 and Opus are "not verified" (the pinned build has libraries for them, no scenario demonstrated them) - not "impossible in this build"
         for r in [
             ExportRequest {
-                container: Container::Matroska,
+                video_codec: VideoCodec::Av1,
                 ..ExportRequest::default()
             },
             ExportRequest {
-                video_codec: VideoCodec::Hevc,
+                audio_codec: AudioCodec::Opus,
+                ..ExportRequest::default()
+            },
+            ExportRequest {
+                container: Container::WebM,
+                video_codec: VideoCodec::Av1,
+                audio_codec: AudioCodec::Opus,
                 ..ExportRequest::default()
             },
         ] {
@@ -512,6 +657,10 @@ mod tests {
     #[test]
     fn size_limit_and_bitrate_modes_are_refused_while_the_encoder_has_no_verified_control() {
         let limit = ByteLimit::from_bytes(25_000_000).unwrap();
+        // the builtin table holds the evidence of Task 016 for NVENC; a table WITHOUT it (another build / encoder) refuses both modes
+        let mut without = Capabilities::builtin();
+        without.encoders[0].bitrate = Verification::NotVerified;
+        without.encoders[0].max_size = Verification::NotVerified;
         for q in [
             QualityMode::MaxSize(limit),
             QualityMode::TargetBitrate { video_kbps: 4000 },
@@ -520,11 +669,12 @@ mod tests {
                 quality: q,
                 ..ExportRequest::default()
             };
+            assert!(validate(&r, &src(), &without).is_err(), "{q:?}");
+            assert!(validate(&r, &src(), &all_verified()).is_ok(), "{q:?}");
             assert!(
-                validate(&r, &src(), &Capabilities::builtin()).is_err(),
+                validate(&r, &src(), &Capabilities::builtin()).is_ok(),
                 "{q:?}"
             );
-            assert!(validate(&r, &src(), &all_verified()).is_ok(), "{q:?}");
         }
     }
 

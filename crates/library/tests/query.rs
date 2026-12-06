@@ -77,6 +77,8 @@ fn every_sort_is_total_stable_and_pages_tile_exactly() {
                     SortKey::Size => (Some(x.size_bytes), String::new(), x.id),
                     SortKey::Duration => (x.duration_ms, String::new(), x.id),
                     SortKey::Name => (None, x.file_name.to_lowercase(), x.id),
+                    // the keys added in Task 017 are checked for tiling above and in tests/views.rs; their value order is SQL's
+                    _ => (None, String::new(), x.id),
                 }
             };
             for w in rows.windows(2) {
@@ -110,7 +112,7 @@ fn filters_combine_and_agree_with_a_brute_force_check() {
     let named = games.iter().find_map(|g| g.0.clone()).expect("a game");
     let mid_date = everything[1500].sort_date_ms;
     let q = ClipQuery {
-        folder_id: Some(folders[2].id),
+        scope: library::query::FolderScope::single(folders[2].id),
         game: GameFilter::Named(named.clone()),
         min_size: Some(500_000_000),
         max_size: Some(1_500_000_000),

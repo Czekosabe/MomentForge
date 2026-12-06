@@ -66,6 +66,9 @@ pub struct Isolation {
     pub scan_timeout: Duration,
     /// Wall-clock limit of one stream-copy write.
     pub remux_timeout: Duration,
+    /// The helper as identified and held by [`crate::helperguard::verify_helper`] (FFI-R02). `None` only for [`Isolation::new`] (tests and comparisons):
+    /// the program and the library always use [`Isolation::new_verified`].
+    verified: Option<std::sync::Arc<crate::helperguard::VerifiedHelper>>,
 }
 
 /// The helper next to the running executable, if it exists.
@@ -92,7 +95,7 @@ fn describe_end(end: HelperEnd, tail: &str) -> String {
 }
 
 impl Isolation {
-    /// A helper setup with the default limits (scan 5 minutes, write 2 hours).
+    /// A helper setup with the default limits (scan 5 minutes, write 2 hours) and NO identity check of the helper (tests of the protocol only).
     #[must_use]
     pub fn new(helper: PathBuf, ffmpeg_dir: PathBuf) -> Self {
         Isolation {
@@ -100,7 +103,31 @@ impl Isolation {
             ffmpeg_dir,
             scan_timeout: Duration::from_secs(300),
             remux_timeout: Duration::from_secs(2 * 3600),
+            verified: None,
         }
+    }
+
+    /// The setup used by the program: the helper is identified against the manifest of its artifact set and held unchanged while this value lives (FFI-R02);
+    /// it runs from its own folder. A helper that is not part of a verified artifact set is an error the caller sees (no fall-back).
+    pub fn new_verified(helper: &Path, ffmpeg_dir: PathBuf) -> Result<Self, String> {
+        let v = crate::helperguard::verify_helper(helper)?;
+        let mut s = Isolation::new(v.path.clone(), ffmpeg_dir);
+        s.verified = Some(std::sync::Arc::new(v));
+        Ok(s)
+    }
+
+    /// The identity of the helper this setup runs, when it was verified: `(artifact set, SHA-256)`.
+    #[must_use]
+    pub fn identity(&self) -> Option<(&str, &str)> {
+        self.verified
+            .as_ref()
+            .map(|v| (v.artifact_set.as_str(), v.sha256.as_str()))
+    }
+
+    fn spec(&self, args: Vec<std::ffi::OsString>) -> HelperSpec {
+        let mut spec = HelperSpec::new(&self.helper, args);
+        spec.cwd = self.verified.as_ref().map(|v| v.dir.clone());
+        spec
     }
 
     /// Scans `input` in the helper.
@@ -120,7 +147,7 @@ impl Isolation {
             "--max-packets".into(),
             max_packets.to_string().into(),
         ];
-        let mut spec = HelperSpec::new(&self.helper, args);
+        let mut spec = self.spec(args);
         spec.max_line_bytes = 256 * 1024;
         spec.max_stdout_bytes = MAX_SCAN_OUTPUT_BYTES;
         spec.timeout = Some(self.scan_timeout);
@@ -180,7 +207,7 @@ impl Isolation {
                 "--job".into(),
                 file.as_os_str().to_os_string(),
             ];
-            let mut spec = HelperSpec::new(&self.helper, args);
+            let mut spec = self.spec(args);
             spec.max_line_bytes = 64 * 1024;
             spec.max_stdout_bytes = 16 * 1024 * 1024;
             spec.timeout = Some(self.remux_timeout);

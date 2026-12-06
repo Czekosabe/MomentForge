@@ -2,11 +2,13 @@
 
 use crate::thumbgen::MfThumbGenerator;
 use crate::video::{self, Cmd as VCmd, Video};
+use crate::views_ui::ViewsUi;
 use crate::{Args, MAIN_START, VRAM_DEDICATED, VRAM_SHARED};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
 use library::query::{ClipQuery, ClipRow, GameFilter, SortKey};
 use library::service::{Cmd, LibraryService, QueryRequest, QueryResponse, QueryService, Wakeup};
 use library::thumbs::{ThumbCache, ThumbConfig, ThumbService, ThumbWant, thumb_key};
+use library::views::ViewSpec;
 use library::{ClipState, FolderInfo, Library, ScanOptions};
 use media_core::model::MetaState;
 use mf_harness::json::Json;
@@ -93,6 +95,21 @@ pub fn size_text(b: i64) -> String {
 
 /// At most `n` characters (never splits a character), with an ellipsis.
 #[must_use]
+/// Polish name of a sort key (the library crate keeps neutral English labels).
+pub fn sort_pl(k: SortKey) -> &'static str {
+    match k {
+        SortKey::Date => "Data (nagrania, a bez niej pliku)",
+        SortKey::Modified => "Data modyfikacji pliku",
+        SortKey::Name => "Nazwa",
+        SortKey::Game => "Gra",
+        SortKey::Size => "Rozmiar",
+        SortKey::Duration => "Długość",
+        SortKey::Resolution => "Rozdzielczość",
+        SortKey::Fps => "Klatki na sekundę",
+        SortKey::Codec => "Kodek",
+    }
+}
+
 pub fn clip_chars(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
@@ -330,6 +347,17 @@ struct Rec {
     cards: Vec<f64>,
 }
 
+/// A film the person asked to open in the player (a library clip or a verified result file).
+#[derive(Clone)]
+struct OpenTarget {
+    path: String,
+    codec: Option<String>,
+    /// The library marks the file damaged/unsupported.
+    damaged: bool,
+    /// State of a library entry (`None`: a result file, which exists when it was just verified).
+    state: Option<ClipState>,
+}
+
 /// The application.
 pub struct App {
     args: Args,
@@ -364,7 +392,8 @@ pub struct App {
     min_mib: u32,
     date_preset: usize,
     date_from: Option<i64>,
-    folder_sel: Option<i64>,
+    /// Folder selection, tree and saved views (Task 017).
+    pub(crate) views: ViewsUi,
     only_avail: bool,
     list_mode: bool,
     add_path: String,
@@ -381,6 +410,10 @@ pub struct App {
     notice: Option<String>,
     preview: Option<egui::TextureHandle>,
     open_tag: u64,
+    /// Path of the film the player was last told to open (cleared when it is closed): "Otwórz klip" is active for any OTHER clip (L-111).
+    opened_path: Option<String>,
+    /// A film waiting for the answer to "the open film has an unsaved edit" (never opened and never discarded without that answer).
+    pending_open: Option<OpenTarget>,
     open_t: Option<(u64, Instant)>,
     open_lat: Vec<f64>,
     seek_tag: u64,
@@ -488,7 +521,9 @@ impl App {
             Arc::new(move || c.request_repaint())
         };
         let svc = LibraryService::start(lib, ScanOptions::default(), Some(Arc::clone(&wake)))?;
+        let views_wake = Arc::clone(&wake);
         let q = QueryService::start(&db_path, Some(wake))?;
+        let views = ViewsUi::new(&db_path, views_wake);
         let cache = ThumbCache::open(&args.dirs.thumbs, args.thumb_disk_mib * 1_048_576)?;
         let thumbs = ThumbService::start(
             ThumbConfig::default(),
@@ -527,7 +562,7 @@ impl App {
             min_mib: 0,
             date_preset: 0,
             date_from: None,
-            folder_sel: None,
+            views,
             only_avail: false,
             list_mode: false,
             add_path: String::new(),
@@ -539,6 +574,8 @@ impl App {
             notice: None,
             preview: None,
             open_tag: 1,
+            opened_path: None,
+            pending_open: None,
             open_t: None,
             open_lat: Vec::new(),
             seek_tag: 1_000,
@@ -629,7 +666,9 @@ impl App {
         let q = ClipQuery {
             sort: self.sort,
             descending: self.desc,
-            folder_id: self.folder_sel,
+            scope: self.views.scope(),
+            dir: self.views.dir_filter(),
+            favorites_only: self.views.fav_only,
             game: self.game_sel.clone(),
             min_size: (self.min_mib > 0).then(|| i64::from(self.min_mib) * 1_048_576),
             date_from_ms: self.date_from,
@@ -662,6 +701,7 @@ impl App {
             self.shown_gen = r.generation;
             self.shown_query = self.gen_query.clone();
         }
+        let folders_arrived = r.folders.is_some();
         if let Some(t) = r.total {
             self.total = t;
         }
@@ -684,6 +724,22 @@ impl App {
                 break;
             }
         }
+        if folders_arrived && let Some(spec) = self.views.take_restore() {
+            self.apply_spec(&spec); // the view of the previous run, once the folders are known
+        }
+    }
+
+    /// Makes a saved or restored view the current one (the list is then produced from the index; nothing is scanned).
+    pub(crate) fn apply_spec(&mut self, spec: &ViewSpec) {
+        let (q, missing) = spec.to_query(&self.folders);
+        self.views.missing = missing;
+        self.views.adopt(&q, None);
+        self.sort = spec.sort;
+        self.desc = spec.descending;
+        self.game_sel = q.game.clone();
+        self.search = spec.search.clone();
+        self.list_mode = spec.list_mode;
+        self.apply_inputs();
     }
 
     fn touch_page(&mut self, p: i64) {
@@ -774,17 +830,48 @@ impl App {
         let Some(row) = self.selected.clone() else {
             return;
         };
-        let damaged = matches!(row.meta_state, MetaState::Damaged | MetaState::Unsupported);
+        let target = OpenTarget {
+            path: row.path.clone(),
+            codec: row.video_codec.clone(),
+            damaged: matches!(row.meta_state, MetaState::Damaged | MetaState::Unsupported),
+            state: Some(row.state),
+        };
+        self.request_open(target, false);
+    }
+
+    /// Opens a published, verified result file (the file the save reported, not a predicted name). The file need not be in the current library view and
+    /// the library is not rescanned.
+    fn open_result(&mut self, path: &std::path::Path, codec: Option<String>) {
+        let state = if path.is_file() {
+            ClipState::Available
+        } else {
+            ClipState::Missing
+        };
+        let target = OpenTarget {
+            path: path.to_string_lossy().into_owned(),
+            codec,
+            damaged: false,
+            state: Some(state),
+        };
+        // when the file is shown in the current list, select it too (no query is made)
+        self.request_open(target, false);
+    }
+
+    /// Opens `t` in the player: closes the film that is open now (the player releases its decoder, audio and frame queue), cancels what the old film still
+    /// had pending, and — when the open film has an unsaved edit — asks first. Nothing is ever discarded without that answer.
+    fn request_open(&mut self, t: OpenTarget, discard: bool) {
+        let (path, damaged) = (t.path.clone(), t.damaged);
+        let (hevc_codec, state) = (t.codec.clone(), t.state.unwrap_or(ClipState::Available));
         // H.264 always takes the Media Foundation path. HEVC only when the owner switched the experimental FFmpeg mode on AND configured the folder;
         // otherwise the clip is refused with the reason (never a silent switch of backend).
-        let hevc = row.video_codec.as_deref() == Some("hevc");
+        let hevc = hevc_codec.as_deref() == Some("hevc");
         let ffmpeg = self.editor.ffmpeg_dir().map(std::path::Path::to_path_buf);
         let use_ffmpeg = hevc && self.ffmpeg_mode && ffmpeg.is_some();
-        let unplayable = match row.state {
+        let unplayable = match state {
             ClipState::Missing => Some("Plik nie istnieje w tym miejscu (przeniesiony lub usunięty poza aplikacją). Wpis w bibliotece zachowano.".to_string()),
             ClipState::Unavailable => Some("Folder tego klipu jest teraz niedostępny (odłączony dysk?). Wpis w bibliotece zachowano.".to_string()),
             ClipState::Available if use_ffmpeg && !damaged => None,
-            ClipState::Available => video::unsupported_reason(row.video_codec.as_deref(), damaged).map(|m| {
+            ClipState::Available => video::unsupported_reason(hevc_codec.as_deref(), damaged).map(|m| {
                 if hevc && !damaged {
                     let how = if ffmpeg.is_none() {
                         "uruchom okno z --ffmpeg-dir <folder z DLL> (albo MF_FFMPEG_DIR) i zaznacz tryb eksperymentalny"
@@ -802,22 +889,74 @@ impl App {
             self.notice = Some(msg);
             return;
         }
-        // the editor shows ONE clip; opening another one in the player ends the editing session (refused while a save runs)
-        if self.editor.is_active() && !self.editor.close() {
-            self.notice =
-                Some("Trwa zapis — poczekaj albo anuluj, zanim otworzysz inny klip.".into());
+        // the editor shows ONE clip; opening another one ends the editing session. A running save (or a queued export) is NOT cancelled by this: the
+        // open is refused until it ends, so its plan and its source stay as they were
+        if self.editor.saving() {
+            self.notice = Some("Trwa zapis lub eksport tego filmu — poczekaj albo anuluj go, zanim otworzysz inny klip.".into());
             return;
         }
+        if !discard && self.editor.has_unsaved_edit() {
+            self.pending_open = Some(t);
+            return;
+        }
+        if self.editor.is_active() {
+            self.editor.close();
+        }
         self.notice = None;
+        // what the old film left for the window: its preview frame and its pending seek
+        self.preview = None;
+        self.seek_t = None;
+        self.seek_drag = false;
+        self.opened_path = Some(path.clone());
         self.open_tag += 1;
         self.open_t = Some((self.open_tag, Instant::now()));
         self.video.send(VCmd::Open {
-            path: row.path.clone(),
+            path,
             max_out: PREVIEW_MAX,
             tag: self.open_tag,
             ffmpeg: if use_ffmpeg { ffmpeg } else { None },
             audio_offsets: Vec::new(),
         });
+    }
+
+    /// The question "the open film has an unsaved edit": stay, or discard it consciously and open the other film. Saving is done in the editor panel
+    /// (fast save, exact save, export); there is no automatic save and nothing is written from here.
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.pending_open else { return };
+        let name = std::path::Path::new(&t.path)
+            .file_name()
+            .map_or_else(|| t.path.clone(), |n| n.to_string_lossy().into_owned());
+        let mut action = 0; // 1 = stay, 2 = discard and open
+        egui::Window::new("Niezapisane zmiany w otwartym filmie")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Otwarty film ma zakresy lub ustawienia, których nie zapisano ani nie wyeksportowano. Otwarcie „{name}” je odrzuci."
+                ));
+                ui.label("Żeby je zachować, zostań przy filmie i użyj zapisu lub eksportu w panelu edytora.");
+                ui.horizontal(|ui| {
+                    if ui.button("Zostań przy bieżącym filmie").clicked() {
+                        action = 1;
+                    }
+                    if ui.button("Odrzuć zmiany i otwórz").clicked() {
+                        action = 2;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = 1;
+        }
+        match action {
+            1 => self.pending_open = None,
+            2 => {
+                if let Some(t) = self.pending_open.take() {
+                    self.request_open(t, true);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// True once a decoded preview frame has been uploaded (the self-test waits for it).
@@ -882,15 +1021,20 @@ impl App {
                 )
                 .changed();
             egui::ComboBox::from_id_salt("sort")
-                .selected_text(format!("Sortuj: {}", self.sort.label()))
+                .selected_text(format!("Sortuj: {}", sort_pl(self.sort)))
                 .show_ui(ui, |ui| {
                     for k in [
                         SortKey::Date,
-                        SortKey::Size,
+                        SortKey::Modified,
                         SortKey::Name,
+                        SortKey::Game,
+                        SortKey::Size,
                         SortKey::Duration,
+                        SortKey::Resolution,
+                        SortKey::Fps,
+                        SortKey::Codec,
                     ] {
-                        changed |= ui.selectable_value(&mut self.sort, k, k.label()).changed();
+                        changed |= ui.selectable_value(&mut self.sort, k, sort_pl(k)).changed();
                     }
                 });
             changed |= ui.checkbox(&mut self.desc, "malejąco").changed();
@@ -941,6 +1085,9 @@ impl App {
             changed |= ui
                 .checkbox(&mut self.only_avail, "tylko dostępne")
                 .changed();
+            changed |= ui
+                .checkbox(&mut self.views.fav_only, "tylko ulubione")
+                .changed();
             ui.separator();
             ui.selectable_value(&mut self.list_mode, false, "Siatka");
             ui.selectable_value(&mut self.list_mode, true, "Lista");
@@ -959,7 +1106,11 @@ impl App {
         }
         let st = self.lib.status();
         ui.horizontal(|ui| {
-            ui.label(format!("{} klipów w widoku", self.total));
+            ui.label(format!(
+                "{} klipów w widoku — {}",
+                self.total,
+                self.views.describe(&self.folders)
+            ));
             if let Some((_, name)) = &st.scanning {
                 let p = &st.progress;
                 ui.separator();
@@ -983,41 +1134,14 @@ impl App {
 
     fn folder_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Foldery");
-        if ui
-            .selectable_label(
-                self.folder_sel.is_none(),
-                format!(
-                    "Wszystkie klipy ({})",
-                    self.folders
-                        .iter()
-                        .map(|f| f.clip_count)
-                        .max()
-                        .unwrap_or(0)
-                        .max(0)
-                        .max(self.total_all())
-                ),
-            )
-            .clicked()
-        {
-            self.folder_sel = None;
-            self.apply_inputs();
-        }
-        ui.separator();
         let folders = self.folders.clone();
         let mut remove: Option<i64> = None;
+        let mut changed = false;
+        let mut apply: Option<ViewSpec> = None;
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - 140.0)
             .show(ui, |ui| {
-                for f in &folders {
-                    let title = format!("{} ({})", clip_chars(&f.display_name, 22), f.clip_count);
-                    if ui
-                        .selectable_label(self.folder_sel == Some(f.id), title)
-                        .on_hover_text(&f.path)
-                        .clicked()
-                    {
-                        self.folder_sel = Some(f.id);
-                        self.apply_inputs();
-                    }
+                changed = self.views.folder_list(ui, &folders, |ui, f| {
                     ui.horizontal(|ui| {
                         ui.colored_label(GREY, f.state.label());
                         if ui.small_button("Skanuj").clicked() {
@@ -1043,16 +1167,22 @@ impl App {
                     if let Some(r) = &f.last_scan_result {
                         ui.colored_label(GREY, clip_chars(r, 40));
                     }
-                    ui.add_space(4.0);
-                }
+                });
+                ui.separator();
+                let cur = ViewSpec::from_query("", &self.query, &self.folders, self.list_mode);
+                apply = self.views.views_section(ui, || cur.clone());
             });
         if let Some(id) = remove {
             self.lib.send(Cmd::RemoveFolder(id));
             self.confirm_remove = None;
-            if self.folder_sel == Some(id) {
-                self.folder_sel = None;
-                self.apply_inputs();
-            }
+            self.views.folder_removed(id);
+            changed = true;
+        }
+        if let Some(spec) = apply {
+            self.apply_spec(&spec);
+        } else if changed {
+            self.views.missing = 0;
+            self.apply_inputs();
         }
         ui.separator();
         ui.label("Dodaj folder:");
@@ -1121,13 +1251,26 @@ impl App {
         }
     }
 
-    fn total_all(&self) -> i64 {
-        self.games.iter().map(|g| g.1).sum()
-    }
-
     fn grid(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
         self.review.grid_rect = (ui.max_rect().min.x, ui.max_rect().width());
+        if self.total == 0 && self.shown_gen > 0 {
+            // an empty list always says why (nothing ticked, a filter, an empty folder): never a blank area
+            self.cards_drawn = 0;
+            self.visible_with_data = 0;
+            self.visible_wanting = 0;
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.heading("Brak klipów w tym widoku");
+                ui.label(format!("Widok: {}", self.views.describe(&self.folders)));
+                if !self.views.all && self.views.checked.is_empty() {
+                    ui.label("Zaznacz folder po lewej albo wybierz „Wszystkie foldery”.");
+                } else {
+                    ui.label("Zmień filtry lub folder; nic nie zostało usunięte.");
+                }
+            });
+            return;
+        }
         let (cols, item_w, item_h) = if self.list_mode {
             (1usize, avail_w, ROW_H)
         } else {
@@ -1331,10 +1474,24 @@ impl App {
         ui.horizontal(|ui| {
             let has = self.selected.is_some();
             if ui
-                .add_enabled(has && !info.open, egui::Button::new("Otwórz klip"))
+                .add_enabled(
+                    has && (!info.open
+                        || self.selected.as_ref().map(|r| r.path.as_str())
+                            != self.opened_path.as_deref()),
+                    egui::Button::new("Otwórz klip"),
+                )
                 .clicked()
             {
                 self.open_selected();
+            }
+            if ui
+                .add_enabled(has, egui::Button::new("Pokaż w Eksploratorze"))
+                .on_hover_text("Otwiera Eksplorator z zaznaczonym plikiem; plik nie jest zmieniany")
+                .clicked()
+                && let Some(c) = &self.selected
+                && let Err(e) = crate::explorer::reveal(std::path::Path::new(&c.path))
+            {
+                self.notice = Some(format!("Eksplorator: {e}"));
             }
             let label = if info.playing {
                 "Pauza"
@@ -1363,6 +1520,7 @@ impl App {
                 .add_enabled(info.open, egui::Button::new("Zamknij"))
                 .clicked()
             {
+                self.opened_path = None;
                 self.video.send(VCmd::Close);
             }
         });
@@ -2125,14 +2283,21 @@ impl App {
             Op::Game(g) => self.game_sel = g.clone(),
             Op::Search(s) => self.search = (*s).to_string(),
             Op::MinMib(m) => self.min_mib = *m,
-            Op::Folder => self.folder_sel = self.folders.first().map(|f| f.id),
+            Op::Folder => {
+                self.views.all = false;
+                self.views.checked = self.folders.first().map(|f| f.id).into_iter().collect();
+                self.views.dir = None;
+            }
             Op::Reset => {
                 self.sort = SortKey::Date;
                 self.desc = true;
                 self.game_sel = GameFilter::Any;
                 self.search.clear();
                 self.min_mib = 0;
-                self.folder_sel = None;
+                self.views.all = true;
+                self.views.checked.clear();
+                self.views.dir = None;
+                self.views.fav_only = false;
             }
         }
     }
@@ -2938,6 +3103,7 @@ impl eframe::App for App {
         // 1. collect what the background threads have finished
         let dv = self.lib.data_version();
         if dv != self.data_ver_seen {
+            self.views.index_changed();
             if self.last_requery.elapsed() > Duration::from_millis(400) {
                 self.data_ver_seen = dv;
                 self.requery(false, true);
@@ -2947,6 +3113,18 @@ impl eframe::App for App {
         }
         for r in self.q.poll() {
             self.on_response(r);
+        }
+        {
+            let (query, folders, list_mode) = (&self.query, &self.folders, self.list_mode);
+            self.views.track_last((self.gen_no, list_mode), || {
+                ViewSpec::from_query("", query, folders, list_mode)
+            });
+        }
+        if let Some(d) = self.views.persist_due() {
+            ctx.request_repaint_after(d);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.views.flush();
         }
         self.poll_thumbs();
         self.pump_video();
@@ -2968,6 +3146,9 @@ impl eframe::App for App {
             self.notice = None;
             self.video.send(c);
         }
+        if let Some((p, codec)) = ed.open_result {
+            self.open_result(&p, codec);
+        }
         if let Some(dir) = ed.rescan {
             // a saved clip is a new file: a limited update of the folder it was written to (unchanged files are not probed again)
             if let Some(f) = self.folders.iter().find(|f| dir.starts_with(&f.path)) {
@@ -2975,6 +3156,7 @@ impl eframe::App for App {
             }
         }
         // 2. draw
+        self.open_dialog(ui.ctx());
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         let left_r = egui::Panel::left("folders")
             .default_size(230.0)

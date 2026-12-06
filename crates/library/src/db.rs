@@ -204,6 +204,18 @@ INSERT INTO user_data(identity, favorite, game_override, note, created_ms, updat
 DROP TABLE clip_user;
 ";
 
+/// Version 3 (Task 017): saved library views (name + a versioned text configuration). A view stores a CONFIGURATION (folders by their stable uid, filters,
+/// sort, layout), never copies of clips; deleting or renaming a view cannot touch any recording or user data.
+pub const SCHEMA_V3: &str = "
+CREATE TABLE saved_views(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  config TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+";
+
 /// The migrations of this build, in order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -213,6 +225,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: SCHEMA_V2,
+    },
+    Migration {
+        version: 3,
+        sql: SCHEMA_V3,
     },
 ];
 

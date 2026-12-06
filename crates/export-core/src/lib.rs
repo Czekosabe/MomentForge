@@ -18,5 +18,6 @@ pub mod caps;
 pub mod controller;
 pub mod geometry;
 pub mod plan;
+pub mod queue;
 pub mod request;
 pub mod units;

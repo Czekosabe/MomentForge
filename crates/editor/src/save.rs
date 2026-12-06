@@ -106,6 +106,7 @@ pub fn fast_save(
     fast_save_with(
         ff,
         &|job, c, p| ff.remux(job, c, p),
+        None,
         opened,
         plan,
         out_dir,
@@ -134,9 +135,19 @@ pub fn fast_save_isolated(
     registry: Option<(&Registry, Owner)>,
     progress: &mut dyn FnMut(Progress),
 ) -> SaveReport {
+    // Task 017-S (L-108 class): the file is decoded to the end after the copy and the pictures a decoder produces must equal the video packets; a cut that
+    // leaves pictures which cannot be decoded (for example the leading pictures after an open-GOP key frame) is refused instead of published
+    let tools = crate::exact::HelperTools::verify(&iso.ffmpeg_dir);
+    let decode = |p: &Path, c: &dyn Fn() -> bool| match &tools {
+        Ok(t) => crate::exact::decode_count(t, p, 0.0, None, c, &mut |_| {}),
+        Err(e) => Err(format!(
+            "the decode check of the written file cannot run: {e}"
+        )),
+    };
     fast_save_with(
         ff,
         &|job, c, p| iso.remux(job, c, p),
+        Some(&decode),
         opened,
         plan,
         out_dir,
@@ -147,10 +158,14 @@ pub fn fast_save_isolated(
     )
 }
 
+/// Decodes a finished file to the end and returns the number of video pictures the decoder produced (an error for any decoder message).
+pub type DecodeFn<'a> = dyn Fn(&Path, &dyn Fn() -> bool) -> Result<u64, String> + 'a;
+
 #[allow(clippy::too_many_arguments)] // one flat call per save; a parameter struct would only rename the same inputs
 fn fast_save_with(
     ff: &Ffmpeg,
     remux: &RemuxFn<'_>,
+    decode: Option<&DecodeFn<'_>>,
     opened: &Opened,
     plan: &FastSavePlan,
     out_dir: &Path,
@@ -219,6 +234,22 @@ fn fast_save_with(
                 &rr,
                 &|| cancel.is_cancelled(),
             )?;
+            if let Some(dc) = decode {
+                let got = dc(Path::new(&*tmp.to_string_lossy()), &|| cancel.is_cancelled())
+                    .map_err(|e| {
+                        if e == "cancelled" {
+                            e
+                        } else {
+                            format!("{e} (a cut can leave pictures that cannot be decoded, for example after an open-GOP key frame; use the exact save)")
+                        }
+                    })?;
+                let want = v.packets.first().copied().unwrap_or(0) as u64;
+                if got != want {
+                    return Err(format!(
+                        "a decoder produces {got} pictures from the {want} video packets of the written file (the cut leaves pictures that cannot be decoded, for example after an open-GOP key frame); use the exact save"
+                    ));
+                }
+            }
             verify_reports.borrow_mut()[i] = Some(v);
             Ok(())
         },

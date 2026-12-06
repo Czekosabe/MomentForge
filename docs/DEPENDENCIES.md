@@ -441,3 +441,7 @@ Poniżej wiersze rejestru dla pakietów dodanych przez `eframe 0.37.0` (wersje i
 ## Task 015 — zależności
 
 * Nowy crate lokalny `export-core` (zero pakietów zewnętrznych, `forbid(unsafe_code)`); `editor` zależy od niego; `library-app` także. Nowy plik binarny `mf-mediahelper` w crate `editor`. **Brak nowych pakietów zewnętrznych** (różnica `Cargo.lock` wyłącznie lokalne crate'y). FFmpeg: bez zmian (LGPL n8.1.3 przypięty, DLL nie są publikowane).
+
+## Task 016 — zależności
+
+Brak nowych zależności zewnętrznych (Cargo.lock bez nowych pakietów względem Task 015; Q-12 PASS). Narzędzia pomiarowe: przypięty `ffprobe`/`ffmpeg` n8.1.3 (LGPL, lokalnie, **nie** w repozytorium).

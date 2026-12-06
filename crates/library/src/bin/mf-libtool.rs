@@ -691,11 +691,11 @@ fn bench_core(args: &[String]) -> Res<J> {
     let total_after = lib.clip_count()?;
     let rd = Reader::open(&dbc)?;
     let in_inner = rd.count(&ClipQuery {
-        folder_id: Some(inner.id),
+        scope: library::query::FolderScope::single(inner.id),
         ..ClipQuery::default()
     })?;
     let in_root = rd.count(&ClipQuery {
-        folder_id: Some(root.id),
+        scope: library::query::FolderScope::single(root.id),
         ..ClipQuery::default()
     })?;
     let same_spelled_refused = lib
@@ -882,7 +882,7 @@ fn query_suite(games: &[String], folder_ids: &[i64], now_ms: i64) -> Vec<(String
         v.push((
             format!("folder {f}"),
             ClipQuery {
-                folder_id: Some(*f),
+                scope: library::query::FolderScope::single(*f),
                 ..ClipQuery::default()
             },
         ));

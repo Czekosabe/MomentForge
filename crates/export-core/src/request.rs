@@ -81,6 +81,38 @@ pub enum AudioCodec {
     Opus,
 }
 
+/// What happens to the audio tracks that the edit document keeps (REQ-EXP-03). Muting a track in the preview is NOT the same as leaving it out of the
+/// export: the tracks that are written are the ones selected in the document, whatever the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AudioMode {
+    /// Every selected track is written as its own stream; nothing is mixed (the default).
+    #[default]
+    Separate,
+    /// All selected tracks are summed into ONE stream. Each track's own gain is applied first and the real offsets are kept; there is NO normalisation
+    /// and no automatic gain: only a peak limiter acts, and only when the sum would exceed full scale (so that it is not clipped).
+    Mix,
+    /// No audio stream at all.
+    None,
+}
+
+impl AudioMode {
+    /// All modes in display order.
+    pub const ALL: [AudioMode; 3] = [AudioMode::Separate, AudioMode::Mix, AudioMode::None];
+
+    /// Name shown to the person.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioMode::Separate => "osobne ścieżki",
+            AudioMode::Mix => "jeden miks",
+            AudioMode::None => "bez dźwięku",
+        }
+    }
+}
+
+/// Sample rate of the stream that [`AudioMode::Mix`] writes (every selected track is converted to it before summing).
+pub const MIX_SAMPLE_RATE: u32 = 48_000;
+
 /// Which encoder family may be used. `Auto` = the preferred verified one for the codec (hardware first), never a silent change at run time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncoderPreference {
@@ -165,7 +197,9 @@ pub struct ExportRequest {
     pub fps: FpsChoice,
     /// Quality / size control.
     pub quality: QualityMode,
-    /// Audio bit rate per track (kbit/s) unless overridden.
+    /// What happens to the selected audio tracks.
+    pub audio_mode: AudioMode,
+    /// Audio bit rate per track (kbit/s) unless overridden (in [`AudioMode::Mix`] the rate of the one mixed stream).
     pub audio_kbps: u32,
     /// Per-track audio bit-rate overrides: `(track id, kbit/s)`.
     pub audio_overrides: Vec<(String, u32)>,
@@ -187,6 +221,7 @@ impl Default for ExportRequest {
             resolution: ResolutionChoice::Source,
             fps: FpsChoice::Source,
             quality: QualityMode::Preferred(QualityProfile::Balanced),
+            audio_mode: AudioMode::Separate,
             audio_kbps: 160,
             audio_overrides: Vec::new(),
             max_attempts: MAX_ATTEMPTS,

@@ -19,7 +19,8 @@
     * The guard reads only machine-wide counters (free memory, commit, disk). It does not enumerate or log other applications.
   Exit codes: 0 = precheck passed (Check) / child exited 0 (Run); child's own non-zero exit code is passed through (1, 2, ...);
               12 = BLOCKED by precheck (resources insufficient: nothing was started); 13 = child stopped by the guard (memory pressure);
-              14 = another heavy operation is active; 15 = previous resource stop for this name not acknowledged.
+              14 = another heavy operation is active; 15 = previous resource stop for this name not acknowledged;
+              16 = child stopped by the guard because -TimeoutSec expired (time budget; no resource-stop marker).
   (Codes are offset by 10 so they never collide with the quality gate's 0/1/2.)
 .EXAMPLE
   pwsh -File scripts/resource-guard.ps1 -Action Check -Class Heavy
@@ -37,6 +38,8 @@ param(
     [int]$ExtraDiskGiB = 0,
     [int]$CargoJobs = 4,
     [int]$PollMs = 2000,
+    # Task 016 (BUDGET-R01): hard wall-clock limit for the child (0 = none); on expiry the guard stops ITS OWN child tree and exits 16
+    [int]$TimeoutSec = 0,
     # test hooks (defaults = registered criteria); lowering them must be visible in the log line
     [int]$MinAvailMB = -1,
     [int]$MaxCommitPct = -1,
@@ -143,8 +146,11 @@ $child = $null
 try {
     if (-not $LogPath) { $LogPath = Join-Path $StateDir "run-$safeName.log" }
     $errPath = "$LogPath.err"
+    # a guarded command is non-interactive: its standard input is an EMPTY file (end of input at once), so a command that reads stdin cannot wait for it (L-112)
+    $stdinPath = "$LogPath.stdin"
+    New-Item -ItemType File -Force -Path $stdinPath | Out-Null
     $psi = @{ FilePath = $FilePath; ArgumentList = $ArgumentList; PassThru = $true; NoNewWindow = $true
-        RedirectStandardOutput = $LogPath; RedirectStandardError = $errPath }
+        RedirectStandardOutput = $LogPath; RedirectStandardError = $errPath; RedirectStandardInput = $stdinPath }
     if ($WorkingDirectory) { $psi['WorkingDirectory'] = $WorkingDirectory }
     # the child-only limit on compile parallelism (process-scoped environment; the guard's own caller environment is restored below)
     $oldJobs = $env:CARGO_BUILD_JOBS
@@ -155,8 +161,16 @@ try {
     $ident = Get-MfProcessIdentity -ProcessId $child.Id
     Write-MfGuardLog -Event 'child-started' -Snapshot $snap -Extra @{ childPid = $child.Id; cargoJobs = $CargoJobs }
     $strikes = 0
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     while (-not $child.HasExited) {
         Start-Sleep -Milliseconds $PollMs
+        if ($TimeoutSec -gt 0 -and $clock.Elapsed.TotalSeconds -gt $TimeoutSec -and -not $child.HasExited) {
+            $stopped = Stop-MfOwnedTree -Identity $ident
+            Write-MfGuardLog -Event 'child-stopped-timeout' -Snapshot (Get-MfResourceSnapshot -DriveRoot $driveRoot) -Extra @{ childPid = $child.Id; stopped = $stopped; timeoutSec = $TimeoutSec }
+            Write-Output "RES-01 STOPPED '$Name': time limit $TimeoutSec s reached. Own child tree stopped."
+            $exit = 16
+            break
+        }
         $s = Get-MfResourceSnapshot -DriveRoot $driveRoot
         if ($s.AvailMB -lt $AbortAvailMB -or $s.CommitPct -gt $AbortCommitPct) { $strikes++ } else { $strikes = 0 }
         if ($strikes -ge 2 -and -not $child.HasExited) {

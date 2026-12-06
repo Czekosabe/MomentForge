@@ -35,10 +35,25 @@ try {
     Add-MfFreezeCase 'FRZ-07' 'check passes while all artifacts are identical' 0 (Invoke-MfFreeze @('-Action', 'Check', '-Root', $scratch))
     $m1 = Join-Path $scratch 'perf-results/tx/manifest-g-one.json'
     Add-MfFreezeCase 'FRZ-08' 'manifest -Action Create refuses to overwrite an existing manifest' 2 $(& pwsh -NoProfile -File (Join-Path $here 'measure-manifest.ps1') -Action Create -Path $m1 -Root $scratch -BinDir (Join-Path $scratch 'bin') -RequiredBinaries 'app.exe' -Scripts 'scripts/m.ps1' -NoEnvironment *> $null; $LASTEXITCODE)
+    # Task 016 (FREEZE-R01): every generation owns an exact snapshot (scripts, sources, binaries, native libraries) in the content-addressed store
+    $storeScript = Join-Path $here 'mf-store.ps1'
+    Add-MfFreezeCase 'FRZ-11' 'generation g-one has a verifiable snapshot' 0 $(& pwsh -NoProfile -File $storeScript -Action Verify -Id 'gen-g-one' -Root $scratch *> $null; $LASTEXITCODE)
+    Set-Content -LiteralPath (Join-Path $scratch 'scripts/m.ps1') -Value '# script CHANGED after the measurement'
+    $restoreDir = Join-Path $scratch 'restore-g-one'
+    & pwsh -NoProfile -File $storeScript -Action Restore -Id 'gen-g-one' -Dest $restoreDir -Root $scratch *> $null
+    Add-MfFreezeCase 'FRZ-12' 'the ORIGINAL script text of the generation is restorable after the live script changed' 0 $(if ((Get-Content -LiteralPath (Join-Path $restoreDir 'scripts/m.ps1') -Raw).Trim() -eq '# script') { 0 } else { 1 })
+    Add-MfFreezeCase 'FRZ-13' 'a changed live script is reported against the generation snapshot' 1 $(& pwsh -NoProfile -File $storeScript -Action DiffLive -Id 'gen-g-one' -Root $scratch *> $null; $LASTEXITCODE)
+    Add-MfFreezeCase 'FRZ-14' 'attaching a snapshot to an unregistered generation is refused' 2 (Invoke-MfFreeze @('-Action', 'Attach', '-Generation', 'nope-x', '-SnapshotId', 'gen-g-one', '-Root', $scratch))
+    Add-MfFreezeCase 'FRZ-15' 'a generation that already has a snapshot is never re-attached' 2 (Invoke-MfFreeze @('-Action', 'Attach', '-Generation', 'g-one', '-SnapshotId', 'gen-g-two', '-Root', $scratch))
+    $blob = Get-ChildItem -LiteralPath (Join-Path $scratch 'perf-results/store/blobs') -Recurse -File | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like 'binary-two*' } | Select-Object -First 1
+    (Get-Item -LiteralPath $blob.FullName).IsReadOnly = $false
+    Remove-Item -LiteralPath $blob.FullName -Force
+    Add-MfFreezeCase 'FRZ-16' 'a lost blob of a generation snapshot is detected' 1 $(& pwsh -NoProfile -File $storeScript -Action Verify -Id 'gen-g-two' -Root $scratch *> $null; $LASTEXITCODE)
+    Add-MfFreezeCase 'FRZ-17' 'freeze-measurement -Action Check fails too (snapshot of g-two broken)' 1 (Invoke-MfFreeze @('-Action', 'Check', '-Root', $scratch))
     # tamper with an old artifact: the check must notice
     (Get-Item -LiteralPath $frozenExe).IsReadOnly = $false
     Set-Content -LiteralPath $frozenExe -Value 'tampered'
-    Add-MfFreezeCase 'FRZ-09' 'check FAILS after an old artifact was overwritten' 1 (Invoke-MfFreeze @('-Action', 'Check', '-Root', $scratch))
+    Add-MfFreezeCase 'FRZ-09' 'check FAILS after an old artifact was overwritten (also on its own)' 1 (Invoke-MfFreeze @('-Action', 'Check', '-Root', $scratch))
     Add-MfFreezeCase 'FRZ-10' 'bad generation id is refused' 2 (Invoke-MfFreeze (@('-Action', 'Freeze', '-Generation', '..\x') + $base))
 }
 finally {

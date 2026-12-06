@@ -387,3 +387,17 @@ Pomiar, nie obietnica; jedna maszyna, jedna scena na przypadek, brak powtórzeń
 | Szybki zapis przez pomocnika vs w procesie | 1,5 s vs 0,5 s, bajty identyczne |
 
 Wnioski ograniczone: narzut procesu pomocniczego to głównie start i ładowanie bibliotek (rzędu 0,5 s); wykorzystanie limitu 89–95 % wynika z ostrożnej rezerwy modelu i może być poprawione dopiero po kalibracji na więcej scen. Brak pomiarów na realnych nagraniach z gier.
+
+## Task 016 — koszty zasobów eksportu (generacja `task016-g3`, materiał syntetyczny, NVENC; jedno urządzenie)
+
+Metodyka: PHASE_05_B §8 (próbki całego drzewa procesów w tej samej chwili; VRAM i GPU Video Encode co 4. próbkę). Pomiar, nie budżet ani gwarancja.
+
+| Scenariusz | Czas | Szczyt drzewa (prywatna / WS, jedna chwila) | VRAM dedykowana | CPU drzewa | I/O | Wynik |
+|---|---|---|---|---|---|---|
+| 1080p60, 60 s, H.264, limit 25 MB (scenariusz EXP-14 z Task 015, ścieżka zwykła) | 22,8 s | 863 / 661 MiB | 207 MiB | 78,9 s (347 % rdzenia) | 363 MiB | 23,4 MB, GPU Video Encode: 5 próbek niezerowych |
+| 1080p30, 30 s, HEVC, limit 10 MB | 7,5 s | 671 / 440 MiB | 234 MiB | 4,0 s (54 % rdzenia) | 310 MiB | 9,84 MB, GPU Video Encode: 1 próbka niezerowa |
+
+„833 MiB” z Task 015 = szczyt jednego procesu kodującego (nie drzewa); „19,4 MiB” (proces okna) — **nie zweryfikowane ponownie** (NOT RUN, L-98); różnica CPU 32,5 s vs 78,9 s niewyjaśniona (L-99). Sumy szczytów poszczególnych procesów z różnych chwil (1035 MiB) nie są szczytem drzewa.
+
+## Task 017-S — koszt walidacji pliku wynikowego (OUT-RES-01; informacja, nie ocena wydajności)
+Generacja `task017s-g4`/`g5`, dane syntetyczne (`film_5tracks.mp4` 10 s/5 ścieżek, `film5min.mp4` 300 s/3 ścieżki), NVENC, 720p30, 5000 kbit/s, ścieżki osobno; pojedyncze przebiegi, próbnik drzewa procesów co ≈ 200–300 ms (`perf-results/task017s/res-1/summary.json`). Film 300 s: eksport 27,1 s (kodowanie ≈ 16 s), walidacja samodzielna 4,7 s, szczyt pamięci prywatnej drzewa 495 MiB, Video Encode do 99,9 %, Video Decode 0 % (dekodowanie programowe), brak procesów po zakończeniu. Pamięć procesu dekodującego (25 ms): 86,7 / 81,2 / 110,2 MiB dla 10 / 30 / 300 s. Anulowanie walidacji: zatrzymanie ≈ 40 ms po żądaniu. Zastrzeżenia: L-117.

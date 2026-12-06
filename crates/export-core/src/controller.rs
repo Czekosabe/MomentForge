@@ -78,14 +78,14 @@ impl GiveUp {
     pub fn explain(&self) -> String {
         match self {
             GiveUp::AttemptsExhausted { last_bytes, limit_bytes, needed_video_kbps } => format!(
-                "Po wszystkich dozwolonych próbach plik ma {last_bytes} B, a limit to {limit_bytes} B (o {} B za dużo). Nie opublikowano żadnego pliku. Żeby się zmieścić, potrzebny byłby bitrate obrazu ok. {needed_video_kbps} kbit/s; zmień ustawienia: obniż rozdzielczość lub FPS, zmniejsz bitrate audio, wyłącz ścieżki, skróć film albo zwiększ limit.",
+                "Po wszystkich dozwolonych próbach plik ma {last_bytes} B, a limit to {limit_bytes} B (o {} B za dużo). Nie opublikowano żadnego pliku. Żeby się zmieścić, potrzebny byłby bitrate obrazu ok. {needed_video_kbps} kbit/s; zmień ustawienia (nic nie zostało zmienione za Ciebie): zwiększ limit do co najmniej ok. {last_bytes} B, obniż rozdzielczość lub FPS, wybierz inny kodek (np. HEVC, jeśli jest dostępny), zmniejsz bitrate audio, wyłącz część ścieżek audio albo skróć film.",
                 last_bytes.saturating_sub(*limit_bytes)
             ),
             GiveUp::BelowMinimumQuality { needed_video_kbps, min_video_kbps } => format!(
-                "Żeby zmieścić się w limicie, obraz musiałby mieć ok. {needed_video_kbps} kbit/s, a najmniej sensowny bitrate to {min_video_kbps} kbit/s. Nie opublikowano żadnego pliku. Zmień ustawienia: obniż rozdzielczość lub FPS, zmniejsz bitrate audio, wyłącz ścieżki, skróć film albo zwiększ limit."
+                "Żeby zmieścić się w limicie, obraz musiałby mieć ok. {needed_video_kbps} kbit/s, a najmniej sensowny bitrate to {min_video_kbps} kbit/s. Nie opublikowano żadnego pliku. Zmień ustawienia (nic nie zostało zmienione za Ciebie): zwiększ limit, obniż rozdzielczość lub FPS, wybierz inny kodek (np. HEVC, jeśli jest dostępny), zmniejsz bitrate audio, wyłącz część ścieżek audio albo skróć film."
             ),
             GiveUp::EncoderFloor { last_bytes, limit_bytes, last_requested_kbps } => format!(
-                "Koder nie schodzi poniżej ok. {last_bytes} B (limit {limit_bytes} B, o {} B za dużo), choć poproszono go o {last_requested_kbps} kbit/s obrazu: kolejne próby dałyby ten sam wynik. Nie opublikowano żadnego pliku. Zmień ustawienia: obniż rozdzielczość lub FPS, zmniejsz bitrate audio, wyłącz ścieżki, skróć film albo zwiększ limit.",
+                "Koder nie schodzi poniżej ok. {last_bytes} B (limit {limit_bytes} B, o {} B za dużo), choć poproszono go o {last_requested_kbps} kbit/s obrazu: kolejne próby dałyby ten sam wynik. Nie opublikowano żadnego pliku. Zmień ustawienia (nic nie zostało zmienione za Ciebie): zwiększ limit do co najmniej ok. {last_bytes} B, obniż rozdzielczość lub FPS, wybierz inny kodek (np. HEVC, jeśli jest dostępny), zmniejsz bitrate audio, wyłącz część ścieżek audio albo skróć film.",
                 last_bytes.saturating_sub(*limit_bytes)
             ),
             GiveUp::NoProgress => "Nie da się dobrać bitrate: wynik nie zależy od ustawienia (brak obrazu w pliku?). Nie opublikowano żadnego pliku.".into(),

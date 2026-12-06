@@ -52,6 +52,8 @@ pub struct HelperSpec {
     pub max_stderr_bytes: usize,
     /// Wall-clock limit (`None` = none; the caller's cancel remains).
     pub timeout: Option<Duration>,
+    /// Working directory of the helper (`None` = the caller's). A folder that cannot be influenced by documents or by the library (Task 016, FFI-R02).
+    pub cwd: Option<PathBuf>,
 }
 
 impl HelperSpec {
@@ -64,6 +66,7 @@ impl HelperSpec {
             max_stdout_bytes: 16 * 1024 * 1024,
             max_stderr_bytes: 16 * 1024,
             timeout: None,
+            cwd: None,
         }
     }
 }
@@ -370,6 +373,9 @@ pub fn run_helper(
     }
     let job = Job::new_kill_on_close().map_err(|e| format!("cannot create the job (error {e})"))?;
     let mut cmd = Command::new(&spec.exe);
+    if let Some(d) = &spec.cwd {
+        cmd.current_dir(d);
+    }
     cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -237,6 +237,37 @@ fn seek_position(prep: &Prepared, seg: &ExactSegment) -> Time {
 /// Most ranges one output file may be built from: every range is an open input with its own decoder, so the number is bounded.
 pub const MAX_SEGMENTS_PER_FILE: usize = 64;
 
+/// The frame rate of a source whose pictures are spaced by EXACTLY the same number of ticks everywhere (presentation order), as a reduced fraction.
+/// `None` for anything else (variable rate, a single picture, timestamps rounded to milliseconds): a rate is never guessed.
+#[must_use]
+pub fn strict_constant_rate(prep: &Prepared) -> Option<(u32, u32)> {
+    let v = &prep.facts.video;
+    let mut pts: Vec<i64> = (0..v.len())
+        .filter_map(|r| v.frame_by_rank(r))
+        .map(|f| f.pts)
+        .collect();
+    if pts.len() < 2 {
+        return None;
+    }
+    pts.sort_unstable();
+    let step = pts[1] - pts[0];
+    if step <= 0 || pts.windows(2).any(|w| w[1] - w[0] != step) {
+        return None;
+    }
+    let base = v.base();
+    let (num, den) = (u64::from(base.den()), u64::from(base.num()) * step as u64);
+    let g = gcd(num, den);
+    let (num, den) = (num / g, den / g);
+    // a plausible rate only (1..=1000 fps)
+    (den > 0 && num >= den && num <= 1000 * den)
+        .then(|| u32::try_from(num).ok().zip(u32::try_from(den).ok()))
+        .flatten()
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a.max(1) } else { gcd(b, a % b) }
+}
+
 /// The filter graph of one output file (see the module documentation). Pure: no I/O.
 ///
 /// Video: every segment is cut by `trim` and moved to its planned place on the output timeline (`setpts`), then the segments are merged by `interleave`
@@ -259,6 +290,15 @@ pub fn filter_graph(
     let n = file.segments.len();
     let t = plan.tracks.len();
     let mut g = String::new();
+    // L-92 / L-105: the merged picture stream must STATE its frame rate (otherwise the encoder gives the last packet a few ticks). `fps` states it, but an `fps`
+    // placed AFTER the merge loses the last picture whenever the selection ends before the end of the source (the merge does not carry the end of the stream,
+    // so the final picture has no end to be shown until: 199 of 200 pictures were written). Each segment still knows where it ends (`trim`), so the rate is
+    // stated on the segments, BEFORE the merge: a source of exactly evenly spaced pictures is unchanged by it (every picture is already on the grid).
+    let label_rate = if n > 1 {
+        strict_constant_rate(prep)
+    } else {
+        None
+    };
     for (i, seg) in file.segments.iter().enumerate() {
         let out0 = ticks(seg.out_start, vbase, Rounding::Nearest)?;
         let label = if n == 1 {
@@ -266,8 +306,11 @@ pub fn filter_graph(
         } else {
             format!("v{i}")
         };
+        let state_rate = label_rate.map_or(String::new(), |(num, den)| {
+            format!(",fps={num}/{den}:eof_action=pass")
+        });
         g.push_str(&format!(
-            "[{i}:{vs}]trim=start_pts={a}:end_pts={b},setpts=PTS-{a}+{out0}[{label}];\n",
+            "[{i}:{vs}]trim=start_pts={a}:end_pts={b},setpts=PTS-{a}+{out0}{state_rate}[{label}];\n",
             vs = prep.video_stream,
             a = seg.start_ticks,
             b = seg.end_ticks,
@@ -337,6 +380,39 @@ pub fn common_args(
     filter_file: &Path,
     final_label: &str,
 ) -> Vec<OsString> {
+    common_args_routed(
+        prep,
+        plan,
+        file,
+        input,
+        filter_file,
+        final_label,
+        AudioRouting::PerTrack,
+    )
+}
+
+/// Which audio streams the output gets (Task 016, REQ-EXP-03). The filter graph always builds `[aout<k>]` for every selected track; the routing says which of
+/// them (or the mix built from them, `[amix]`) are mapped into the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioRouting {
+    /// One stream per selected track (the exact save and the default export).
+    PerTrack,
+    /// One stream: the mix `[amix]` of the selected tracks.
+    Mixed,
+    /// No audio stream.
+    Off,
+}
+
+/// [`common_args`] with an explicit audio routing.
+pub fn common_args_routed(
+    prep: &Prepared,
+    plan: &ExactSavePlan,
+    file: &ExactFilePlan,
+    input: &Path,
+    filter_file: &Path,
+    final_label: &str,
+    routing: AudioRouting,
+) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |x: &str| a.push(OsString::from(x));
     for x in [
@@ -369,14 +445,28 @@ pub fn common_args(
     let mut push = |x: &str| a.push(OsString::from(x));
     push("-map");
     push(&format!("[{final_label}]"));
-    for k in 0..plan.tracks.len() {
-        push("-map");
-        push(&format!("[aout{k}]"));
+    match routing {
+        AudioRouting::PerTrack => {
+            for k in 0..plan.tracks.len() {
+                push("-map");
+                push(&format!("[aout{k}]"));
+            }
+        }
+        AudioRouting::Mixed => {
+            push("-map");
+            push("[amix]");
+        }
+        AudioRouting::Off => {}
     }
     push("-map_metadata");
     push("-1");
-    // the stream tags the fast save copies (language, title, ...), read from the SOURCE scan, never from a file name
-    for (k, track) in plan.tracks.iter().enumerate() {
+    // the stream tags the fast save copies (language, title, ...), read from the SOURCE scan, never from a file name (a mix or no audio has none)
+    let tagged = if routing == AudioRouting::PerTrack {
+        plan.tracks.len()
+    } else {
+        0
+    };
+    for (k, track) in plan.tracks.iter().take(tagged).enumerate() {
         if let Some(si) = prep.stream_of(&track.id)
             && let Some(sc) = prep.stream(si)
         {
@@ -486,7 +576,8 @@ fn last_messages(tail: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join(" | ")
 }
 
-/// Arguments of the helper run that decodes a whole written file to nowhere (`-v error`: any message is a problem).
+/// Arguments of the helper run that decodes a whole written file to nowhere (`-v error`: any message is a problem; `-progress`: the number of pictures
+/// the decoder produced and the position, one block per second).
 #[must_use]
 pub fn decode_check_args(path: &Path) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
@@ -496,6 +587,10 @@ pub fn decode_check_args(path: &Path) -> Vec<OsString> {
         "-nostats",
         "-v",
         "error",
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        "1",
         "-protocol_whitelist",
         "file",
         "-i",
@@ -505,10 +600,132 @@ pub fn decode_check_args(path: &Path) -> Vec<OsString> {
     let mut p = OsString::from("file:");
     p.push(path.as_os_str());
     a.push(p);
-    for x in ["-map", "0", "-f", "null", "-"] {
+    // pass-through: no picture is repeated or dropped on the way to the null muxer, so the count is what the decoder produced
+    for x in ["-map", "0", "-fps_mode:v", "passthrough", "-f", "null", "-"] {
         a.push(x.into());
     }
     a
+}
+
+/// Longest time the full decode of one written file may take before it is stopped (the file is closed and at most a few GiB; decoding is much faster than real time).
+const DECODE_CHECK_LIMIT: Duration = Duration::from_secs(1800);
+
+/// Decodes the whole CLOSED file to nowhere (frames are dropped as they come: the memory does not grow with the length of the film) and returns the number of
+/// video pictures the DECODER produced (L-109: the packets of a file are not the pictures a player shows, L-108). Any decoder message, a non-zero exit code or a
+/// run without the end marker is an error; `total_us` (0 = unknown) only scales the progress (`0.0..=1.0`); cancelling ends the process.
+pub fn decode_count(
+    tools: &HelperTools,
+    path: &Path,
+    total_us: f64,
+    hang_timeout: Option<Duration>,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<u64, String> {
+    let mut spec = HelperSpec::new(&tools.exe, decode_check_args(path));
+    spec.max_stdout_bytes = 4 * 1024 * 1024;
+    spec.timeout = Some(hang_timeout.unwrap_or(DECODE_CHECK_LIMIT));
+    let mut pictures: Option<u64> = None;
+    let mut ended = false;
+    let o = run_helper(&spec, cancel, &mut |l| {
+        if let Some(v) = l.strip_prefix("frame=") {
+            pictures = v.trim().parse().ok();
+        } else if l.trim() == "progress=end" {
+            ended = true;
+        } else if let Some(f) = out_time_fraction(l, total_us) {
+            progress(f);
+        }
+    })?;
+    match o.end {
+        HelperEnd::Exited(0) if o.stderr_tail.trim().is_empty() => {}
+        HelperEnd::Cancelled => return Err("cancelled".into()),
+        HelperEnd::Exited(0) => {
+            return Err(format!(
+                "the decoder reports problems in the written file: {}",
+                o.stderr_tail.lines().next().unwrap_or("")
+            ));
+        }
+        HelperEnd::TimedOut => return Err("the decode check did not finish in time".into()),
+        other => return Err(format!("the decode check failed: {other:?}")),
+    }
+    if !ended {
+        return Err("the decode check did not report its end".into());
+    }
+    pictures.ok_or_else(|| "the decode check reported no picture count".to_string())
+}
+
+/// MP4 only. Rewrites the CLOSED file the encoder made with a stream copy (no re-encoding; the same streams, the same times).
+///
+/// Why (L-108): the encoders give their packets no duration, so the muxer of the encoder run does not know how long the LAST picture lasts and writes the end of
+/// the edit list (rounded to a millisecond) at the START of the last picture; a player that honours the list then never shows it (278 packets, 277 pictures
+/// decoded). A stream copy reads every sample duration from the sample table, writes a complete edit list and keeps the AAC priming trimming. Options that
+/// remove the edit list instead were measured to shift the audio by the AAC priming (about 21 ms) and are not used (docs/phases/LIBRARY_EDITOR_UX.md §12).
+/// The rewritten file replaces `file` only when FFmpeg ended cleanly; a failure or a cancel removes the copy.
+pub fn remux_mp4(
+    tools: &HelperTools,
+    file: &Path,
+    hang_timeout: Option<Duration>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let name = file
+        .file_name()
+        .ok_or("the written file has no name")?
+        .to_string_lossy()
+        .into_owned();
+    let copy_name = match name.strip_suffix(".part") {
+        Some(stem) => format!("{stem}.r.part"),
+        None => format!("{name}.r.part"),
+    };
+    let copy = file.with_file_name(copy_name);
+    let mut a: Vec<OsString> = Vec::new();
+    for x in [
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-y",
+        "-i",
+    ] {
+        a.push(x.into());
+    }
+    let mut input = OsString::from("file:");
+    input.push(file.as_os_str());
+    a.push(input);
+    for x in ["-map", "0", "-c", "copy", "-f", "mp4"] {
+        a.push(x.into());
+    }
+    let mut output = OsString::from("file:");
+    output.push(copy.as_os_str());
+    a.push(output);
+    let mut spec = HelperSpec::new(&tools.exe, a);
+    spec.timeout = Some(hang_timeout.unwrap_or(DECODE_CHECK_LIMIT));
+    let result = (|| {
+        let o = run_helper(&spec, cancel, &mut |_| {})?;
+        match o.end {
+            HelperEnd::Exited(0) if o.stderr_tail.trim().is_empty() => {}
+            HelperEnd::Cancelled => return Err("cancelled".to_string()),
+            HelperEnd::Exited(0) => {
+                return Err(format!(
+                    "rewriting the MP4 file reported problems: {}",
+                    o.stderr_tail.lines().next().unwrap_or("")
+                ));
+            }
+            other => return Err(format!("rewriting the MP4 file failed: {other:?}")),
+        }
+        let len = std::fs::metadata(&copy).map_or(0, |m| m.len());
+        if len == 0 {
+            return Err("rewriting the MP4 file produced an empty file".into());
+        }
+        std::fs::rename(&copy, file)
+            .map_err(|e| format!("cannot replace the written file with its rewritten copy: {e}"))
+    })();
+    if result.is_err() {
+        // our own copy only (named from the temporary file of this save, same folder)
+        let _ = std::fs::remove_file(&copy);
+    }
+    result
 }
 
 /// Upper bound of the size of one output file (for the free-space check): the rate bounds times the duration, plus container overhead.
@@ -704,6 +921,9 @@ pub fn exact_save(
                 prog,
             )?;
             let res = match run.end {
+                HelperEnd::Exited(0) if opened.prepared.out_format != "matroska" => {
+                    remux_mp4(tools, tmp, s.hang_timeout, &|| c.is_cancelled())
+                }
                 HelperEnd::Exited(0) => Ok(()),
                 HelperEnd::Cancelled => Err("cancelled".to_string()),
                 HelperEnd::TimedOut => {
@@ -756,6 +976,33 @@ pub fn exact_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decode_check_counts_pictures_without_changing_them() {
+        // Task 017-S (L-109): the check reports the number of pictures the DECODER produced; no picture may be repeated or dropped on the way to the null muxer
+        let a: Vec<String> = decode_check_args(Path::new("x.mp4"))
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let has = |w: &[&str]| a.windows(w.len()).any(|x| x == w);
+        assert!(has(&["-v", "error"]), "any decoder message is an error");
+        assert!(
+            has(&["-progress", "pipe:1"]),
+            "the picture count is read from the progress report"
+        );
+        assert!(
+            has(&["-fps_mode:v", "passthrough"]),
+            "no picture is duplicated or dropped"
+        );
+        assert!(
+            has(&["-map", "0", "-fps_mode:v", "passthrough", "-f", "null", "-"]),
+            "every stream is decoded"
+        );
+        assert!(
+            !a.iter().any(|s| s == "-frames" || s == "-t" || s == "-ss"),
+            "the whole file is decoded, not a sample"
+        );
+    }
 
     #[test]
     fn seek_text_is_rounded_down_to_microseconds() {

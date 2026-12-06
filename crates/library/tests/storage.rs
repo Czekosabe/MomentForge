@@ -3,7 +3,7 @@
 mod common;
 
 use common::{TestDir, good_mp4, set_age, write_aged};
-use library::db::{MIGRATIONS, Migration, SCHEMA_V2};
+use library::db::{MIGRATIONS, Migration, SCHEMA_V3};
 use library::query::{ClipQuery, GameFilter, Reader};
 use library::scanner::ScanOptions;
 use library::{Library, LibraryError};
@@ -135,7 +135,7 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
     let db = t.join("data").join("library.db");
     // a later migration used only by this test (the real list ends at the newest schema of this build)
     let v3 = Migration {
-        version: 3,
+        version: 90,
         sql: "ALTER TABLE folders ADD COLUMN note TEXT; UPDATE meta SET value = 'x' WHERE key = 'none';",
     };
     let v1_only = [MIGRATIONS[0]];
@@ -143,7 +143,7 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
     // the real v1 -> v2 upgrade keeps the data and first saves a snapshot of the v1 database
     {
         let lib = Library::open(&db).expect("upgrade");
-        assert_eq!(lib.schema_version().expect("v"), 2);
+        assert_eq!(lib.schema_version().expect("v"), latest_version());
         assert_eq!(lib.clip_count().expect("count"), 5);
         lib.close().expect("close");
     }
@@ -158,23 +158,23 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
         1,
         "one snapshot before the v1 -> v2 migration"
     );
-    let three = [MIGRATIONS[0], MIGRATIONS[1], v3];
+    let three = [MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], v3];
     {
-        let lib = Library::open_with(&db, &three).expect("upgrade to 3");
-        assert_eq!(lib.schema_version().expect("v"), 3);
+        let lib = Library::open_with(&db, &three).expect("upgrade to the made-up version");
+        assert_eq!(lib.schema_version().expect("v"), 90);
         assert_eq!(lib.clip_count().expect("count"), 5);
         lib.close().expect("close");
     }
     // a failing migration changes nothing (its transaction rolls back together with the version bump)
     let bad = Migration {
-        version: 4,
+        version: 91,
         sql: "CREATE TABLE half_done(x); INSERT INTO table_that_does_not_exist VALUES(1);",
     };
-    let r = Library::open_with(&db, &[MIGRATIONS[0], MIGRATIONS[1], v3, bad]);
+    let r = Library::open_with(&db, &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], v3, bad]);
     assert!(r.is_err());
     {
-        let lib = Library::open_with(&db, &three).expect("still version 3");
-        assert_eq!(lib.schema_version().expect("v"), 3);
+        let lib = Library::open_with(&db, &three).expect("still the made-up version");
+        assert_eq!(lib.schema_version().expect("v"), 90);
         assert_eq!(lib.clip_count().expect("count"), 5);
         let n: i64 = rusqlite::Connection::open(&db)
             .expect("raw")
@@ -190,12 +190,12 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
     // an older build must not touch a newer database
     match Library::open_with(&db, &v1_only) {
         Err(LibraryError::SchemaTooNew {
-            found: 3,
+            found: 90,
             supported: 1,
         }) => {}
         other => panic!("expected SchemaTooNew, got {other:?}"),
     }
-    assert!(MIGRATIONS.last().is_some_and(|m| m.sql == SCHEMA_V2));
+    assert!(MIGRATIONS.last().is_some_and(|m| m.sql == SCHEMA_V3));
 }
 
 #[test]

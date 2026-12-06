@@ -25,10 +25,116 @@ use crate::disk;
 use crate::exact::{self, HelperTools};
 use crate::facts::{MAX_SCAN_PACKETS, Prepared};
 use crate::save::Opened;
+use crate::verify_exact::audio_start_problem;
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // Facts of a media file read from the text the verified FFmpeg program prints for `-i file` (stream lines)
 // ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// What THIS computer offers (Task 016): version, encoders present, encoders that really start
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// The video encoders MomentForge knows how to drive (the names of the capability table).
+const KNOWN_ENCODERS: [&str; 3] = ["h264_nvenc", "hevc_nvenc", "h264_mf"];
+
+/// Version token of the line `ffmpeg version n8.1.3-... Copyright` (empty when the line is not there).
+#[must_use]
+pub fn parse_version_token(line: &str) -> String {
+    line.strip_prefix("ffmpeg version ")
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Encoder names from the lines of `ffmpeg -encoders` (` V....D h264_nvenc   NVIDIA NVENC H.264 encoder`): the second word of a line whose flags start with `V`/`A`/`S`.
+#[must_use]
+pub fn parse_encoder_names(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let flags = w.next()?;
+            let name = w.next()?;
+            (flags.len() == 6 && flags.chars().all(|c| "VAS.FSXBD".contains(c)))
+                .then(|| name.to_string())
+        })
+        .collect()
+}
+
+fn run_short(
+    tools: &HelperTools,
+    args: &[&str],
+    timeout: Duration,
+    lines: &mut Vec<String>,
+) -> Option<HelperEnd> {
+    let mut spec = HelperSpec::new(&tools.exe, proc_job::args(args.iter().copied()));
+    spec.timeout = Some(timeout);
+    spec.max_stdout_bytes = 1024 * 1024;
+    run_helper(&spec, &|| false, &mut |l| lines.push(l.to_string()))
+        .ok()
+        .map(|o| o.end)
+}
+
+/// Reads what the verified FFmpeg set and this computer offer: the version, the encoders present, and which of the known encoders really start (a 0.1 s
+/// test encode of a generated picture, 3 s limit each). Three short helper runs plus one per present encoder; the result is plain data for
+/// [`export_core::caps::Capabilities::resolve`].
+#[must_use]
+pub fn probe_environment(tools: &HelperTools) -> export_core::caps::Environment {
+    let mut env = export_core::caps::Environment::default();
+    let mut lines = Vec::new();
+    // `-version` prints to stdout; `-hide_banner` is not used here because the first line carries the version
+    if run_short(tools, &["-version"], Duration::from_secs(5), &mut lines)
+        == Some(HelperEnd::Exited(0))
+    {
+        env.ffmpeg_version = lines
+            .first()
+            .map(|l| parse_version_token(l))
+            .unwrap_or_default();
+    }
+    lines.clear();
+    if run_short(
+        tools,
+        &["-hide_banner", "-encoders"],
+        Duration::from_secs(5),
+        &mut lines,
+    ) == Some(HelperEnd::Exited(0))
+    {
+        env.encoders_present = parse_encoder_names(&lines);
+    }
+    for name in KNOWN_ENCODERS {
+        if !env.encoders_present.iter().any(|n| n == name) {
+            continue;
+        }
+        let mut sink = Vec::new();
+        let ok = run_short(
+            tools,
+            &[
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=640x360:r=30:d=0.1,format=yuv420p",
+                "-frames:v",
+                "3",
+                "-c:v",
+                name,
+                "-f",
+                "null",
+                "-",
+            ],
+            Duration::from_secs(3),
+            &mut sink,
+        ) == Some(HelperEnd::Exited(0));
+        if ok {
+            env.encoders_working.push(name.to_string());
+        }
+    }
+    env
+}
 
 /// One stream as the FFmpeg program describes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -300,20 +406,59 @@ pub fn export_filter_graph(
     ex: &ExportPlan,
 ) -> Result<(String, &'static str), String> {
     let mut g = exact::filter_graph(prep, plan, file)?;
-    let mut label = "vout";
+    match ex.request.audio_mode {
+        export_core::request::AudioMode::Mix if !plan.tracks.is_empty() => {
+            g.push_str(&mix_graph(plan.tracks.len()));
+        }
+        // no audio stream: the per-track chains the shared graph builds must still end somewhere (an unconnected output is an error of the filter graph)
+        export_core::request::AudioMode::Mix | export_core::request::AudioMode::None => {
+            for k in 0..plan.tracks.len() {
+                g.push_str(&format!("[aout{k}]anullsink;\n"));
+            }
+        }
+        export_core::request::AudioMode::Separate => {}
+    }
+    let label = if ex.geometry.scaled {
+        "vscaled"
+    } else {
+        "vout"
+    };
     if ex.geometry.scaled {
         g.push_str(&format!(
-            "[{label}]scale={w}:{h}:flags=lanczos,setsar=1[vscaled];\n",
+            "[vout]scale={w}:{h}:flags=lanczos,setsar=1[vscaled];\n",
             w = ex.geometry.width,
             h = ex.geometry.height
         ));
-        label = "vscaled";
     }
-    if let FpsPlan::Constant { num, den } = ex.geometry.fps {
-        g.push_str(&format!("[{label}]fps={num}/{den}[vconst];\n"));
-        label = "vconst";
-    }
+    // the constant-rate conversion is NOT an `fps` filter here: after the merge such a filter loses the last picture (L-105). The conversion is done by the
+    // encoder-side sync of FFmpeg (`-fps_mode cfr -r`) and capped at the planned number of pictures (see `export_args`).
     Ok((g, label))
+}
+
+/// Ceiling of the peak limiter of a mix (linear, full scale = 1.0). Only a sum above it is attenuated; nothing below it is touched and there is NO
+/// normalisation or automatic gain (REQ-EXP-03: the loudness the person set per track is the loudness written).
+pub const MIX_LIMIT: f64 = 0.95;
+
+/// The graph part that sums the `n` tracks `[aout0]`..`[aout<n-1>]` (already cut, delayed to their real offsets, padded to the span and gain-scaled by
+/// [`exact::filter_graph`]) into `[amix]`: all converted to one format first, summed WITHOUT scaling by the number of inputs, peaks limited.
+pub fn mix_graph(n: usize) -> String {
+    let mut g = String::new();
+    for k in 0..n {
+        g.push_str(&format!(
+            "[aout{k}]aformat=sample_fmts=fltp:sample_rates={}:channel_layouts=stereo[m{k}];\n",
+            export_core::request::MIX_SAMPLE_RATE
+        ));
+    }
+    for k in 0..n {
+        g.push_str(&format!("[m{k}]"));
+    }
+    if n > 1 {
+        g.push_str(&format!("amix=inputs={n}:duration=longest:normalize=0,"));
+    }
+    g.push_str(&format!(
+        "alimiter=limit={MIX_LIMIT}:level=0:attack=2:release=50[amix];\n"
+    ));
+    g
 }
 
 /// Encoder arguments for the video rate control of `rate` with the bit rate `video_kbps` for size-limited / target modes.
@@ -390,6 +535,187 @@ fn video_tail(ex: &ExportPlan, rate: RateControl, video_kbps: Option<u32>) -> Ve
     a
 }
 
+/// The inputs of the export plan for the files of an exact save plan: the rounded duration (sizes) AND the exact extent (number of pictures). One function
+/// for the window and the tools, so the same selection gives the same plan everywhere (L-105).
+#[must_use]
+pub fn file_inputs(plan: &ExactSavePlan) -> Vec<export_core::plan::FileInput> {
+    plan.files
+        .iter()
+        .map(|f| export_core::plan::FileInput {
+            index: f.index,
+            duration_us: (f.duration.as_secs_f64() * 1_000_000.0).round().max(0.0) as u64,
+            exact: u128::try_from(f.duration.numer())
+                .ok()
+                .zip(u128::try_from(f.duration.denom()).ok())
+                .map(|(num, den)| export_core::plan::ExactSpan {
+                    num,
+                    den,
+                    source_frames: f.segments.iter().map(|s| s.frames as u64).sum(),
+                }),
+        })
+        .collect()
+}
+
+/// Diagnostics (Task 017-R, L-105): when `MF_EXPORT_TRACE_DIR` names an existing folder, the window and the encoder write the exact request, the graph and
+/// the process arguments there. Nothing is written otherwise; the variable never changes what is exported.
+#[must_use]
+pub fn trace_dir() -> Option<PathBuf> {
+    std::env::var_os("MF_EXPORT_TRACE_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
+/// Writes `text` as `<stamp>-<name>` into the trace folder (best effort; a failure to trace never fails an export).
+pub fn write_trace(name: &str, text: &str) {
+    if let Some(d) = trace_dir() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_millis());
+        let _ = std::fs::write(d.join(format!("{stamp}-{name}")), text);
+    }
+}
+
+/// The request as an argument file for `mf-edittool export --args-file`: one argument per line, ranges as exact fractions of a second (no rounding),
+/// every setting of the request, the track choices. Replaying it runs the same planning and encoding code without the window.
+#[must_use]
+pub fn replay_args_text(
+    ffmpeg_dir: &Path,
+    input: &Path,
+    doc: &edit_core::edl::Document,
+    req: &export_core::request::ExportRequest,
+    out_dir: &Path,
+) -> String {
+    use export_core::request::{
+        AudioMode, Container, EncoderPreference, FpsChoice, QualityMode, QualityProfile,
+        ResolutionChoice, VideoCodec,
+    };
+    let mut l: Vec<String> = vec![
+        "export".into(),
+        "--ffmpeg-dir".into(),
+        ffmpeg_dir.to_string_lossy().into_owned(),
+        "--input".into(),
+        input.to_string_lossy().into_owned(),
+        "--out-dir".into(),
+        out_dir.to_string_lossy().into_owned(),
+    ];
+    for e in doc.ranges() {
+        l.push("--range-exact".into());
+        let (s, t) = (e.range.start(), e.range.end());
+        l.push(format!(
+            "{}/{}-{}/{}",
+            s.numer(),
+            s.denom(),
+            t.numer(),
+            t.denom()
+        ));
+    }
+    if matches!(doc.mode(), edit_core::edl::SaveMode::Separate) {
+        l.push("--separate".into());
+    }
+    for t in doc.tracks() {
+        if !t.include_in_output {
+            l.push("--exclude".into());
+            l.push(t.id.clone());
+        }
+        if (t.preview_gain - 1.0).abs() > f32::EPSILON {
+            l.push("--gain".into());
+            l.push(format!("{}={}", t.id, t.preview_gain));
+        }
+        if t.bake_gain {
+            l.push("--bake".into());
+            l.push(t.id.clone());
+        }
+    }
+    let mut o = |k: &str, v: String| {
+        l.push(k.into());
+        l.push(v);
+    };
+    o(
+        "--container",
+        match req.container {
+            Container::Mp4 => "mp4",
+            Container::Matroska => "mkv",
+            Container::WebM => "webm",
+        }
+        .into(),
+    );
+    o(
+        "--codec",
+        match req.video_codec {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "av1",
+        }
+        .into(),
+    );
+    o(
+        "--encoder",
+        match req.encoder {
+            EncoderPreference::Auto => "auto",
+            EncoderPreference::Nvenc => "nvenc",
+            EncoderPreference::MediaFoundation => "mf",
+        }
+        .into(),
+    );
+    o(
+        "--resolution",
+        match req.resolution {
+            ResolutionChoice::Source => "source".to_string(),
+            ResolutionChoice::MaxHeight(h) => h.to_string(),
+        },
+    );
+    o(
+        "--fps",
+        match req.fps {
+            FpsChoice::Source => "source".to_string(),
+            FpsChoice::AtMost(n) => n.to_string(),
+        },
+    );
+    match req.quality {
+        QualityMode::Preferred(p) => {
+            o("--mode", "quality".into());
+            o(
+                "--profile",
+                match p {
+                    QualityProfile::High => "high",
+                    QualityProfile::Balanced => "balanced",
+                    QualityProfile::Compact => "compact",
+                }
+                .into(),
+            );
+        }
+        QualityMode::TargetBitrate { video_kbps } => {
+            o("--mode", "bitrate".into());
+            o("--video-kbps", video_kbps.to_string());
+        }
+        QualityMode::MaxSize(b) => {
+            o("--mode", "size".into());
+            let n = b.bytes();
+            o(
+                "--limit",
+                format!("{}.{:06}MB", n / 1_000_000, n % 1_000_000),
+            );
+        }
+    }
+    o(
+        "--audio-mode",
+        match req.audio_mode {
+            AudioMode::Separate => "separate",
+            AudioMode::Mix => "mix",
+            AudioMode::None => "none",
+        }
+        .into(),
+    );
+    o("--audio-kbps", req.audio_kbps.to_string());
+    for (id, k) in &req.audio_overrides {
+        o("--audio-kbps-track", format!("{id}={k}"));
+    }
+    o("--max-attempts", req.max_attempts.to_string());
+    let mut s = l.join("\n");
+    s.push('\n');
+    s
+}
+
 /// The helper command line of output file `file_index` of the export. `video_kbps` overrides the first rate of a size-limited export (a retry).
 #[allow(clippy::too_many_arguments)] // one flat call per attempt
 pub fn export_args(
@@ -408,17 +734,51 @@ pub fn export_args(
         .get(file.index)
         .ok_or("the export plan has no such file")?;
     // everything up to the encoder choice is the exact save's own argument list: inputs with their seeks, the graph file, the maps, tags, timing
-    let base = exact::common_args(prep, plan, file, input, filter_file, final_label);
+    use export_core::request::{AudioMode, Container, VideoCodec};
+    let routing = match ex.request.audio_mode {
+        AudioMode::Separate => exact::AudioRouting::PerTrack,
+        AudioMode::Mix if !plan.tracks.is_empty() => exact::AudioRouting::Mixed,
+        AudioMode::Mix | AudioMode::None => exact::AudioRouting::Off,
+    };
+    let base =
+        exact::common_args_routed(prep, plan, file, input, filter_file, final_label, routing);
     let mut a = base;
+    // a constant-rate conversion: the encoder-side sync (`cfr`) replaces the pass-through mode of the shared arguments, and the output is capped at the
+    // planned number of pictures, ceil(D * R) (never more; fewer is not repaired and fails the check after the save)
+    if let FpsPlan::Constant { num, den } = ex.geometry.fps {
+        let at = a
+            .iter()
+            .position(|x| x == "-fps_mode:v")
+            .ok_or("the shared arguments have no -fps_mode:v")?;
+        a[at + 1] = std::ffi::OsString::from("cfr");
+        // the shared arguments pin the encoder time base to the video time base of the SOURCE (right for kept pictures). With `cfr` that pin makes FFmpeg count
+        // pictures in those ticks (all 160 pictures within 10 ms); the converted stream uses the natural time base of its own rate
+        if let Some(tb) = a.iter().position(|x| x == "-enc_time_base:v") {
+            a.drain(tb..=tb + 1);
+        }
+        a.push(std::ffi::OsString::from("-r:v"));
+        a.push(std::ffi::OsString::from(format!("{num}/{den}")));
+        a.push(std::ffi::OsString::from("-frames:v"));
+        a.push(std::ffi::OsString::from(fp.video_frames.to_string()));
+    }
     let mut push = |x: &str| a.push(std::ffi::OsString::from(x));
     for x in video_tail(ex, fp.rate, video_kbps) {
         push(&x);
     }
-    push("-c:a");
-    push("aac");
-    for (k, t) in ex.audio.iter().enumerate() {
-        push(&format!("-b:a:{k}"));
-        push(&format!("{}k", t.kbps));
+    // HEVC in MP4 is written as `hvc1` (the sample entry that players and the Windows shell expect), never as the encoder default `hev1`
+    if ex.request.video_codec == VideoCodec::Hevc && ex.request.container == Container::Mp4 {
+        push("-tag:v");
+        push("hvc1");
+    }
+    if routing == exact::AudioRouting::Off {
+        push("-an");
+    } else {
+        push("-c:a");
+        push("aac");
+        for (k, t) in ex.audio.iter().enumerate() {
+            push(&format!("-b:a:{k}"));
+            push(&format!("{}k", t.kbps));
+        }
     }
     push("-f");
     push(ex.request.container.muxer());
@@ -508,6 +868,7 @@ pub fn verify_export_output(
     file: &ExactFilePlan,
     ex: &ExportPlan,
     cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(f32),
 ) -> Result<ExportCheck, String> {
     let fp = ex
         .files
@@ -545,16 +906,38 @@ pub fn verify_export_output(
             vf.codec
         ));
     }
-    let (frames, vdur, adur) = if matches!(ex.geometry.fps, FpsPlan::Passthrough)
+    // the frame-by-frame check compares every frame time with the SOURCE time on the MP4 time scale; it needs the planned audio streams one to one.
+    // Matroska keeps times in whole milliseconds (so a 30 fps grid is rounded by up to 0.5 ms): it gets the converted-file check below.
+    let frame_exact = matches!(ex.geometry.fps, FpsPlan::Passthrough)
         && want_codec == "h264"
-    {
+        && ex.request.container == export_core::request::Container::Mp4
+        && ex.request.audio_mode == export_core::request::AudioMode::Separate;
+    let (frames, vdur, adur) = if frame_exact {
         // original frame times: the whole frame-by-frame check
-        let c =
-            crate::verify_exact::verify_exact_output(ff, tools, path, prep, plan, file, cancel)?;
+        let c = crate::verify_exact::verify_exact_output_progress(
+            ff, tools, path, prep, plan, file, cancel, progress,
+        )?;
         (c.video_frames, c.video_duration, c.audio_durations)
     } else {
-        verify_converted(ff, tools, path, plan, file, fp.video_frames, ex, cancel)?
+        verify_converted(ff, tools, path, file, fp.video_frames, ex, cancel, progress)?
     };
+    // the closed file must be exactly what was measured and, for a size-limited export, still within the limit when it is published
+    let after = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read the written file: {e}"))?
+        .len();
+    if after != bytes {
+        return Err(format!(
+            "the file changed while it was being checked ({bytes} -> {after} bytes)"
+        ));
+    }
+    if let RateControl::SizeLimited { limit_bytes, .. } = fp.rate
+        && after > limit_bytes
+    {
+        return Err(format!(
+            "the file has {after} bytes, {} over the limit of {limit_bytes}",
+            after - limit_bytes
+        ));
+    }
     Ok(ExportCheck {
         bytes,
         video_frames: frames,
@@ -567,22 +950,33 @@ pub fn verify_export_output(
     })
 }
 
+/// The number of pictures of a written file must equal the planned number EXACTLY (no tolerance: one picture too few is a lost picture, L-105).
+pub(crate) fn check_picture_count(written: usize, planned: usize) -> Result<(), String> {
+    if written == planned {
+        Ok(())
+    } else {
+        Err(format!(
+            "{written} pictures were written, {planned} planned"
+        ))
+    }
+}
+
 /// Check of a file whose frame times were converted (constant rate) or whose codec is not the frame-checked H.264 path.
 #[allow(clippy::too_many_arguments)]
 fn verify_converted(
     ff: &Ffmpeg,
     tools: &HelperTools,
     path: &Path,
-    plan: &ExactSavePlan,
     file: &ExactFilePlan,
     planned_frames: u64,
     ex: &ExportPlan,
     cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(f32),
 ) -> Result<(usize, Time, Vec<Time>), String> {
     let out = ff
         .scan(&path.to_string_lossy(), cancel, MAX_SCAN_PACKETS)
         .map_err(|e| format!("the written file cannot be read back: {e}"))?;
-    let want_streams = 1 + plan.tracks.len();
+    let want_streams = 1 + ex.audio.len();
     if out.streams.len() != want_streams {
         return Err(format!(
             "expected {want_streams} streams, the file has {}",
@@ -593,14 +987,10 @@ fn verify_converted(
     if v.kind != StreamKind::Video {
         return Err("the first stream is not video".into());
     }
-    // a constant rate drops frames at the boundary by rounding: one frame of tolerance either way
+    // EXACT count (L-105): the plan defines the number of pictures (`export_core::plan`: the source pictures when kept, ceil(D * R) when converted) and the
+    // file must contain exactly that many. The earlier one-picture tolerance hid a lost last picture.
     let planned = usize::try_from(planned_frames).unwrap_or(usize::MAX);
-    if v.packets.len().abs_diff(planned) > 1 {
-        return Err(format!(
-            "{} pictures were written, {planned} planned",
-            v.packets.len()
-        ));
-    }
+    check_picture_count(v.packets.len(), planned)?;
     let vtb = tb(v.time_base)?;
     let first = v
         .packets
@@ -657,6 +1047,13 @@ fn verify_converted(
         let ad = Time::from_ticks(a1, atb)
             .checked_sub(Time::from_ticks(a0, atb))
             .ok_or("time overflow")?;
+        // the audio stream must START with the pictures (the AAC priming is trimmed by the edit list; D-097 sets the limit at 10 ms); a shifted track is refused
+        if let Some(start) = audio_start_problem(a0, a.time_base, Time::from_ticks(first, vtb)) {
+            return Err(format!(
+                "audio track {} starts {start} ms after the first picture (expected: the trimmed priming of the codec, D-097)",
+                k + 1
+            ));
+        }
         let d = ad.checked_sub(file.duration).ok_or("time overflow")?;
         if ms(d).abs() > 100 {
             return Err(format!(
@@ -668,21 +1065,19 @@ fn verify_converted(
         }
         audio.push(ad);
     }
-    let mut spec = HelperSpec::new(&tools.exe, exact::decode_check_args(path));
-    spec.max_stdout_bytes = 64 * 1024;
-    let o = run_helper(&spec, cancel, &mut |_| {})?;
-    match o.end {
-        HelperEnd::Exited(0) if o.stderr_tail.trim().is_empty() => {}
-        HelperEnd::Cancelled => return Err("cancelled".into()),
-        HelperEnd::Exited(0) => {
-            return Err(format!(
-                "the decoder reports problems in the written file: {}",
-                o.stderr_tail.lines().next().unwrap_or("")
-            ));
-        }
-        other => return Err(format!("the decode check failed: {other:?}")),
+    // L-109: the pictures a DECODER produces must be the planned ones (the packets of a file are not what a player shows: L-108); this also decodes every
+    // stream of the file to the end, and any decoder message fails the check
+    let total_us = file.duration.as_secs_f64() * 1_000_000.0;
+    let decoded = exact::decode_count(tools, path, total_us, None, cancel, progress)?;
+    let decoded = usize::try_from(decoded).unwrap_or(usize::MAX);
+    if decoded != v.packets.len() {
+        return Err(format!(
+            "the file has {} video packets but a decoder produces {decoded} pictures (a picture is hidden)",
+            v.packets.len()
+        ));
     }
-    Ok((v.packets.len(), dur, audio))
+    check_picture_count(decoded, planned)?;
+    Ok((decoded, dur, audio))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -714,10 +1109,12 @@ pub enum ExportStatus {
         /// The limit, if any.
         limit: Option<u64>,
     },
-    /// The accepted file is being verified.
+    /// The accepted file is being verified (decoded to the end).
     Validating {
         /// Output file.
         file: usize,
+        /// Progress of the decode in thousandths (0..=1000).
+        permille: u16,
     },
 }
 
@@ -851,7 +1248,11 @@ pub fn export_save(
                         ));
                     }
                 }
-                // the helper has exited: the file is closed; its size is what a person will see
+                // the helper has exited: the file is closed. MP4: the last picture must be visible to a player (L-108), so the file is rewritten by a stream copy
+                if ex.request.container == export_core::request::Container::Mp4 {
+                    exact::remux_mp4(tools, tmp, hang_timeout, &|| c.is_cancelled())?;
+                }
+                // the size of the file is what a person will see
                 let (bytes, vpay, apay, over) = measure_file(ff, tmp, &|| c.is_cancelled())?;
                 attempts.borrow_mut().push(AttemptRecord {
                     file: i,
@@ -894,7 +1295,11 @@ pub fn export_save(
             }
         },
         &mut |i, tmp| {
-            (status.borrow_mut())(ExportStatus::Validating { file: i });
+            (status.borrow_mut())(ExportStatus::Validating {
+                file: i,
+                permille: 0,
+            });
+            let mut last_permille = 0u16;
             let check = verify_export_output(
                 ff,
                 tools,
@@ -904,6 +1309,16 @@ pub fn export_save(
                 &plan.files[i],
                 ex,
                 &|| cancel.is_cancelled(),
+                &mut |f| {
+                    let p = (f.clamp(0.0, 1.0) * 1000.0) as u16;
+                    if p >= last_permille.saturating_add(10) {
+                        last_permille = p;
+                        (status.borrow_mut())(ExportStatus::Validating {
+                            file: i,
+                            permille: p,
+                        });
+                    }
+                },
             )?;
             checks.borrow_mut()[i] = Some(check);
             Ok(())
@@ -973,6 +1388,55 @@ fn run_attempt(
             video_kbps,
             label,
         )?;
+        if trace_dir().is_some() {
+            let fp = &ex.files[file.index];
+            let segs: Vec<String> = file
+                .segments
+                .iter()
+                .map(|s| {
+                    format!(
+                        "  frames={} first_rank={} first_pts={} last_rank={} last_pts={} requested=[{}/{} .. {}/{}] span_ticks=[{}, {}] out_start={}/{}",
+                        s.frames,
+                        s.first_frame.rank,
+                        s.first_frame.pts,
+                        s.last_frame.rank,
+                        s.last_frame.pts,
+                        s.requested.start().numer(),
+                        s.requested.start().denom(),
+                        s.requested.end().numer(),
+                        s.requested.end().denom(),
+                        s.start_ticks,
+                        s.end_ticks,
+                        s.out_start.numer(),
+                        s.out_start.denom()
+                    )
+                })
+                .collect();
+            let argv: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            write_trace(
+                &format!(
+                    "attempt-file{}-kbps{}.txt",
+                    file.index,
+                    video_kbps.unwrap_or(0)
+                ),
+                &format!(
+                    "planned_video_frames={}\nplanned_duration_us={}\nfile_duration={}/{}\nsegments:\n{}\nfps_plan={:?}\nvideo_kbps={:?}\ntool={}\nargs:\n{}\n--- graph ---\n{}\n",
+                    fp.video_frames,
+                    fp.duration_us,
+                    file.duration.numer(),
+                    file.duration.denom(),
+                    segs.join("\n"),
+                    ex.geometry.fps,
+                    video_kbps,
+                    tools.exe.display(),
+                    argv.join("\n"),
+                    std::fs::read_to_string(&filter_file).unwrap_or_default()
+                ),
+            );
+        }
         let mut spec = HelperSpec::new(&tools.exe, args);
         spec.timeout = hang_timeout;
         let total_us = file.duration.as_secs_f64() * 1_000_000.0;
@@ -1005,6 +1469,75 @@ fn run_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L-105 (EXP-L105-06, the check itself): a lost picture, an extra picture and the old "one picture of tolerance" cases are all refused.
+    #[test]
+    fn the_picture_count_must_match_exactly() {
+        assert!(check_picture_count(200, 200).is_ok());
+        assert_eq!(
+            check_picture_count(199, 200).unwrap_err(),
+            "199 pictures were written, 200 planned"
+        );
+        assert!(check_picture_count(201, 200).is_err());
+        assert!(check_picture_count(0, 1).is_err());
+        // the case of the window (277 written, 279 planned) and the one that the old tolerance accepted (199 for 200)
+        assert!(check_picture_count(277, 279).is_err());
+    }
+
+    /// L-105: the plan inputs carry the exact extent (a fraction) and the picture count of the file, in one place for the window and the tools.
+    #[test]
+    fn file_inputs_carry_the_exact_extent() {
+        use edit_core::edl::RangeId;
+        use edit_core::exact::ExactSegment;
+        use edit_core::index::FrameRef;
+        use edit_core::range::TimeRange;
+        let t = |n: i64, d: i64| Time::new(i128::from(n), i128::from(d)).unwrap();
+        let seg = |id: u32, frames: usize, a: Time, b: Time, at: Time| ExactSegment {
+            range_id: RangeId(id),
+            requested: TimeRange::new(a, b).unwrap(),
+            first_frame: FrameRef {
+                decode_index: 0,
+                rank: 0,
+                pts: 0,
+            },
+            last_frame: FrameRef {
+                decode_index: 0,
+                rank: frames - 1,
+                pts: 0,
+            },
+            frames,
+            start: a,
+            end: b,
+            start_ticks: 0,
+            end_ticks: 0,
+            out_start: at,
+            start_delta: Time::ZERO,
+            end_delta: Time::ZERO,
+        };
+        // 120 + 80 pictures of a 30 fps source: 4 s + 8/3 s = 20/3 s
+        let plan = ExactSavePlan {
+            files: vec![ExactFilePlan {
+                index: 0,
+                of: 1,
+                segments: vec![
+                    seg(1, 120, t(7, 3), t(19, 3), Time::ZERO),
+                    seg(2, 80, t(23, 3), t(31, 3), t(4, 1)),
+                ],
+                duration: t(20, 3),
+            }],
+            tracks: vec![],
+            video_base: TimeBase::new(1, 15360).unwrap(),
+            frame_exact: true,
+        };
+        let f = file_inputs(&plan);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            f[0].duration_us, 6_666_667,
+            "the rounded duration is only for sizes"
+        );
+        let x = f[0].exact.expect("exact extent");
+        assert_eq!((x.num, x.den, x.source_frames), (20, 3, 200));
+    }
 
     const H264_LINE: &str = "  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 12039 kb/s, 60 fps, 60 tbr, 15360 tbn (default)";
     const HEVC10_LINE: &str = "  Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, 59.94 fps, 59.94 tbr, 1k tbn";

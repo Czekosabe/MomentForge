@@ -12,12 +12,12 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use eframe::egui::{self, Color32};
 
 use editor::exact::HelperTools;
-use editor::export::{probe_streams, source_for_export};
+use editor::export::{probe_environment, probe_streams, source_for_export};
 use editor::save::Opened;
-use export_core::caps::{Capabilities, Source};
+use export_core::caps::{Capabilities, Environment, Source};
 use export_core::request::{
-    Container, ExportRequest, FpsChoice, Preset, QualityMode, QualityProfile, ResolutionChoice,
-    VideoCodec,
+    AudioMode, Container, ExportRequest, FpsChoice, Preset, QualityMode, QualityProfile,
+    ResolutionChoice, VideoCodec,
 };
 use export_core::units::ByteLimit;
 
@@ -31,7 +31,7 @@ enum Probe {
     /// Not asked for yet.
     Idle,
     /// A worker is reading the source file's facts.
-    Running(Receiver<Result<Source, String>>),
+    Running(Receiver<Result<(Source, Environment), String>>),
     /// The facts.
     Ready(Box<Source>),
     /// It could not be done (the reason).
@@ -115,9 +115,12 @@ impl ExportPanel {
         let spawned = std::thread::Builder::new()
             .name("mf-export-probe".into())
             .spawn(move || {
-                let r = HelperTools::verify(&dir)
-                    .and_then(|tools| probe_streams(&tools, &input, &|| false))
-                    .and_then(|streams| source_for_export(&opened.prepared, &streams));
+                let r = HelperTools::verify(&dir).and_then(|tools| {
+                    let streams = probe_streams(&tools, &input, &|| false)?;
+                    let source = source_for_export(&opened.prepared, &streams)?;
+                    // what this computer really offers (encoders present / that start): read once, a few short helper runs
+                    Ok((source, probe_environment(&tools)))
+                });
                 let _ = tx.send(r);
                 ctx2.request_repaint();
             });
@@ -133,7 +136,10 @@ impl ExportPanel {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(s)) => self.probe = Probe::Ready(Box::new(s)),
+            Ok(Ok((s, env))) => {
+                self.caps = Capabilities::builtin().resolve(&env);
+                self.probe = Probe::Ready(Box::new(s));
+            }
             Ok(Err(e)) => {
                 self.probe = Probe::Failed(format!(
                     "Nie udało się odczytać parametrów pliku źródłowego: {e}"
@@ -186,6 +192,13 @@ impl ExportPanel {
                     self.apply_preset(p);
                 }
             }
+            // a preset only fills the form below; whatever is changed afterwards makes the settings "own"
+            let current = self.build_request().ok();
+            let named = Preset::ALL
+                .iter()
+                .find(|p| current.as_ref() == Some(&p.request()))
+                .map(|p| p.label());
+            ui.colored_label(GREY, format!("Ustawienia: {}", named.unwrap_or("własne")));
         });
         match &self.probe {
             Probe::Idle => {}
@@ -258,46 +271,44 @@ impl ExportPanel {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            // short lists are radio groups, not drop-downs: every choice is a named control (screen readers, UI automation; L-98)
             ui.label("Rozdzielczość:");
-            let cur = self.request.resolution;
             let label = |c: ResolutionChoice| match c {
                 ResolutionChoice::Source => "jak w źródle".to_string(),
                 ResolutionChoice::MaxHeight(h) => format!("do {h}p"),
             };
-            egui::ComboBox::from_id_salt("exp-res")
-                .selected_text(label(cur))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.request.resolution,
-                        ResolutionChoice::Source,
-                        label(ResolutionChoice::Source),
-                    );
-                    for h in [1080u32, 720, 480, 360] {
-                        let c = ResolutionChoice::MaxHeight(h);
-                        ui.selectable_value(&mut self.request.resolution, c, label(c));
-                    }
-                });
+            ui.radio_value(
+                &mut self.request.resolution,
+                ResolutionChoice::Source,
+                label(ResolutionChoice::Source),
+            );
+            for h in [1080u32, 720, 480, 360] {
+                let c = ResolutionChoice::MaxHeight(h);
+                ui.radio_value(&mut self.request.resolution, c, label(c));
+            }
+            ui.separator();
             ui.label("Klatki na sekundę:");
             let flabel = |c: FpsChoice| match c {
                 FpsChoice::Source => "jak w źródle".to_string(),
                 FpsChoice::AtMost(n) => format!("do {n} FPS (stała)"),
             };
-            egui::ComboBox::from_id_salt("exp-fps")
-                .selected_text(flabel(self.request.fps))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.request.fps,
-                        FpsChoice::Source,
-                        flabel(FpsChoice::Source),
-                    );
-                    for n in [60u32, 30] {
-                        let c = FpsChoice::AtMost(n);
-                        ui.selectable_value(&mut self.request.fps, c, flabel(c));
-                    }
-                });
+            ui.radio_value(
+                &mut self.request.fps,
+                FpsChoice::Source,
+                flabel(FpsChoice::Source),
+            );
+            for n in [60u32, 30] {
+                let c = FpsChoice::AtMost(n);
+                ui.radio_value(&mut self.request.fps, c, flabel(c));
+            }
             ui.colored_label(GREY, "nigdy nie powiększam rozmiaru ani liczby klatek");
         });
-        let enc = self.caps.encoders.first();
+        // the encoder that would write the chosen codec (the first of the table for it)
+        let enc = self
+            .caps
+            .encoders
+            .iter()
+            .find(|e| e.codec == self.request.video_codec);
         let bitrate_ok = enc.is_some_and(|e| e.bitrate.is_verified());
         let size_ok = enc.is_some_and(|e| e.max_size.is_verified());
         ui.horizontal_wrapped(|ui| {
@@ -339,13 +350,9 @@ impl ExportPanel {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Maksymalny rozmiar:");
                     ui.add(egui::TextEdit::singleline(&mut self.limit_text).desired_width(70.0));
-                    egui::ComboBox::from_id_salt("exp-unit")
-                        .selected_text(UNITS[self.limit_unit.min(UNITS.len() - 1)])
-                        .show_ui(ui, |ui| {
-                            for (i, u) in UNITS.iter().enumerate() {
-                                ui.selectable_value(&mut self.limit_unit, i, *u);
-                            }
-                        });
+                    for (i, u) in UNITS.iter().enumerate() {
+                        ui.radio_value(&mut self.limit_unit, i, *u);
+                    }
                     for mb in [10u32, 25, 50, 100] {
                         if ui.small_button(format!("{mb} MB")).clicked() {
                             self.limit_text = mb.to_string();
@@ -360,12 +367,29 @@ impl ExportPanel {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Dźwięk AAC (kbit/s na ścieżkę):");
-            ui.add(egui::Slider::new(&mut self.request.audio_kbps, 64..=320));
+            ui.label("Dźwięk:");
+            for m in AudioMode::ALL {
+                ui.radio_value(&mut self.request.audio_mode, m, m.label());
+            }
             ui.colored_label(
                 GREY,
-                "ścieżki nie są miksowane; wybór i głośność ścieżek: panel „Ścieżki dźwięku”",
+                match self.request.audio_mode {
+                    AudioMode::Separate => "każda wybrana ścieżka osobno (wyciszenie w podglądzie nie wyłącza ścieżki z eksportu)",
+                    AudioMode::Mix => "jedna ścieżka ze zsumowanych: przesunięcia i głośności zachowane, bez normalizacji, szczyty ograniczone",
+                    AudioMode::None => "plik bez dźwięku",
+                },
             );
         });
+        if self.request.audio_mode != AudioMode::None {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if self.request.audio_mode == AudioMode::Mix {
+                    "AAC miksu (kbit/s):"
+                } else {
+                    "AAC (kbit/s na ścieżkę):"
+                });
+                ui.add(egui::Slider::new(&mut self.request.audio_kbps, 64..=320));
+                ui.colored_label(GREY, "wybór i głośność ścieżek: panel „Ścieżki dźwięku”");
+            });
+        }
     }
 }

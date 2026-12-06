@@ -525,6 +525,8 @@ pub fn run_save(
             });
             match catch_unwind(AssertUnwindSafe(|| verify(i, tmp.path()))) {
                 Err(_) => return Err(SaveError::Panicked),
+                // a cancel during the (long) validation is a cancel, not a damaged file (Task 017-S)
+                Ok(Err(_)) if job.cancel.is_cancelled() => return Err(SaveError::Cancelled),
                 Ok(Err(e)) => return Err(SaveError::VerifyFailed(e)),
                 Ok(Ok(())) => {}
             }
@@ -822,6 +824,22 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(o.error, Some(SaveError::VerifyFailed("no video".into())));
+        assert_eq!(s.names(), vec!["movie.mp4"]);
+        // cancel while the finished file is being validated: reported as a cancel, nothing published, the temporary file removed (Task 017-S)
+        let cv = CancelToken::new();
+        let cv2 = cv.clone();
+        let o = run_save(
+            &job(&g, &s.0, &names, &[1], &cv),
+            &plenty,
+            &mut ok_write,
+            &mut |_, _| {
+                cv2.cancel();
+                Err("cancelled".into())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(o.error, Some(SaveError::Cancelled));
+        assert!(o.published.is_empty());
         assert_eq!(s.names(), vec!["movie.mp4"]);
         // cancel while writing
         let c2 = CancelToken::new();

@@ -171,3 +171,63 @@ fn the_helper_gives_the_same_scan_and_the_same_file_and_every_failure_is_clean()
     assert!(foreign.scan(&src, &|| false, 1000).is_err());
     assert_eq!(active_helpers(), 0);
 }
+
+fn sha256_of(p: &Path) -> String {
+    player_ffmpeg::sha256::sha256_file(p)
+        .expect("hash")
+        .to_ascii_uppercase()
+}
+
+/// FFI-R02 (Task 016, L-95): the program launches the helper only as part of a verified artifact set, holds it while it runs, and refuses a swapped,
+/// foreign or unlisted one BEFORE anything is started. Needs only the built helper (no FFmpeg): the launched helper itself reports that the FFmpeg folder
+/// it was given does not exist, which proves it really ran.
+#[test]
+fn a_verified_helper_launches_and_a_swapped_or_unlisted_one_never_does() {
+    let dir = std::env::temp_dir().join(format!("mf-t015-iso-r02-{}", std::process::id()));
+    let _guard = Tmp(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("mf-mediahelper.exe");
+    std::fs::copy(helper(), &copy).unwrap();
+    let manifest = dir.join("mf-artifacts.txt");
+    std::fs::write(
+        &manifest,
+        format!("set: r02-test\n{}  mf-mediahelper.exe\n", sha256_of(&copy)),
+    )
+    .unwrap();
+    {
+        let iso = Isolation::new_verified(&copy, PathBuf::from(r"C:\mf-no-such-ffmpeg-folder"))
+            .expect("verified");
+        assert_eq!(iso.identity().map(|(s, _)| s), Some("r02-test"));
+        // the helper runs (from its own folder) and refuses the bad FFmpeg folder itself
+        let e = iso
+            .scan(Path::new(r"C:\x\f.mp4"), &|| false, 10)
+            .unwrap_err();
+        assert!(!e.contains("cannot start"), "{e}");
+        // while the setup lives the file cannot be replaced
+        assert!(std::fs::write(&copy, b"swapped").is_err());
+    }
+    // after it is released: a swapped file no longer matches its set
+    std::fs::write(&copy, b"not the helper").unwrap();
+    let e = Isolation::new_verified(&copy, PathBuf::from(r"C:\x")).unwrap_err();
+    assert!(e.contains("r02-test"), "{e}");
+    // a manifest that does not list the helper
+    std::fs::copy(helper(), &copy).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("set: other\n{}  other.exe\n", sha256_of(&copy)),
+    )
+    .unwrap();
+    assert!(
+        Isolation::new_verified(&copy, PathBuf::from(r"C:\x"))
+            .unwrap_err()
+            .contains("does not list")
+    );
+    // no manifest at all
+    std::fs::remove_file(&manifest).unwrap();
+    assert!(
+        Isolation::new_verified(&copy, PathBuf::from(r"C:\x"))
+            .unwrap_err()
+            .contains("mf-artifacts.txt")
+    );
+    assert_eq!(active_helpers(), 0);
+}

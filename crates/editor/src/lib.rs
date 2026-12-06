@@ -18,6 +18,7 @@ pub mod disk;
 pub mod exact;
 pub mod export;
 pub mod facts;
+pub mod helperguard;
 pub mod helperproto;
 pub mod isolated;
 pub mod job;

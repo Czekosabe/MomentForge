@@ -85,6 +85,10 @@ Konkretne reguły, bez nowego systemu zabezpieczeń:
 - **Nazwy zmiennych** (po P01-D): PowerShell nie rozróżnia wielkości liter — `$p` i `$P`, `$v` i `$V` to **ta sama** zmienna; w jednym zakresie nie używaj nazw różniących się tylko wielkością liter (macierz D07–D09 straciła parametry przez `foreach ($p …)` nadpisujące `$P`).
 - **Sprzątanie procesów:** skrypt, który może działać równolegle z innym torem pomiarowym, kończy wyłącznie **własne** procesy (po PID); nigdy `Get-Process -Name mf-* | Stop-Process`.
 
+### 4c. Migawka stanu na granicy zadania i budżet (od Task 016)
+
+- Na początku zadania (przed zmianami funkcjonalnymi) i na jego końcu: dokładna migawka `scripts/mf-store.ps1 -Action Create -Id chk-<zadanie>-<etap>-<data>` + `-Action Verify`; id jest unikalny, migawki się nie nadpisuje i nie usuwa. Zamrożone generacje pomiarowe mają migawki `gen-<id>` (źródła, skrypty, ewaluatory, binaria, biblioteki natywne — `freeze-measurement.ps1` robi to sam).
+- Budżet czasu zadania: `scripts/budget-ledger.ps1` (kategorie i limity z zadania; polecenia przez `-Action Run`; wywołanie z `pwsh -File` — ścieżka w `-ArgumentList` **bez dwukropka** (względna), bo `pwsh` traktuje token `-X ... D:` jak parametr z wartością). Przekroczenie kategorii wymaga zgody; próby deweloperskie wchodzą do tego samego budżetu.
 ### 4b. Identyfikowalność pomiarów (po Task 004: wynik pomiaru nie dał się przypisać do źródeł i binariów)
 
 1. Kolejność końcowych pomiarów: zakończ implementację → `cargo fmt` → `quality.ps1 -Mode full -Strict` + testy negatywne → **zamroź** kod i konfigurację → build release → **manifest** (`scripts/measure-manifest.ps1 -Action Create`) → pomiary → **weryfikacja manifestu po pomiarach** (`-Action Verify`, w trybie `measure` kontrola Q-18).

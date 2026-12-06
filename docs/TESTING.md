@@ -183,3 +183,17 @@ Zasada Task 014: **kryteria zarejestrowane przed pomiarem** (w nagłówku skrypt
 * `crates/editor/tests/helper_isolation.rs` (FFI-ISO-01; `#[ignore]` — wymaga lokalnego FFmpeg i korpusu Task 013; uruchamiany `--include-ignored`) i `crates/edit-core/tests/cleanup_scope.rs` (EDIT-25e-R).
 * Scenariusze pomiarowe: `scripts/measure-task015-export.ps1 -Group Export|Size|Resources|Isolation -BinDir <zamrożony katalog>`; materiał: `scripts/make-task015-media.ps1` (syntetyczny, poza Git). Każdy plik wynikowy sprawdzany niezależnym `ffprobe`/dekodowaniem.
 * Strażnik zasobów: `scripts/test-resource-guard.ps1` (12 przypadków).
+
+## Task 016 — testy i scenariusze
+
+* Testy jednostkowe/integracyjne: `export-core` (65, w tym kolejka 7 i `resolve` 3), `editor::helperguard` (6), `helper_isolation` (zweryfikowane uruchomienie, podmiana/brak wpisu/junction), kontrola `strict_constant_rate` w `editor::exact`.
+* Scenariusze oficjalne (zamrożone binaria, niezależny `ffprobe`/`ffmpeg`, dane syntetyczne w `perf-results/task016/media`): Caps, Preset, Formats (+TIME-04), Mix, Size, Safety (+FFI-R02), Resources, UI. Kryteria: PHASE_05_B §3; wyniki: §12.
+* UI: UI Automation + kliknięcia we współrzędnych tylko własnego okna (`scripts/ui-automation-lib.ps1`); krok „ponowne otwarcie wyniku” NOT RUN (L-98).
+
+## Task 017-R — regresja liczby obrazów i scenariusze okna
+- **EXP-L105-01…06** (`scripts/l105-run-regression.ps1`, oceniający `l105-evaluate.ps1`): materiał syntetyczny z numerowanymi obrazami (Y/Cb kodują numer) i sygnałami dźwiękowymi w pełnych sekundach; wynik DEKODOWANY; przypadki A–N (MKV/HEVC, H.264/MP4, CFR/VFR, konwersje 24/20/15 FPS, zapis dokładny, 209 obrazów) + 3 kontrole negatywne (brak ostatniego obrazu, audio +100 ms, brak środkowego obrazu). Oficjalna generacja `task017r-g4`: 14/14 + 3/3. Odtworzenie L-108: `-Only` z przypadkami L|M|N i starym plikiem binarnym `task017r-g2` (FAIL 208/209).
+- **Okno:** `scripts/measure-task017-editor-ui.ps1` (pełny scenariusz, kolejka, anulowanie, komunikat źródła HEVC; ślad żądań przez `MF_EXPORT_TRACE_DIR`), `scripts/measure-task017r-reopen.ps1` (otwarcie i odtworzenie wyniku), `scripts/l105-compare-ui-cli.ps1` (żądanie okna ↔ CLI). Nigdy nie uruchamiać na nagraniach prywatnych; tylko okno własne i dane syntetyczne.
+- **Bramki:** `quality quick` PASS po poprawie Q-19; `test-gates` 87/87 PASS; Strict bieżącego drzewa (Task 017-R): PASS; wyniki: LIBRARY_EDITOR_UX §11.5–§11.6.
+
+## Task 017-S — integralność pliku wynikowego (OUT-*), nawigacja (NAV-01), EXP-UI-R4
+Kryteria zarejestrowane przed pomiarami: [LIBRARY_EDITOR_UX §12.1](phases/LIBRARY_EDITOR_UX.md); wyniki §12.2. Skrypty (zamrożone w generacji `task017s-g5`): `scripts/task017s-verify-controls.ps1` (10 kontroli walidatora produkcyjnego `mf-edittool export-verify`: dobry plik, historyczny 278/277, obcięty, krótszy, bez audio, audio +300 ms, nie-medium, limit rozmiaru, anulowanie), `task017s-fast-diag.ps1` (pakiety = obrazy zdekodowane w zapisie szybkim na korpusie), `task017s-mp4-variants.ps1` (warianty muxera L-108), `measure-task017s-ui.ps1` (EXP-UI-R4 + NAV-01 w jednej sesji okna, UIA własnego okna), `measure-task017s-resources.ps1` i `measure-task017s-decode-memory.ps1` (OUT-RES-01), regresja EXP-L105 (`l105-run-regression.ps1 -Only …`). Testy jednostkowe: `exact::tests::the_decode_check_counts_pictures_without_changing_them`, `savesafe` (anulowanie w walidacji = `Cancelled`). Zasada: krok scenariusza, który zawiódł, pozostaje FAIL; ponowny przebieg obejmuje cały scenariusz w nowej generacji.

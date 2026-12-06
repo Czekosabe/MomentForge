@@ -18,6 +18,7 @@ mod app;
 mod data_dirs;
 mod editor_script;
 mod editor_ui;
+mod explorer;
 mod export_ui;
 mod ioprobe;
 mod memprofile;
@@ -25,6 +26,7 @@ mod png_out;
 mod renderprobe;
 mod thumbgen;
 mod video;
+mod views_ui;
 mod winshell;
 
 use eframe::egui;

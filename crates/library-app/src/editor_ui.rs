@@ -37,6 +37,7 @@ use editor::export::{ExportReport, ExportStatus, export_save};
 use editor::isolated::{Isolation, helper_next_to_exe};
 use editor::save::{Opened, SaveReport, fast_save_isolated, open_for_edit_isolated};
 use export_core::plan::{ExportPlan, FileInput, TrackInput};
+use export_core::queue::{CancelOutcome, ExportQueue, JobStatus};
 use player_ffmpeg::{Ffmpeg, FfmpegOptions, HwMode};
 
 use crate::video::{Cmd as VCmd, Info};
@@ -108,6 +109,66 @@ fn from_secs_f64(s: f64) -> Time {
     Time::from_hns((s * 1e7).round() as i64)
 }
 
+/// Shortest visible span of the timeline (never longer than the whole clip).
+const MIN_SPAN_SECS: f64 = 0.5;
+
+/// Keeps a visible window `(start, span)` inside the clip `[lo, lo + full]`; works for a non-zero origin and for a clip shorter than the
+/// minimum span.
+#[must_use]
+fn clamp_view(view: (f64, f64), lo: f64, full: f64) -> (f64, f64) {
+    let full = full.max(0.001);
+    let span = if view.1.is_finite() {
+        view.1.clamp(MIN_SPAN_SECS.min(full), full)
+    } else {
+        full
+    };
+    let start = if view.0.is_finite() { view.0 } else { lo };
+    (start.clamp(lo, (lo + full - span).max(lo)), span)
+}
+
+/// Zooms by `factor` (< 1 zooms in) keeping the time `anchor` at the same place on screen.
+#[must_use]
+fn zoom_view(view: (f64, f64), lo: f64, full: f64, factor: f64, anchor: f64) -> (f64, f64) {
+    let old = view.1.max(1e-6);
+    let span = (old * factor).clamp(MIN_SPAN_SECS.min(full.max(0.001)), full.max(0.001));
+    clamp_view((anchor - (anchor - view.0) * (span / old), span), lo, full)
+}
+
+/// Moves the window by `delta` seconds (the end of the clip stops it).
+#[must_use]
+fn pan_view(view: (f64, f64), lo: f64, full: f64, delta: f64) -> (f64, f64) {
+    clamp_view((view.0 + delta, view.1), lo, full)
+}
+
+/// Shortest range a drag on the empty timeline may create (shorter drags are treated as a click).
+fn min_new_range() -> Time {
+    Time::from_hns(500_000) // 50 ms
+}
+
+/// The range a drag from `anchor` to `cur` creates inside the free gap `[gap_lo, gap_hi]`: ordered, clamped to the gap (it can never overlap a
+/// neighbour) and `None` when it is shorter than [`min_new_range`].
+#[must_use]
+fn new_range_bounds(anchor: Time, cur: Time, gap_lo: Time, gap_hi: Time) -> Option<(Time, Time)> {
+    let clamp = |t: Time| t.max(gap_lo).min(gap_hi);
+    let (a, b) = (clamp(anchor), clamp(cur));
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let len = hi.checked_sub(lo)?;
+    (len >= min_new_range()).then_some((lo, hi))
+}
+
+/// Whether track `i` is silent in the PREVIEW: muted itself, or another track is soloed. Solo is a preview aid only (never saved, never part of the
+/// result); the result is decided by "include in the file".
+#[must_use]
+fn preview_silent(muted: bool, solo: Option<usize>, i: usize) -> bool {
+    muted || solo.is_some_and(|s| s != i)
+}
+
+/// The window that fits the whole clip.
+#[must_use]
+fn fit_view(lo: f64, full: f64) -> (f64, f64) {
+    (lo, full.max(0.001))
+}
+
 /// File names of a save: `base.ext` for one joined clip, `base (i z n).ext` for separate clips.
 #[must_use]
 pub fn output_names(base: &str, ext: &str, mode: SaveMode, n: usize) -> Vec<String> {
@@ -141,6 +202,8 @@ pub struct PollOut {
     pub open: Option<VCmd>,
     /// A save finished in this folder: rescan it so the new clips are indexed.
     pub rescan: Option<PathBuf>,
+    /// The person asked to open a verified result file in the player.
+    pub open_result: Option<(PathBuf, Option<String>)>,
 }
 
 struct Loading {
@@ -170,6 +233,8 @@ struct Confirm {
     plan: ConfirmPlan,
     text: PlanText,
     names: Vec<String>,
+    /// The edit document this plan was made from: when the save succeeds, this is the state that is "saved" (L-111).
+    doc: Document,
 }
 
 /// How the selection is written.
@@ -188,6 +253,18 @@ enum Done {
     Fast(SaveReport),
     Exact(Result<ExactReport, String>),
     Export(Result<ExportReport, String>),
+}
+
+/// One export waiting in the queue (Task 016): what was confirmed, not files (nothing is written for a job that has not started).
+struct QueuedExport {
+    /// The document the (immutable) plan was made from.
+    doc: Document,
+    plan: Box<(ExactSavePlan, ExportPlan)>,
+    names: Vec<String>,
+    out_dir: PathBuf,
+    /// The source as it was when the job was queued; checked again right before it starts.
+    source: PathBuf,
+    source_len: u64,
 }
 
 struct SaveRun {
@@ -214,6 +291,14 @@ struct Session {
     exact: ExactSettings,
     /// The export panel (choices and the facts of the source file).
     export: crate::export_ui::ExportPanel,
+    /// Exports waiting for their turn (bounded, one encode at a time; in memory only).
+    queue: ExportQueue<QueuedExport>,
+    /// The queue job the running save belongs to.
+    queue_active: Option<u64>,
+    /// Set when the window is closing: no queued job may start any more.
+    queue_closed: AtomicBool,
+    /// Context of the window (taken from the last drawn frame) for starting a queued job.
+    ctx_hint: Option<egui::Context>,
     /// Folder of the export files as typed (empty = the folder of the source file).
     export_dir: String,
     /// Folder of the registry of unfinished saves (recovery after a crash).
@@ -222,10 +307,26 @@ struct Session {
     plan_sent: Vec<(i64, i64)>,
     tracks_sent: Vec<(f32, bool)>,
     drag: Option<(RangeId, Grab)>,
+    /// A range being drawn by dragging on an empty part of the timeline: (anchor, current, free gap start, free gap end). Nothing is added until the
+    /// button is released (one undo step).
+    new_drag: Option<(Time, Time, Time, Time)>,
+    /// Track played alone in the preview (index); not part of the document.
+    solo: Option<usize>,
     base_name: String,
     confirm: Option<Confirm>,
     blockers: Vec<String>,
     save: Option<SaveRun>,
+    /// The document the running save was made from (becomes `baseline` when the save succeeds).
+    save_doc: Option<Document>,
+    /// The document as it was when the session started or when it was last saved/exported successfully: a document that differs from it is an
+    /// unsaved edit (L-111). Nothing is stored on disk.
+    baseline: Document,
+    /// Files of the last finished save that were published AND verified (the names a person can open; never a predicted name).
+    published: Vec<PathBuf>,
+    /// Video codec of the files of the running/last save (`h264`, `hevc`, ...), for choosing the player backend when a result is opened.
+    save_codec: Option<String>,
+    /// A result file the person asked to open (taken by the window).
+    open_result: Option<(PathBuf, Option<String>)>,
     result: Option<(bool, Vec<String>)>,
     msg: Option<String>,
     cursor: Option<(Time, Instant)>,
@@ -343,6 +444,12 @@ impl EditorUi {
         !matches!(self.stage, Stage::Closed)
     }
 
+    /// True when the open document differs from what was last saved or exported (or from the start of the session): closing the editor would lose it.
+    #[must_use]
+    pub fn has_unsaved_edit(&self) -> bool {
+        matches!(&self.stage, Stage::Open(s) if s.ed.doc() != &s.baseline)
+    }
+
     /// True while a save runs (the window must not close the source meanwhile).
     #[must_use]
     pub fn saving(&self) -> bool {
@@ -351,10 +458,12 @@ impl EditorUi {
 
     /// Asks a running save to stop (the window was asked to close meanwhile). The worker removes its temporary file; the window can then be closed.
     pub fn cancel_save(&self) {
-        if let Stage::Open(s) = &self.stage
-            && let Some(run) = &s.save
-        {
-            run.cancel.cancel();
+        if let Stage::Open(s) = &self.stage {
+            // waiting exports never start after this; they had written nothing
+            s.queue_closed.store(true, Ordering::Relaxed);
+            if let Some(run) = &s.save {
+                run.cancel.cancel();
+            }
         }
     }
 
@@ -381,8 +490,8 @@ impl EditorUi {
                     .ok_or_else(|| "Nie znaleziono mf-mediahelper.exe obok programu.".to_string())
                     .and_then(|h| {
                         std::fs::canonicalize(&dir)
-                            .map(|d| Isolation::new(h, d))
                             .map_err(|e| format!("folder FFmpeg: {e}"))
+                            .and_then(|d| Isolation::new_verified(&h, d))
                     })
                     .and_then(|iso| {
                         open_for_edit_isolated(&iso, &path, &|| c2.load(Ordering::Relaxed))
@@ -439,6 +548,7 @@ impl EditorUi {
         }
         if let Stage::Open(s) = &mut self.stage {
             out.rescan = s.poll_save();
+            out.open_result = s.open_result.take();
         }
         out
     }
@@ -520,6 +630,7 @@ impl Session {
             .checked_sub(first)
             .map_or(1.0, Time::as_secs_f64)
             .max(0.001);
+        let baseline = doc.clone();
         let s = Session {
             clip,
             ffmpeg: ffmpeg.map(Path::to_path_buf),
@@ -533,16 +644,27 @@ impl Session {
             kind: SaveKind::Fast,
             exact: ExactSettings::default(),
             export: crate::export_ui::ExportPanel::new(),
+            queue: ExportQueue::new(),
+            queue_active: None,
+            queue_closed: AtomicBool::new(false),
+            ctx_hint: None,
             export_dir: String::new(),
             registry_dir: None,
             preview_selection: true,
             plan_sent: Vec::new(),
             tracks_sent: Vec::new(),
             drag: None,
+            new_drag: None,
+            solo: None,
             base_name: format!("{stem} (cięcie)"),
             confirm: None,
             blockers: Vec::new(),
             save: None,
+            save_doc: None,
+            baseline,
+            published: Vec::new(),
+            save_codec: None,
+            open_result: None,
             result: None,
             msg: None,
             cursor: None,
@@ -757,14 +879,26 @@ impl Session {
                 self.ed.end_gesture(false);
                 self.drag = None;
             }
+            self.new_drag = None;
             self.pending_in = None;
         }
+        let (lo, hi) = self.bounds();
+        let full = hi.checked_sub(lo).map_or(1.0, Time::as_secs_f64).max(0.001);
+        let anchor = self.pos(info).as_secs_f64();
+        if take(ctx, Modifiers::NONE, Key::Plus) || take(ctx, Modifiers::NONE, Key::Equals) {
+            self.view = zoom_view(self.view, lo.as_secs_f64(), full, 0.5, anchor);
+        }
+        if take(ctx, Modifiers::NONE, Key::Minus) {
+            self.view = zoom_view(self.view, lo.as_secs_f64(), full, 2.0, anchor);
+        }
+        if take(ctx, Modifiers::NONE, Key::PageDown) {
+            self.view = pan_view(self.view, lo.as_secs_f64(), full, self.view.1 * 0.5);
+        }
+        if take(ctx, Modifiers::NONE, Key::PageUp) {
+            self.view = pan_view(self.view, lo.as_secs_f64(), full, -self.view.1 * 0.5);
+        }
         if take(ctx, Modifiers::NONE, Key::Home) {
-            let (lo, hi) = self.bounds();
-            self.view = (
-                lo.as_secs_f64(),
-                hi.checked_sub(lo).map_or(1.0, Time::as_secs_f64),
-            );
+            self.view = fit_view(lo.as_secs_f64(), full);
         }
     }
 
@@ -839,7 +973,13 @@ impl Session {
                 .doc()
                 .tracks()
                 .iter()
-                .map(|t| (t.preview_gain, t.preview_muted))
+                .enumerate()
+                .map(|(i, t)| {
+                    (
+                        t.preview_gain,
+                        preview_silent(t.preview_muted, self.solo, i),
+                    )
+                })
                 .collect();
             if want != self.tracks_sent {
                 for (i, (g, m)) in want.iter().enumerate() {
@@ -933,6 +1073,9 @@ impl Session {
     fn timeline(&mut self, ui: &mut egui::Ui, info: &Info, send: &mut dyn FnMut(VCmd)) {
         let (lo, hi) = self.bounds();
         let full = hi.checked_sub(lo).map_or(1.0, Time::as_secs_f64).max(0.001);
+        let lo_s = lo.as_secs_f64();
+        self.view = clamp_view(self.view, lo_s, full); // the window always stays inside the clip (also after a new clip is opened)
+        self.timeline_toolbar(ui, info, (lo_s, full));
         let h = 78.0;
         let (resp, painter) =
             ui.allocate_painter(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
@@ -1022,18 +1165,10 @@ impl Session {
             if scroll.y.abs() > 0.5 {
                 let anchor = pointer.map_or(v0 + vspan / 2.0, |p| t_of(p.x));
                 let factor = (1.0 - f64::from(scroll.y) * 0.002).clamp(0.5, 2.0);
-                let span = (vspan * factor).clamp(0.5_f64.min(full), full);
-                let start = (anchor - (anchor - v0) * (span / vspan)).clamp(
-                    lo.as_secs_f64(),
-                    (lo.as_secs_f64() + full - span).max(lo.as_secs_f64()),
-                );
-                self.view = (start, span);
+                self.view = zoom_view(self.view, lo.as_secs_f64(), full, factor, anchor);
             } else if scroll.x.abs() > 0.5 {
-                let start = (v0 - f64::from(scroll.x) / f64::from(rect.width()) * vspan).clamp(
-                    lo.as_secs_f64(),
-                    (lo.as_secs_f64() + full - vspan).max(lo.as_secs_f64()),
-                );
-                self.view = (start, vspan);
+                let delta = -f64::from(scroll.x) / f64::from(rect.width().max(1.0)) * vspan;
+                self.view = pan_view(self.view, lo.as_secs_f64(), full, delta);
             }
         }
         // grab a boundary / click-select / scrub
@@ -1057,7 +1192,49 @@ impl Session {
             self.selected = Some(g.0);
             self.drag = Some(g);
         }
-        if let (Some((id, g)), Some(p)) = (self.drag, resp.interact_pointer_pos()) {
+        // a drag that starts on an EMPTY part of the band (not on a boundary, not inside a range, not on the ruler) draws a new range
+        if resp.drag_started()
+            && self.drag.is_none()
+            && let Some(p) = resp.interact_pointer_pos()
+            && p.y >= band.min.y
+            && near(p.x, &self.ed).is_none()
+        {
+            let t0 = self.snap(from_secs_f64(t_of(p.x)));
+            let gap = self
+                .ed
+                .doc()
+                .free_gaps()
+                .into_iter()
+                .find(|g| g.start() <= t0 && t0 < g.end());
+            if let Some(g) = gap {
+                self.new_drag = Some((t0, t0, g.start(), g.end()));
+                self.msg = None;
+            }
+        }
+        if let (Some((a, _, glo, ghi)), Some(p)) = (self.new_drag, resp.interact_pointer_pos()) {
+            let cur = self.snap(from_secs_f64(t_of(p.x)));
+            self.new_drag = Some((a, cur, glo, ghi));
+            if let Some((lo_t, hi_t)) = new_range_bounds(a, cur, glo, ghi) {
+                let r = Rect::from_min_max(
+                    Pos2::new(x_of(lo_t.as_secs_f64()).max(band.min.x), band.min.y),
+                    Pos2::new(x_of(hi_t.as_secs_f64()).min(band.max.x), band.max.y),
+                );
+                painter.rect_filled(r, 2.0, RANGE_SEL.gamma_multiply(0.5));
+                painter.rect_stroke(r, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+                painter.text(
+                    Pos2::new(r.min.x + 4.0, r.min.y + 2.0),
+                    Align2::LEFT_TOP,
+                    format_time(hi_t.checked_sub(lo_t).unwrap_or(Time::ZERO)),
+                    FontId::monospace(11.0),
+                    Color32::WHITE,
+                );
+            }
+            // fast preview while dragging: the playhead follows at most every 120 ms; the exact seek comes when the button is released
+            if info.open && self.last_scrub.elapsed() > Duration::from_millis(120) {
+                self.last_scrub = Instant::now();
+                self.seek(cur, send);
+            }
+        } else if let (Some((id, g)), Some(p)) = (self.drag, resp.interact_pointer_pos()) {
             let t = self.snap(from_secs_f64(t_of(p.x)));
             // a refused position (it would cross a neighbour or the other boundary) keeps the last valid one
             let r = self.ed.apply(|d| {
@@ -1075,6 +1252,7 @@ impl Session {
                 self.seek(t, send);
             }
         } else if self.drag.is_none()
+            && self.new_drag.is_none()
             && (resp.dragged() || resp.clicked())
             && let Some(p) = resp.interact_pointer_pos()
         {
@@ -1095,6 +1273,22 @@ impl Session {
                 self.seek(t, send);
             }
         }
+        if resp.drag_stopped()
+            && let Some((a, cur, glo, ghi)) = self.new_drag.take()
+        {
+            match new_range_bounds(a, cur, glo, ghi) {
+                Some((s, e)) => {
+                    if let Some(id) = self.apply(|d| d.add(s, e)) {
+                        self.selected = Some(id);
+                        self.result = None;
+                    }
+                    self.seek(e, send); // exact seek at the commit
+                }
+                None => {
+                    self.msg = Some("Za krótkie przeciągnięcie — zakres nie został dodany.".into())
+                }
+            }
+        }
         if resp.drag_stopped() && self.drag.take().is_some() {
             self.ed.end_gesture(true);
             self.result = None;
@@ -1110,6 +1304,62 @@ impl Session {
                 } else {
                     egui::CursorIcon::PointingHand
                 });
+            }
+        }
+    }
+
+    /// Zoom buttons, fit-to-width, a scroll bar while zoomed, the length of the clip and facts about the selected range.
+    fn timeline_toolbar(&mut self, ui: &mut egui::Ui, info: &Info, (lo, full): (f64, f64)) {
+        ui.horizontal_wrapped(|ui| {
+            let anchor = self.pos(info).as_secs_f64();
+            if ui
+                .button("＋")
+                .on_hover_text("Przybliż oś czasu (klawisz +)")
+                .clicked()
+            {
+                self.view = zoom_view(self.view, lo, full, 0.5, anchor);
+            }
+            if ui
+                .button("－")
+                .on_hover_text("Oddal oś czasu (klawisz −)")
+                .clicked()
+            {
+                self.view = zoom_view(self.view, lo, full, 2.0, anchor);
+            }
+            if ui
+                .button("Dopasuj")
+                .on_hover_text("Cały klip na szerokość osi (klawisz Home)")
+                .clicked()
+            {
+                self.view = fit_view(lo, full);
+            }
+            let zoom = full / self.view.1.max(1e-6);
+            ui.colored_label(GREY, format!("×{zoom:.1}"));
+            ui.colored_label(
+                GREY,
+                format!("długość klipu: {}", format_time(from_secs_f64(full))),
+            );
+            if let Some((_, r)) = self.selected_range() {
+                let len = r.end().checked_sub(r.start()).unwrap_or(Time::ZERO);
+                ui.label(format!(
+                    "zaznaczony zakres: {} – {} (czas {})",
+                    format_time(r.start()),
+                    format_time(r.end()),
+                    format_time(len)
+                ));
+            }
+        });
+        if self.view.1 < full - 1e-6 {
+            // zoomed: a scroll bar over the whole clip
+            let max_start = (lo + full - self.view.1).max(lo);
+            let mut start = self.view.0;
+            let r = ui.add(
+                egui::Slider::new(&mut start, lo..=max_start)
+                    .show_value(false)
+                    .trailing_fill(false),
+            );
+            if r.changed() {
+                self.view = clamp_view((start, self.view.1), lo, full);
             }
         }
     }
@@ -1229,7 +1479,10 @@ impl Session {
             ui.colored_label(GREY, "Plik nie ma ścieżek audio.");
             return;
         }
-        ui.colored_label(GREY, "Wyciszenie dotyczy tylko podglądu. „W zapisie” decyduje, czy ścieżka trafi do pliku (domyślnie zostają wszystkie oryginalne ścieżki, bez miksowania).");
+        ui.colored_label(
+            GREY,
+            "Podgląd (wyciszenie, solo, głośność) nie zmienia pliku. O tym, co trafi do wyniku, decyduje „Dołącz do pliku”. Nazwy ścieżek nie są znane, bo plik ich nie zawiera.",
+        );
         let first = self.opened.prepared.facts.video.first_pts();
         for (i, t) in tracks.into_iter().enumerate() {
             let off = self
@@ -1253,30 +1506,56 @@ impl Session {
                 t.include_in_output,
                 t.bake_gain,
             );
-            let mut gesture_start = false;
-            let mut gesture_end = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(format!("Ścieżka {}", i + 1)).strong())
-                    .on_hover_text(format!("identyfikator w pliku: {}", t.id));
-                ui.colored_label(GREY, &off);
-                let m = ui.checkbox(&mut muted, "wycisz w podglądzie");
-                let g = ui.add(egui::Slider::new(&mut gain, 0.0..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                gesture_start |= g.drag_started();
-                gesture_end |= g.drag_stopped();
-                let i = ui.checkbox(&mut inc, "w zapisie");
-                let b = ui.checkbox(&mut bake, "wtop głośność").on_hover_text("Wymaga ponownego kodowania (zapis dokładny, Faza 04-B) — blokuje szybki zapis.");
-                if m.changed() {
-                    self.apply(|d| d.set_preview_muted(&t.id, muted));
-                }
-                if g.changed() {
-                    self.apply(|d| d.set_preview_gain(&t.id, gain));
-                }
-                if i.changed() {
-                    self.apply(|d| d.set_include_in_output(&t.id, inc));
-                }
-                if b.changed() {
-                    self.apply(|d| d.set_bake_gain(&t.id, bake));
-                }
+            let mut solo = self.solo == Some(i);
+            let (mut gesture_start, mut gesture_end) = (false, false);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Ścieżka {}", i + 1)).strong())
+                        .on_hover_text(format!("identyfikator w pliku: {}", t.id));
+                    ui.colored_label(GREY, &off);
+                    if !inc {
+                        ui.colored_label(WARN, "nie trafi do pliku");
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(GREY, "Podgląd:");
+                    let m = ui.checkbox(&mut muted, "wycisz");
+                    let s = ui
+                        .checkbox(&mut solo, "solo")
+                        .on_hover_text("Odtwarza tylko tę ścieżkę w podglądzie (nie zapisuje się)");
+                    let g = ui
+                        .add(
+                            egui::Slider::new(&mut gain, 0.0..=2.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .on_hover_text("Głośność podglądu tej ścieżki");
+                    gesture_start |= g.drag_started();
+                    gesture_end |= g.drag_stopped();
+                    if m.changed() {
+                        self.apply(|d| d.set_preview_muted(&t.id, muted));
+                    }
+                    if s.changed() {
+                        self.solo = solo.then_some(i);
+                    }
+                    if g.changed() {
+                        self.apply(|d| d.set_preview_gain(&t.id, gain));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(GREY, "Wynik:");
+                    let c = ui.checkbox(&mut inc, "dołącz do pliku");
+                    let b = ui
+                        .checkbox(&mut bake, "zapisz głośność na stałe")
+                        .on_hover_text(
+                            "Wypala ustawioną głośność w ścieżce. Wymaga ponownego kodowania audio (zapis dokładny) — blokuje szybki zapis.",
+                        );
+                    if c.changed() {
+                        self.apply(|d| d.set_include_in_output(&t.id, inc));
+                    }
+                    if b.changed() {
+                        self.apply(|d| d.set_bake_gain(&t.id, bake));
+                    }
+                });
             });
             if gesture_start {
                 self.ed.begin_gesture();
@@ -1286,9 +1565,9 @@ impl Session {
             }
         }
     }
-
     fn save_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.strong("Zapis");
+        self.ctx_hint = Some(ctx.clone());
         if let Some(run) = &self.save {
             let p = run.progress.lock().map(|g| *g).unwrap_or(Progress {
                 file: 0,
@@ -1317,7 +1596,13 @@ impl Session {
             {
                 ui.colored_label(GREY, s.as_str());
             }
-            return;
+            // an export can be prepared and queued while another one runs; every other kind of save waits
+            if self.kind != SaveKind::Export {
+                return;
+            }
+        }
+        if self.kind == SaveKind::Export {
+            self.queue_ui(ui);
         }
         let mode = self.ed.doc().mode();
         ui.horizontal_wrapped(|ui| {
@@ -1447,6 +1732,26 @@ impl Session {
                 ui.colored_label(col, l);
             }
         }
+        // the files that were published and verified: open exactly those (never a predicted name)
+        if !self.published.is_empty() && self.save.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                for p in self.published.clone() {
+                    let name = p
+                        .file_name()
+                        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    if ui
+                        .button(format!("Otwórz wynik: {name}"))
+                        .on_hover_text(format!(
+                            "Otwiera w odtwarzaczu {} (zamyka bieżący film; zapisane zmiany nie giną)",
+                            p.display()
+                        ))
+                        .clicked()
+                    {
+                        self.open_result = Some((p, self.save_codec.clone()));
+                    }
+                }
+            });
+        }
         let _ = ctx;
     }
 
@@ -1469,6 +1774,7 @@ impl Session {
                         plan: ConfirmPlan::Fast(plan),
                         text,
                         names,
+                        doc: self.ed.doc().clone(),
                     });
                 }
             },
@@ -1491,6 +1797,7 @@ impl Session {
                                 plan: ConfirmPlan::Exact(Box::new(plan)),
                                 text,
                                 names,
+                                doc: self.ed.doc().clone(),
                             });
                         }
                     },
@@ -1521,14 +1828,7 @@ impl Session {
                 return;
             }
         };
-        let files: Vec<FileInput> = plan
-            .files
-            .iter()
-            .map(|f| FileInput {
-                index: f.index,
-                duration_us: (f.duration.as_secs_f64() * 1_000_000.0).round().max(0.0) as u64,
-            })
-            .collect();
+        let files: Vec<FileInput> = editor::export::file_inputs(&plan);
         let tracks: Vec<TrackInput> = plan
             .tracks
             .iter()
@@ -1556,6 +1856,28 @@ impl Session {
                 return;
             }
         };
+        if editor::export::trace_dir().is_some() {
+            // Task 017-R diagnostics: the exact request of the window, replayable by `mf-edittool export --args-file`
+            let out = if self.export_dir.trim().is_empty() {
+                self.clip
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                PathBuf::from(self.export_dir.trim())
+            };
+            editor::export::write_trace(
+                "replay-args.txt",
+                &editor::export::replay_args_text(
+                    self.ffmpeg.as_deref().unwrap_or(Path::new("")),
+                    &self.clip.path,
+                    doc,
+                    &ex.request,
+                    &out,
+                ),
+            );
+        }
         let ext = if ex.request.container.extension().is_empty() {
             ext_fallback
         } else {
@@ -1568,6 +1890,7 @@ impl Session {
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
         self.confirm = Some(Confirm {
+            doc: self.ed.doc().clone(),
             plan: ConfirmPlan::Export(Box::new((plan, ex))),
             text: PlanText {
                 exact: true,
@@ -1578,17 +1901,31 @@ impl Session {
         });
     }
 
+    /// The folder the files of `plan` go to: the typed export folder, or the source file's folder.
+    fn target_dir(&self, plan: &ConfirmPlan) -> Option<PathBuf> {
+        if matches!(plan, ConfirmPlan::Export(_)) && !self.export_dir.trim().is_empty() {
+            Some(PathBuf::from(self.export_dir.trim()))
+        } else {
+            self.clip.path.parent().map(Path::to_path_buf)
+        }
+    }
+
     fn start_save(&mut self, ctx: &egui::Context, c: Confirm, ffmpeg: Option<PathBuf>) {
+        let out_dir = self.target_dir(&c.plan);
+        self.start_save_in(ctx, c, ffmpeg, out_dir);
+    }
+
+    fn start_save_in(
+        &mut self,
+        ctx: &egui::Context,
+        c: Confirm,
+        ffmpeg: Option<PathBuf>,
+        out_dir: Option<PathBuf>,
+    ) {
         let Some(dir) = ffmpeg else {
             self.result = Some((false, vec!["Brak skonfigurowanego FFmpeg.".into()]));
             return;
         };
-        let out_dir =
-            if matches!(c.plan, ConfirmPlan::Export(_)) && !self.export_dir.trim().is_empty() {
-                Some(PathBuf::from(self.export_dir.trim()))
-            } else {
-                self.clip.path.parent().map(Path::to_path_buf)
-            };
         let Some(out_dir) = out_dir else {
             self.result = Some((false, vec!["Nie można ustalić folderu docelowego.".into()]));
             return;
@@ -1603,6 +1940,19 @@ impl Session {
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(String::new()));
         let status2 = Arc::clone(&status);
+        let save_doc = c.doc.clone();
+        let save_codec = match &c.plan {
+            ConfirmPlan::Fast(_) => self.clip.codec.clone(),
+            ConfirmPlan::Exact(_) => Some("h264".to_string()),
+            ConfirmPlan::Export(b) => Some(
+                match b.1.request.video_codec {
+                    export_core::request::VideoCodec::H264 => "h264",
+                    export_core::request::VideoCodec::Hevc => "hevc",
+                    export_core::request::VideoCodec::Av1 => "av1",
+                }
+                .to_string(),
+            ),
+        };
         let (opened, cancel2, prog2, ctx2) = (
             Arc::clone(&self.opened),
             cancel.clone(),
@@ -1635,8 +1985,8 @@ impl Session {
                                 })
                                 .and_then(|h| {
                                     std::fs::canonicalize(&dir)
-                                        .map(|d| Isolation::new(h, d))
                                         .map_err(|e| format!("folder FFmpeg: {e}"))
+                                        .and_then(|d| Isolation::new_verified(&h, d))
                                 }) {
                                 Ok(iso) => Done::Fast(fast_save_isolated(
                                     &ff,
@@ -1700,10 +2050,11 @@ impl Session {
                                                     " (limit {l})"
                                                 ))
                                             ),
-                                            ExportStatus::Validating { file } => {
+                                            ExportStatus::Validating { file, permille } => {
                                                 format!(
-                                                    "Plik {}: sprawdzanie zapisanego pliku",
-                                                    file + 1
+                                                    "Plik {}: sprawdzanie zapisanego pliku (pełne dekodowanie) — {}%",
+                                                    file + 1,
+                                                    permille / 10
                                                 )
                                             }
                                         };
@@ -1747,6 +2098,8 @@ impl Session {
             });
         match spawned {
             Ok(_) => {
+                self.save_doc = Some(save_doc);
+                self.save_codec = save_codec;
                 self.save = Some(SaveRun {
                     rx,
                     progress,
@@ -1760,7 +2113,178 @@ impl Session {
     }
 
     /// Collects the result of a finished save; returns the folder to rescan when files were published.
+    /// Collects the running save; when it belonged to a queued export the queue entry is closed, and the next waiting export starts.
     fn poll_save(&mut self) -> Option<PathBuf> {
+        let cancelled = self.save.as_ref().is_some_and(|r| r.cancel.is_cancelled());
+        let out = self.poll_save_inner();
+        if self.save.is_none() {
+            if let Some(id) = self.queue_active.take() {
+                let (ok, first) = self
+                    .result
+                    .as_ref()
+                    .map_or((false, String::new()), |(ok, l)| {
+                        (*ok, l.first().cloned().unwrap_or_default())
+                    });
+                self.queue
+                    .finish(id, if ok { Ok(()) } else { Err(first) }, cancelled);
+            }
+            self.pump_queue();
+        }
+        out
+    }
+
+    /// Starts the next waiting export when nothing runs. The source is validated right before it starts (a file that vanished or changed fails the job; no
+    /// temporary file exists for it).
+    fn pump_queue(&mut self) {
+        if self.save.is_some() || self.queue_closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(ctx) = self.ctx_hint.clone() else {
+            return;
+        };
+        let Some(i) = self
+            .queue
+            .start_next(|q| match std::fs::metadata(&q.source) {
+                Ok(m) if m.len() == q.source_len => Ok(()),
+                Ok(_) => {
+                    Err("Plik źródłowy zmienił się po dodaniu do kolejki; nic nie zapisano.".into())
+                }
+                Err(e) => Err(format!(
+                    "Plik źródłowy jest niedostępny ({e}); nic nie zapisano."
+                )),
+            })
+        else {
+            return;
+        };
+        let (id, label, plan, names, out_dir, doc) = {
+            let j = &self.queue.jobs()[i];
+            (
+                j.id,
+                j.label.clone(),
+                j.payload.plan.clone(),
+                j.payload.names.clone(),
+                j.payload.out_dir.clone(),
+                j.payload.doc.clone(),
+            )
+        };
+        let (text, ffmpeg) = (
+            PlanText {
+                exact: true,
+                title: label,
+                lines: Vec::new(),
+            },
+            self.ffmpeg.clone(),
+        );
+        self.queue_active = Some(id);
+        self.start_save_in(
+            &ctx,
+            Confirm {
+                plan: ConfirmPlan::Export(plan),
+                text,
+                names,
+                doc,
+            },
+            ffmpeg,
+            Some(out_dir),
+        );
+        if self.save.is_none() {
+            // it could not start (no FFmpeg, no folder): the reason is in `result`
+            self.queue_active = None;
+            let why = self
+                .result
+                .as_ref()
+                .and_then(|(_, l)| l.first().cloned())
+                .unwrap_or_default();
+            self.queue.finish(id, Err(why), false);
+            self.pump_queue();
+        }
+    }
+
+    /// Puts the confirmed export at the end of the queue.
+    fn enqueue_export(&mut self, c: Confirm) {
+        let out_dir = self.target_dir(&c.plan);
+        let ConfirmPlan::Export(plan) = c.plan else {
+            return;
+        };
+        let Some(out_dir) = out_dir else {
+            self.result = Some((false, vec!["Nie można ustalić folderu docelowego.".into()]));
+            return;
+        };
+        let label = format!(
+            "{} → {}",
+            self.clip
+                .path
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+            c.names.join(", ")
+        );
+        let job = QueuedExport {
+            doc: c.doc,
+            plan,
+            names: c.names,
+            out_dir,
+            source: self.clip.path.clone(),
+            source_len: std::fs::metadata(&self.clip.path).map_or(0, |m| m.len()),
+        };
+        match self.queue.push(label, job) {
+            Ok(_) => self.result = Some((true, vec!["Dodano do kolejki eksportu.".into()])),
+            Err(_) => {
+                self.result = Some((
+                    false,
+                    vec![format!(
+                        "Kolejka jest pełna ({} zadań); poczekaj na zakończenie lub anuluj któreś.",
+                        export_core::queue::MAX_JOBS
+                    )],
+                ))
+            }
+        }
+        self.pump_queue();
+    }
+
+    fn queue_ui(&mut self, ui: &mut egui::Ui) {
+        if self.queue.jobs().is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.strong(format!(
+            "Kolejka eksportu ({} otwartych, najwyżej {}; jedno kodowanie naraz)",
+            self.queue.open_count(),
+            export_core::queue::MAX_JOBS
+        ));
+        let mut cancel: Option<u64> = None;
+        for j in self.queue.jobs() {
+            ui.horizontal_wrapped(|ui| {
+                let col = match &j.status {
+                    JobStatus::Done => Color32::from_rgb(120, 200, 120),
+                    JobStatus::Failed(_) => WARN,
+                    _ => GREY,
+                };
+                ui.colored_label(col, format!("[{}]", j.status.label()));
+                ui.label(&j.label);
+                if let JobStatus::Failed(why) = &j.status {
+                    ui.colored_label(WARN, why);
+                }
+                if j.status.is_open() && ui.small_button("Anuluj").clicked() {
+                    cancel = Some(j.id);
+                }
+            });
+        }
+        if let Some(id) = cancel {
+            match self.queue.cancel(id) {
+                CancelOutcome::StopActive => {
+                    if let Some(run) = &self.save {
+                        run.cancel.cancel();
+                    }
+                }
+                CancelOutcome::Removed | CancelOutcome::Nothing => {}
+            }
+        }
+        if ui.small_button("Wyczyść zakończone").clicked() {
+            self.queue.clear_finished();
+        }
+    }
+
+    fn poll_save_inner(&mut self) -> Option<PathBuf> {
         let run = self.save.as_ref()?;
         let rep = match run.rx.try_recv() {
             Ok(r) => r,
@@ -1776,6 +2300,8 @@ impl Session {
         };
         let secs = run.started.elapsed().as_secs_f32();
         self.save = None;
+        let saved_doc = self.save_doc.take();
+        self.published.clear();
         let mut lines = Vec::new();
         let rep = match *rep {
             Done::Fast(r) => r,
@@ -1824,6 +2350,10 @@ impl Session {
                     ));
                 }
                 self.result = Some((ok, lines));
+                self.published = r.files.iter().map(|(p, _)| p.clone()).collect();
+                if ok && let Some(d) = saved_doc {
+                    self.baseline = d;
+                }
                 let dir = self.export_dir.trim();
                 return (!r.outcome.published.is_empty())
                     .then(|| {
@@ -1856,6 +2386,10 @@ impl Session {
                     ));
                 }
                 self.result = Some((ok, lines));
+                self.published = r.files.iter().map(|f| f.path.clone()).collect();
+                if ok && let Some(d) = saved_doc {
+                    self.baseline = d;
+                }
                 return (!r.outcome.published.is_empty())
                     .then(|| self.clip.path.parent().map(Path::to_path_buf))
                     .flatten();
@@ -1897,6 +2431,10 @@ impl Session {
             ));
         }
         self.result = Some((ok, lines));
+        self.published = rep.files.iter().map(|f| f.path.clone()).collect();
+        if ok && let Some(d) = saved_doc {
+            self.baseline = d;
+        }
         (!rep.outcome.published.is_empty())
             .then(|| self.clip.path.parent().map(Path::to_path_buf))
             .flatten()
@@ -1910,7 +2448,9 @@ impl Session {
             c.names.clone(),
             c.text.exact,
         );
-        let mut action = 0; // 1 = save, 2 = cancel
+        let is_export = matches!(c.plan, ConfirmPlan::Export(_));
+        let saving = self.save.is_some();
+        let mut action = 0; // 1 = save, 2 = cancel, 3 = queue
         egui::Window::new("Co zostanie zapisane")
             .collapsible(false)
             .resizable(true)
@@ -1938,13 +2478,26 @@ impl Session {
                     ui.monospace(n);
                 }
                 ui.horizontal(|ui| {
-                    let label = if exact {
-                        "Zapisz"
-                    } else {
+                    let label = if !exact {
                         "Zapisz mimo różnic"
+                    } else if is_export && saving {
+                        "Dodaj do kolejki (trwa inny zapis)"
+                    } else {
+                        "Zapisz"
                     };
                     if ui.button(label).clicked() {
                         action = 1;
+                    }
+                    if is_export
+                        && !saving
+                        && ui
+                            .button("Dodaj do kolejki")
+                            .on_hover_text(
+                                "Zadanie wykona się po poprzednich, jedno kodowanie naraz.",
+                            )
+                            .clicked()
+                    {
+                        action = 3;
                     }
                     if ui.button("Anuluj").clicked() {
                         action = 2;
@@ -1954,8 +2507,18 @@ impl Session {
         match action {
             1 => {
                 if let Some(c) = self.confirm.take() {
-                    let dir = self.ffmpeg.clone();
-                    self.start_save(ctx, c, dir);
+                    if saving {
+                        // only an export is ever confirmed while another save runs: it waits in the queue
+                        self.enqueue_export(c);
+                    } else {
+                        let dir = self.ffmpeg.clone();
+                        self.start_save(ctx, c, dir);
+                    }
+                }
+            }
+            3 => {
+                if let Some(c) = self.confirm.take() {
+                    self.enqueue_export(c);
                 }
             }
             2 => self.confirm = None,
@@ -1975,6 +2538,95 @@ fn join_or_none(v: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_view_never_leaves_the_clip_and_zoom_keeps_the_anchor() {
+        // zero origin
+        let v = zoom_view((0.0, 100.0), 0.0, 100.0, 0.5, 50.0);
+        assert!((v.1 - 50.0).abs() < 1e-9);
+        assert!((v.0 - 25.0).abs() < 1e-9, "the anchor stays in the middle");
+        // zoom out past the whole clip stops at the clip
+        assert_eq!(zoom_view(v, 0.0, 100.0, 8.0, 50.0), (0.0, 100.0));
+        // very deep zoom stops at the minimum span
+        let mut z = (0.0, 100.0);
+        for _ in 0..40 {
+            z = zoom_view(z, 0.0, 100.0, 0.5, 10.0);
+        }
+        assert!((z.1 - MIN_SPAN_SECS).abs() < 1e-9);
+        assert!(z.0 >= 0.0 && z.0 + z.1 <= 100.0 + 1e-9);
+        // a clip shorter than the minimum span: the window is the whole clip
+        assert_eq!(zoom_view((0.0, 0.2), 0.0, 0.2, 0.5, 0.1), (0.0, 0.2));
+    }
+
+    #[test]
+    fn a_new_range_drag_is_ordered_clamped_to_the_free_gap_and_ignores_tiny_drags() {
+        let t = Time::from_secs;
+        // dragged to the left: ordered
+        assert_eq!(
+            new_range_bounds(t(20), t(10), t(0), t(100)),
+            Some((t(10), t(20)))
+        );
+        // never crosses a neighbour (the gap is 30..50)
+        assert_eq!(
+            new_range_bounds(t(35), t(90), t(30), t(50)),
+            Some((t(35), t(50)))
+        );
+        assert_eq!(
+            new_range_bounds(t(35), t(1), t(30), t(50)),
+            Some((t(30), t(35)))
+        );
+        // a click or a 10 ms drag adds nothing
+        assert_eq!(new_range_bounds(t(5), t(5), t(0), t(100)), None);
+        assert_eq!(
+            new_range_bounds(
+                t(5),
+                t(5).checked_add(Time::from_hns(100_000)).unwrap(),
+                t(0),
+                t(100)
+            ),
+            None
+        );
+        // exactly the minimum is accepted
+        assert!(
+            new_range_bounds(
+                t(5),
+                t(5).checked_add(min_new_range()).unwrap(),
+                t(0),
+                t(100)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn solo_silences_every_other_track_in_the_preview_only() {
+        assert!(!preview_silent(false, None, 0));
+        assert!(preview_silent(true, None, 0));
+        assert!(
+            !preview_silent(false, Some(1), 1),
+            "the soloed track is heard"
+        );
+        assert!(preview_silent(false, Some(1), 0), "the others are not");
+        assert!(
+            preview_silent(true, Some(1), 1),
+            "a muted track stays muted even when soloed"
+        );
+    }
+
+    #[test]
+    fn a_non_zero_origin_and_the_end_of_the_clip_are_respected() {
+        // clip begins at 10 s and lasts 60 s
+        assert_eq!(fit_view(10.0, 60.0), (10.0, 60.0));
+        let p = pan_view((10.0, 20.0), 10.0, 60.0, -50.0);
+        assert_eq!(p, (10.0, 20.0), "cannot pan before the origin");
+        let q = pan_view((10.0, 20.0), 10.0, 60.0, 500.0);
+        assert_eq!(q, (50.0, 20.0), "cannot pan past the end (10 + 60 - 20)");
+        // garbage in, valid window out
+        let c = clamp_view((f64::NAN, f64::INFINITY), 10.0, 60.0);
+        assert_eq!(c, (10.0, 60.0));
+        let d = clamp_view((1000.0, 5.0), 10.0, 60.0);
+        assert!((d.0 - 65.0).abs() < 1e-9 && (d.1 - 5.0).abs() < 1e-9);
+    }
 
     #[test]
     fn exact_time_entry_parses_every_documented_form_without_rounding() {

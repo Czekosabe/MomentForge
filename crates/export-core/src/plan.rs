@@ -10,7 +10,7 @@ use crate::budget::{
 };
 use crate::caps::{Capabilities, EncoderCap, Problem, Source, validate};
 use crate::geometry::{FpsPlan, Geometry, GeometryError, compute as compute_geometry};
-use crate::request::{ExportRequest, QualityMode};
+use crate::request::{AudioMode, ExportRequest, MIX_SAMPLE_RATE, QualityMode};
 
 /// Lowest video bit rate (kbit/s) worth encoding in a size-limited export (below it the picture is not usable at any resolution a person chooses).
 pub const MIN_VIDEO_KBPS: u32 = 100;
@@ -22,8 +22,34 @@ pub const QUALITY_MAXRATE_KBPS: u32 = 40_000;
 pub struct FileInput {
     /// Position among the files.
     pub index: usize,
-    /// Duration of the picture span of this file (microseconds), the sum of its ranges.
+    /// Duration of the picture span of this file (microseconds), the sum of its ranges. Used for sizes and budgets (rounded).
     pub duration_us: u64,
+    /// The EXACT duration (seconds as a fraction) and the number of source pictures of the file, when the edit core knows them (L-105, Task 017-R).
+    /// With it the number of output pictures is computed from exact values; without it (older callers, tests) from `duration_us`.
+    pub exact: Option<ExactSpan>,
+}
+
+/// The exact extent of one output file: the sum of its picture spans as a fraction of a second and the number of source pictures it contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactSpan {
+    /// Numerator of the duration in seconds.
+    pub num: u128,
+    /// Denominator of the duration in seconds (> 0).
+    pub den: u128,
+    /// Source pictures inside the file (the sum over its segments).
+    pub source_frames: u64,
+}
+
+impl FileInput {
+    /// A file known only by its rounded duration (tests, tools without an exact plan).
+    #[must_use]
+    pub fn rounded(index: usize, duration_us: u64) -> FileInput {
+        FileInput {
+            index,
+            duration_us,
+            exact: None,
+        }
+    }
 }
 
 /// One audio track that will be written (chosen in the edit document).
@@ -155,13 +181,28 @@ impl std::fmt::Display for PlanError {
 }
 
 /// Frames a file of `duration_us` has at the output rate.
-fn frames_for(duration_us: u64, src_fps: (u32, u32), fps: FpsPlan) -> u64 {
-    let (n, d) = match fps {
-        FpsPlan::Passthrough => (u64::from(src_fps.0.max(1)), u64::from(src_fps.1.max(1))),
-        FpsPlan::Constant { num, den } => (u64::from(num), u64::from(den.max(1))),
-    };
-    u64::try_from((u128::from(duration_us) * u128::from(n)).div_ceil(1_000_000 * u128::from(d)))
-        .unwrap_or(u64::MAX)
+fn frames_for(f: &FileInput, src_fps: (u32, u32), fps: FpsPlan) -> u64 {
+    // DEFINITION (L-105, Task 017-R), verified against an independent decode of the written files (scripts/l105-*.ps1):
+    //  * pictures are kept as they are (`Passthrough`): the number of output pictures is the number of source pictures of the selection (exact, a count);
+    //  * a constant rate `R` (conversion): the output has `ceil(D * R)` pictures, D being the EXACT duration of the selection (a fraction, NOT rounded to a
+    //    microsecond: 20/3 s at 30 fps is 200 pictures, not 201). The last output picture may last up to one output picture beyond the selection.
+    match (fps, f.exact) {
+        (FpsPlan::Passthrough, Some(x)) => x.source_frames,
+        (FpsPlan::Constant { num, den }, Some(x)) if x.den > 0 => {
+            u64::try_from((x.num * u128::from(num)).div_ceil(x.den * u128::from(den.max(1))))
+                .unwrap_or(u64::MAX)
+        }
+        _ => {
+            let (n, d) = match fps {
+                FpsPlan::Passthrough => (u64::from(src_fps.0.max(1)), u64::from(src_fps.1.max(1))),
+                FpsPlan::Constant { num, den } => (u64::from(num), u64::from(den.max(1))),
+            };
+            u64::try_from(
+                (u128::from(f.duration_us) * u128::from(n)).div_ceil(1_000_000 * u128::from(d)),
+            )
+            .unwrap_or(u64::MAX)
+        }
+    }
 }
 
 /// Builds the plan, or says why not. Does everything that can be decided without encoding, so an impossible request is refused BEFORE the first byte.
@@ -179,17 +220,40 @@ pub fn build(
     let validated = validate(req, source, caps).map_err(PlanError::Invalid)?;
     let geometry = compute_geometry(&source.video, req.resolution, req.fps, &validated.encoder)
         .map_err(PlanError::Geometry)?;
-    let audio: Vec<AudioOut> = tracks
-        .iter()
-        .map(|t| AudioOut {
-            id: t.id.clone(),
-            kbps: req.audio_kbps_of(&t.id),
-            gain: t.gain,
-        })
-        .collect();
+    // the streams that will exist in the output: one per track, ONE mixed stream, or none (the budget below counts exactly these)
+    let mixed;
+    let (audio, tracks): (Vec<AudioOut>, &[TrackInput]) = match req.audio_mode {
+        AudioMode::Separate => (
+            tracks
+                .iter()
+                .map(|t| AudioOut {
+                    id: t.id.clone(),
+                    kbps: req.audio_kbps_of(&t.id),
+                    gain: t.gain,
+                })
+                .collect(),
+            tracks,
+        ),
+        AudioMode::Mix if !tracks.is_empty() => {
+            mixed = [TrackInput {
+                id: "mix".to_string(),
+                sample_rate: MIX_SAMPLE_RATE,
+                gain: 1.0,
+            }];
+            (
+                vec![AudioOut {
+                    id: "mix".to_string(),
+                    kbps: req.audio_kbps_of("mix"),
+                    gain: 1.0,
+                }],
+                &mixed[..],
+            )
+        }
+        AudioMode::Mix | AudioMode::None => (Vec::new(), &[][..]),
+    };
     let mut out = Vec::new();
     for f in files {
-        let frames = frames_for(f.duration_us, source.video.fps, geometry.fps);
+        let frames = frames_for(f, source.video.fps, geometry.fps);
         let secs_up = f.duration_us.div_ceil(1_000_000).max(1);
         let audio_total: u64 = audio
             .iter()
@@ -367,7 +431,10 @@ impl ExportPlan {
         rows.push((
             "Ścieżki audio".to_string(),
             if self.audio.is_empty() {
-                "brak (wszystkie wyłączone)".to_string()
+                match self.request.audio_mode {
+                    AudioMode::None => "bez dźwięku (wybrano eksport bez audio)".to_string(),
+                    _ => "brak (wszystkie wyłączone)".to_string(),
+                }
             } else {
                 self.audio
                     .iter()
@@ -472,11 +539,84 @@ mod tests {
         durs_s
             .iter()
             .enumerate()
-            .map(|(i, s)| FileInput {
-                index: i,
-                duration_us: s * 1_000_000,
-            })
+            .map(|(i, s)| FileInput::rounded(i, s * 1_000_000))
             .collect()
+    }
+
+    /// A file of the exact extent `num/den` seconds containing `frames` source pictures.
+    fn exact_file(num: u128, den: u128, frames: u64) -> Vec<FileInput> {
+        vec![FileInput {
+            index: 0,
+            duration_us: u64::try_from((num * 1_000_000).div_ceil(den)).unwrap(),
+            exact: Some(ExactSpan {
+                num,
+                den,
+                source_frames: frames,
+            }),
+        }]
+    }
+
+    fn frames_of(files: &[FileInput], fps: crate::request::FpsChoice) -> u64 {
+        let r = ExportRequest {
+            fps,
+            ..ExportRequest::default()
+        };
+        build(
+            &r,
+            &source((30, 1)),
+            &caps(),
+            files,
+            &tracks(1),
+            OverheadModel::PROPOSAL,
+        )
+        .unwrap()
+        .files[0]
+            .video_frames
+    }
+
+    /// L-105 (Task 017-R, EXP-L105-03): the number of output pictures is computed from the EXACT duration, not from a duration rounded to a microsecond.
+    #[test]
+    fn frames_come_from_the_exact_duration() {
+        use crate::request::FpsChoice;
+        // 20/3 s = 6.6666667 s; the rounded duration (6 666 667 µs) times 30 is 200.00001 and used to give 201
+        let f = exact_file(20, 3, 200);
+        assert_eq!(
+            frames_of(&f, FpsChoice::Source),
+            200,
+            "kept pictures: the count of source pictures"
+        );
+        assert_eq!(
+            frames_of(&f, FpsChoice::AtMost(30)),
+            200,
+            "same rate as the source: nothing converted"
+        );
+        assert_eq!(f[0].duration_us, 6_666_667);
+        // conversion: ceil(D * R) with the exact D
+        assert_eq!(
+            frames_of(&f, FpsChoice::AtMost(24)),
+            160,
+            "20/3 * 24 = 160 exactly"
+        );
+        assert_eq!(frames_of(&f, FpsChoice::AtMost(20)), 134, "133.33 -> 134");
+        assert_eq!(
+            frames_of(&f, FpsChoice::AtMost(15)),
+            100,
+            "100 exactly, not 101"
+        );
+        // 193 pictures at 30 fps = 193/30 s
+        let g = exact_file(193, 30, 193);
+        assert_eq!(frames_of(&g, FpsChoice::Source), 193);
+        assert_eq!(frames_of(&g, FpsChoice::AtMost(24)), 155, "154.4 -> 155");
+        assert_eq!(frames_of(&g, FpsChoice::AtMost(15)), 97, "96.5 -> 97");
+    }
+
+    /// Without an exact extent (a caller that only knows the rounded duration) the previous rule still holds.
+    #[test]
+    fn frames_fall_back_to_the_rounded_duration() {
+        use crate::request::FpsChoice;
+        let f = files(&[2]);
+        assert_eq!(frames_of(&f, FpsChoice::Source), 60);
+        assert_eq!(frames_of(&f, FpsChoice::AtMost(24)), 48);
     }
 
     fn limit_req(bytes: u64) -> ExportRequest {
@@ -484,6 +624,54 @@ mod tests {
             quality: QualityMode::MaxSize(ByteLimit::from_bytes(bytes).unwrap()),
             ..ExportRequest::default()
         }
+    }
+
+    fn audio_plan(mode: AudioMode, n: usize, limit: u64) -> ExportPlan {
+        build(
+            &ExportRequest {
+                audio_mode: mode,
+                ..limit_req(limit)
+            },
+            &source((60, 1)),
+            &caps(),
+            &files(&[60]),
+            &tracks(n),
+            OverheadModel::PROPOSAL,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn audio_modes_write_separate_streams_one_mix_or_none() {
+        assert_eq!(
+            audio_plan(AudioMode::Separate, 3, 25_000_000).audio.len(),
+            3
+        );
+        let mix = audio_plan(AudioMode::Mix, 3, 25_000_000);
+        assert_eq!(mix.audio.len(), 1);
+        assert_eq!(mix.audio[0].id, "mix");
+        assert_eq!(audio_plan(AudioMode::None, 3, 25_000_000).audio.len(), 0);
+        // no tracks at all: a mix has nothing to mix
+        assert!(audio_plan(AudioMode::Mix, 0, 25_000_000).audio.is_empty());
+    }
+
+    #[test]
+    fn the_size_budget_counts_exactly_the_streams_that_exist() {
+        let video_kbps = |p: &ExportPlan| match p.files[0].rate {
+            RateControl::SizeLimited {
+                initial_video_kbps, ..
+            } => initial_video_kbps,
+            other => panic!("{other:?}"),
+        };
+        let sep = audio_plan(AudioMode::Separate, 5, 25_000_000);
+        let mix = audio_plan(AudioMode::Mix, 5, 25_000_000);
+        let none = audio_plan(AudioMode::None, 5, 25_000_000);
+        // five separate tracks take 5 x 160 kbit/s from the picture, the mix 1 x 160, no audio nothing
+        assert!(video_kbps(&sep) < video_kbps(&mix));
+        assert!(video_kbps(&mix) < video_kbps(&none));
+        let b = |p: &ExportPlan| p.files[0].budget.unwrap().audio_bytes;
+        assert_eq!(b(&sep), 5 * b(&mix));
+        assert_eq!(b(&none), 0);
     }
 
     #[test]
@@ -622,6 +810,7 @@ mod tests {
     fn an_invalid_request_lists_every_reason_and_builds_nothing() {
         let r = ExportRequest {
             container: Container::WebM,
+            max_attempts: 0,
             ..limit_req(25_000_000)
         };
         let e = build(
