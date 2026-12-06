@@ -216,6 +216,25 @@ CREATE TABLE saved_views(
 );
 ";
 
+/// Version 4 (Task 017-U): descriptions of unfinished edits (autosave). One row per SOURCE IDENTITY (the content fingerprint), never per path text, so
+/// moving or renaming a recording keeps its unfinished edit. The payload is the small text of `edit_core::project` (ranges, track settings, view), never
+/// media. `seq` orders writes (a late writer with a lower `seq` is refused); `state` 2 is a tombstone left by a deliberate discard, so a delayed write
+/// cannot bring a discarded edit back. The table is new: no existing table or row is touched.
+pub const SCHEMA_V4: &str = "
+CREATE TABLE edit_projects(
+  identity TEXT PRIMARY KEY,
+  last_path TEXT NOT NULL,
+  last_path_key TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  state INTEGER NOT NULL DEFAULT 0,
+  range_count INTEGER NOT NULL DEFAULT 0,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
 /// The migrations of this build, in order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -229,6 +248,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         sql: SCHEMA_V3,
+    },
+    Migration {
+        version: 4,
+        sql: SCHEMA_V4,
     },
 ];
 

@@ -24,5 +24,7 @@ pub mod isolated;
 pub mod job;
 pub mod jobs;
 pub mod save;
+pub mod timeline_thumbs;
+pub mod timeline_wave;
 pub mod verify;
 pub mod verify_exact;

@@ -722,3 +722,242 @@ fn check_root(root: &std::path::Path) -> std::result::Result<(), String> {
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// targeted update of explicit paths (Task 017-U, REQ-LIB-02: the watcher)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// Most explicit paths one targeted update handles; more than this is the caller's cue to run a full (reconciling) scan instead.
+pub const MAX_TARGETS: usize = 512;
+/// Most files one targeted update collects from directories named among the paths.
+pub const MAX_TARGET_FILES: usize = 4096;
+
+/// What a targeted update found out about one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathResult {
+    /// The file is in the index; `state` is its `MetaState` (as stored) and `changed` tells whether this update touched the row.
+    Indexed {
+        /// Stored metadata state.
+        state: i64,
+    },
+    /// The path no longer exists: the clips under it were marked missing (never deleted).
+    MarkedMissing(usize),
+    /// The path cannot be read now (access, sharing): the clips under it were marked unavailable.
+    MarkedUnavailable(usize),
+    /// Not handled, with the reason (outside the folder, not a media extension, reparse point, ...).
+    Skipped(&'static str),
+}
+
+/// Result of [`Library::scan_paths`].
+#[derive(Debug, Clone, Default)]
+pub struct PathsReport {
+    /// Counters (same meaning as in a full scan).
+    pub progress: ScanProgress,
+    /// One entry per explicit path.
+    pub results: Vec<(PathBuf, PathResult)>,
+    /// More files than [`MAX_TARGET_FILES`] were found below directories: the rest was not looked at, run a full scan.
+    pub truncated: bool,
+}
+
+impl Library {
+    /// Updates the index for explicit paths only (no walk of the whole folder, no reconcile): a file that exists and is a supported media file is
+    /// probed when new or changed (the same decision as a full scan, so an unchanged file costs one lookup); a path that is gone marks the clips under
+    /// it MISSING; a directory path is walked (bounded). Nothing is ever deleted, no file is touched.
+    ///
+    /// The caller decides readiness (a file still being written must not be passed here yet); `opts.settle_ms` still applies as a second guard.
+    ///
+    /// # Errors
+    /// Database errors; an unknown folder.
+    pub fn scan_paths(
+        &mut self,
+        folder_id: i64,
+        targets: &[PathBuf],
+        opts: &ScanOptions,
+        cancel: &CancelToken,
+    ) -> Result<PathsReport> {
+        let folder = self
+            .folder(folder_id)?
+            .ok_or_else(|| LibraryError::Invalid("unknown folder".into()))?;
+        let mut rep = PathsReport::default();
+        let root = PathBuf::from(&folder.path);
+        let root_key = paths::path_key(&folder.path);
+        let reachable = check_root(&root).is_ok();
+        let mut cands: Vec<Candidate> = Vec::new();
+        let mut files_budget = MAX_TARGET_FILES;
+        for target in targets.iter().take(MAX_TARGETS) {
+            let Some(tstr) = target.to_str() else {
+                rep.results
+                    .push((target.clone(), PathResult::Skipped("non-unicode name")));
+                continue;
+            };
+            let key = paths::path_key(tstr);
+            if !reachable {
+                rep.results
+                    .push((target.clone(), PathResult::Skipped("folder unavailable")));
+                continue;
+            }
+            if key != root_key && !paths::is_under(&key, &root_key) {
+                rep.results
+                    .push((target.clone(), PathResult::Skipped("outside the folder")));
+                continue;
+            }
+            if !folder.recursive
+                && key != root_key
+                && target
+                    .parent()
+                    .map(|p| paths::path_key(&p.to_string_lossy()))
+                    != Some(root_key.clone())
+            {
+                rep.results.push((
+                    target.clone(),
+                    PathResult::Skipped("sub-folder of a non-recursive folder"),
+                ));
+                continue;
+            }
+            match std::fs::symlink_metadata(target) {
+                Ok(md) if paths::is_reparse_point(&md) && !opts.follow_reparse => {
+                    rep.progress.skipped_reparse += 1;
+                    rep.results
+                        .push((target.clone(), PathResult::Skipped("reparse point")));
+                }
+                Ok(md) if md.is_dir() => {
+                    let mut stack = vec![(target.clone(), 0usize)];
+                    while let Some((dir, depth)) = stack.pop() {
+                        let Ok(rd) = std::fs::read_dir(&dir) else {
+                            rep.progress.dir_errors += 1;
+                            continue;
+                        };
+                        for entry in rd.flatten() {
+                            let Ok(md) = entry.metadata() else { continue };
+                            if paths::is_reparse_point(&md) && !opts.follow_reparse {
+                                rep.progress.skipped_reparse += 1;
+                                continue;
+                            }
+                            if md.is_dir() {
+                                if folder.recursive && depth < opts.max_depth {
+                                    stack.push((entry.path(), depth + 1));
+                                }
+                            } else if md.is_file() {
+                                if files_budget == 0 {
+                                    rep.truncated = true;
+                                    break;
+                                }
+                                if let Some(c) = candidate_of(&entry.path(), &md) {
+                                    files_budget -= 1;
+                                    cands.push(c);
+                                }
+                            }
+                        }
+                    }
+                    rep.results
+                        .push((target.clone(), PathResult::Skipped("directory walked")));
+                }
+                Ok(md) if md.is_file() => match candidate_of(target, &md) {
+                    Some(c) => {
+                        rep.progress.files_seen += 1;
+                        cands.push(c);
+                    }
+                    None => rep
+                        .results
+                        .push((target.clone(), PathResult::Skipped("not a media file"))),
+                },
+                Ok(_) => rep
+                    .results
+                    .push((target.clone(), PathResult::Skipped("not a file"))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let n = self.mark_under(folder_id, &key, 2)?;
+                    rep.progress.marked_missing += n as u64;
+                    rep.results
+                        .push((target.clone(), PathResult::MarkedMissing(n)));
+                }
+                Err(_) => {
+                    let n = self.mark_under(folder_id, &key, 3)?;
+                    rep.progress.marked_unavailable += n as u64;
+                    rep.results
+                        .push((target.clone(), PathResult::MarkedUnavailable(n)));
+                }
+            }
+        }
+        if !cands.is_empty() && !cancel.is_cancelled() {
+            let gen_no = self.next_generation()?;
+            let folder_keys: HashMap<i64, String> = self
+                .list_folders()?
+                .into_iter()
+                .map(|f| (f.id, paths::path_key(&f.path)))
+                .collect();
+            let game = clean_game(folder.default_game.as_deref());
+            let keys: Vec<(PathBuf, String)> = cands
+                .iter()
+                .map(|c| (PathBuf::from(&c.path), c.key.clone()))
+                .collect();
+            while !cands.is_empty() {
+                let n = cands.len().min(opts.batch.max(1));
+                let mut batch: Vec<Candidate> = cands.drain(..n).collect();
+                self.process_batch(
+                    &mut batch,
+                    folder_id,
+                    &folder_keys,
+                    game.as_deref(),
+                    gen_no,
+                    opts,
+                    cancel,
+                    &mut rep.progress,
+                )?;
+            }
+            for (path, key) in keys {
+                let state: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT meta_state FROM clips WHERE path_key = ?1",
+                        [&key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                rep.results.push((
+                    path,
+                    state.map_or(PathResult::Skipped("not indexed (cancelled)"), |state| {
+                        PathResult::Indexed { state }
+                    }),
+                ));
+            }
+        }
+        Ok(rep)
+    }
+
+    /// Marks the clips of this folder at `key` (or below it) with `availability` (2 missing, 3 unavailable); returns how many rows changed.
+    fn mark_under(&mut self, folder_id: i64, key: &str, availability: i64) -> Result<usize> {
+        let prefix = format!("{}{}", key.trim_end_matches('\\'), '\\');
+        let tx = self.immediate_tx()?;
+        let n = tx.execute(
+            "UPDATE clips SET availability = ?3
+             WHERE availability != ?3 AND (path_key = ?1 OR substr(path_key, 1, ?4) = ?2)
+               AND id IN (SELECT clip_id FROM clip_folders WHERE folder_id = ?5)",
+            params![
+                key,
+                prefix,
+                availability,
+                i64::try_from(prefix.chars().count()).unwrap_or(0),
+                folder_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+/// A scan candidate for a file, or `None` when it is not a supported media file (or is one of our own temporary files).
+fn candidate_of(path: &std::path::Path, md: &std::fs::Metadata) -> Option<Candidate> {
+    let name = path.file_name()?.to_str()?;
+    if !paths::is_supported_name(name) || name.contains(".mf-tmp-") {
+        return None;
+    }
+    let full = path.to_str()?;
+    Some(Candidate {
+        key: paths::path_key(full),
+        path: full.to_string(),
+        name: name.to_string(),
+        size: i64::try_from(md.len()).unwrap_or(i64::MAX),
+        modified_ms: paths::unix_ms(md.modified()),
+        created_ms: paths::unix_ms(md.created()),
+    })
+}

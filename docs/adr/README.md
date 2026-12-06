@@ -61,3 +61,6 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0046](0046-doc07-commit-delta.md) | Dwufazowe sprawdzanie liczby commitów DOC-07 (D-091) | **Rekomendowany** (Task 017, poprawka bramki) |
 | [0047](0047-picture-count-and-mp4-without-edit-list.md) | Liczba obrazów wyniku eksportu i MP4 bez listy edycji (D-092, D-093) | **Rekomendowany** (Task 017-R) |
 | [0048](0048-output-integrity-validation.md) | Integralność pliku wynikowego: przepisanie MP4 i walidacja przez dekodowanie (D-094, D-095, D-096) | **Rekomendowany** (Task 017-S) |
+| [0049](0049-timeline-assets-helper-service.md) | Miniatury i przebiegi fali osi czasu jako ograniczone usługi z jednym helperem (D-098, D-099) | **Rekomendowany** (Task 017-T) |
+| [0050](0050-autosave-and-folder-watcher.md) | Autosave opisu edycji, watcher folderów, wspólna weryfikacja zestawu FFmpeg, tożsamość klipu w edytorze (D-100…D-102, D-104, D-105) | **Rekomendowany** (Task 017-U) |
+| [0051](0051-armed-overlapped-folder-watch.md) | Watcher folderów: uzbrojenie przy starcie, wywołanie nakładkowe, ograniczona kolejka, weryfikacja FFmpeg związana z folderem (D-106, D-107) | **Rekomendowany** (Task 017-V) |

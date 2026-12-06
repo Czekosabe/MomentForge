@@ -269,7 +269,7 @@ impl ClipQuery {
 pub struct ClipRow {
     /// Row id.
     pub id: i64,
-    /// Stable identifier (thumbnail cache key part).
+    /// Stable identifier (thumbnail cache key part). NOT the content identity: see [`ClipRow::identity`].
     pub uid: String,
     /// Full path.
     pub path: String,
@@ -311,11 +311,14 @@ pub struct ClipRow {
     pub state: ClipState,
     /// Favourite.
     pub favorite: bool,
+    /// Content identity of the file (`fp2-…`; a placeholder such as `wip-`/`weak-`/`legacy-` until the file could be fingerprinted). This, not
+    /// [`ClipRow::uid`], is what user data and stored edits are keyed by. Empty only for a row without an identity.
+    pub identity: String,
 }
 
 const ROW_COLUMNS: &str = "c.id, c.uid, c.path, c.file_name, c.folder_id, c.size_bytes, c.created_ms, c.modified_ms, c.recorded_ms, c.sort_date_ms,
     c.duration_ms, c.container, c.video_codec, c.width, c.height, c.fps_milli, c.audio_tracks, c.game, c.meta_state, c.meta_error,
-    c.availability, COALESCE(u.favorite, 0)";
+    c.availability, COALESCE(u.favorite, 0), COALESCE(c.identity, '')";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
     Ok(ClipRow {
@@ -341,6 +344,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
         meta_error: r.get(19)?,
         state: ClipState::from_i64(r.get(20)?),
         favorite: r.get::<_, i64>(21)? != 0,
+        identity: r.get(22)?,
     })
 }
 

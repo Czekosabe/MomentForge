@@ -13,7 +13,7 @@
 | ID | Wymaganie | Pri | Faza |
 |---|---|---|---|
 | REQ-LIB-01 | Dowolna liczba folderów z multimediami; opcjonalnie podfoldery | MUST | 02 |
-| REQ-LIB-02 | Wykrywanie nowych, przeniesionych i usuniętych plików (watcher + skan uzgadniający) | MUST | 02 |
+| REQ-LIB-02 | Wykrywanie nowych, przeniesionych i usuniętych plików (watcher + skan uzgadniający) | MUST | 02 — **zrealizowane lokalnie (Task 017-U/017-V, nieopublikowane):** LIB-WATCH-01 14/14, WATCH-R00…R06 PASS, okno W1–W4 PASS; L-129 otwarte (zasoby sieciowe, brak okresowego skanowania) |
 | REQ-LIB-03 | Import nagrań z innych aplikacji (w tym GG, OBS) **bez kopiowania** do własnego katalogu | MUST | 02 |
 | REQ-LIB-04 | Szybkie miniaturki generowane leniwie, z budżetem cache na dysku (limit rozmiaru, polityka wygaszania) | MUST | 02 |
 | REQ-LIB-05 | Sortowanie, filtrowanie, wyszukiwanie; grupowanie po grze, dacie, folderze, tagu | MUST | 02 |
@@ -281,8 +281,9 @@ Stan realizacji wymagań edytora (checkpoint rozwojowy, materiał syntetyczny, s
 | REQ-EDT-01 (oś czasu, początek/koniec, podgląd) | zrealizowane częściowo | oś, dokładne wpisanie czasu, podgląd; ocena obsługi myszą ręczna (L-84) |
 | REQ-EDT-02 (wycinanie ze środka) | zrealizowane | zapis dwóch zakresów jako jeden plik bez środka (EDIT-07) |
 | REQ-EDT-03 (undo/redo) | zrealizowane | 200 kroków, przeciągnięcie = 1 krok (testy `edit-core`) |
-| REQ-EDT-04 (audio per ścieżka) | zrealizowane częściowo | mute/gain/włączenie per ścieżka w podglądzie i w zapisie; **brak przebiegów falowych**; wtopienie głośności blokuje zapis szybki |
-| REQ-EDT-05, REQ-EDT-06 | niezrealizowane | kadrowanie; zapis projektów i odzyskiwanie sesji (brak trwałości listy zakresów) |
+| REQ-EDT-04 (audio per ścieżka) | zrealizowane częściowo | mute/gain/włączenie per ścieżka w podglądzie i w zapisie; przebiegi falowe i miniatury osi czasu lokalnie (Task 017-T, nieopublikowane); wtopienie głośności blokuje zapis szybki |
+| REQ-EDT-05 | niezrealizowane | kadrowanie |
+| REQ-EDT-06 | **zrealizowane lokalnie (Task 017-U, nieopublikowane)** | autosave opisu edycji w SQLite i odzyskiwanie po restarcie/awarii procesu: EDT-PROJECT-01 8/8 PASS, UX-FINAL-01 17/17 PASS (`g6`); granice: najdłuższy czas niezapisanej zmiany ≈ 3 s + zapis, brak odporności na utratę zasilania, „odłożone” tylko w pamięci (L-128) |
 | REQ-EDT-07 (niedestrukcyjność) | zrealizowane | oryginał tylko do odczytu; SHA-256 przed/po (EDIT-12 PASS) |
 | REQ-EDT-08…10 | zrealizowane | wiele zakresów (limit 1000), dodawanie/usuwanie/edycja granic, podgląd z pominięciem odrzuconych części |
 | REQ-EDT-11 (jeden film albo osobne) | zrealizowane (zapis szybki) | EDIT-07/08 |

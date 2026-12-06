@@ -445,3 +445,7 @@ Poniżej wiersze rejestru dla pakietów dodanych przez `eframe 0.37.0` (wersje i
 ## Task 016 — zależności
 
 Brak nowych zależności zewnętrznych (Cargo.lock bez nowych pakietów względem Task 015; Q-12 PASS). Narzędzia pomiarowe: przypięty `ffprobe`/`ffmpeg` n8.1.3 (LGPL, lokalnie, **nie** w repozytorium).
+
+**Task 017-U (2026-12-06):** bez nowego pakietu. Crate `windows` 0.62.2 (już w drzewie) w `crates/library-app` z trzema dodatkowymi flagami funkcji (`Win32_Security`, `Win32_Storage_FileSystem`, `Win32_System_IO`) dla obserwacji folderów (`fswatch.rs`, [ADR 0050](adr/0050-autosave-and-folder-watcher.md), D-102); `Cargo.lock` bez zmian pakietów.
+
+**Task 017-V (2026-12-06):** bez nowego pakietu; do `crates/library-app` dodana jedna flaga funkcji crate'a `windows` 0.62.2 (już w drzewie): `Win32_System_Threading` (zdarzenia `CreateEventW`/`SetEvent`/`WaitForMultipleObjects` dla nakładkowych powiadomień o katalogu, [ADR 0051](adr/0051-armed-overlapped-folder-watch.md)); `Cargo.lock` bez zmian pakietów.

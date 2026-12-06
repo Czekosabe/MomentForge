@@ -747,6 +747,44 @@ pub struct HelperTools {
     held: Vec<PinnedFile>,
 }
 
+/// One verification of the pinned FFmpeg set shared by the services of ONE editor session (Task 017-U, the ~345 MiB of reads per editor open: the thumbnail
+/// and the waveform service each hashed the whole set, ~173 MiB, so the editor read it twice). The first caller verifies (the others wait for it and take
+/// the same result); the verified files stay held while any clone of the cell is alive. The guarantee is the one of [`HelperTools::verify`]; nothing is
+/// remembered beyond the session (a new editor session verifies again), and a failure is remembered for the session like before.
+#[derive(Clone, Debug, Default)]
+pub struct SharedTools {
+    cell: std::sync::Arc<std::sync::Mutex<VerifiedOnce>>,
+}
+
+/// The remembered outcome of the one verification of a [`SharedTools`] cell: the folder as it was given, and the tools or the reason they cannot be used.
+type VerifiedOnce = Option<(PathBuf, Result<std::sync::Arc<HelperTools>, String>)>;
+
+impl SharedTools {
+    /// The verified tools of `ffmpeg_dir`, verifying them on the first call only. A verdict is only ever reused for the SAME folder it was given for
+    /// (Task 017-V): another folder is verified on its own and its result is not remembered; a folder whose files differ from the pinned set is never
+    /// accepted through a verdict of another folder.
+    pub fn get(&self, ffmpeg_dir: &Path) -> Result<std::sync::Arc<HelperTools>, String> {
+        let mut g = self
+            .cell
+            .lock()
+            .map_err(|_| "the tools verification lock is poisoned".to_string())?;
+        match g.as_ref() {
+            Some((dir, verdict)) if dir == ffmpeg_dir => return verdict.clone(),
+            Some(_) => return HelperTools::verify(ffmpeg_dir).map(std::sync::Arc::new),
+            None => {}
+        }
+        let verdict = HelperTools::verify(ffmpeg_dir).map(std::sync::Arc::new);
+        *g = Some((ffmpeg_dir.to_path_buf(), verdict.clone()));
+        verdict
+    }
+
+    /// Whether a verification ran through this cell (for tests and diagnostics).
+    #[must_use]
+    pub fn verified_once(&self) -> bool {
+        self.cell.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+}
+
 impl HelperTools {
     /// Verifies the whole pinned set of `ffmpeg_dir` (see [`HELPER_PINS`]) and keeps it open without write/delete sharing.
     pub fn verify(ffmpeg_dir: &Path) -> Result<Self, String> {
@@ -976,6 +1014,96 @@ pub fn exact_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_tools_verify_once_per_cell_and_a_failure_is_remembered() {
+        let cell = SharedTools::default();
+        assert!(!cell.verified_once());
+        let missing = std::env::temp_dir().join("mf-no-such-ffmpeg-dir-017u");
+        let a = cell.get(&missing);
+        assert!(a.is_err());
+        assert!(cell.verified_once());
+        // a clone is the same cell: the same folder is not verified again within the session, the failure is remembered
+        let b = cell.clone().get(&missing);
+        assert_eq!(a.unwrap_err(), b.unwrap_err());
+        // another folder never inherits the verdict of the first one (Task 017-V): it is verified on its own (and fails here: it is not the pinned set)
+        assert!(cell.clone().get(Path::new(".")).is_err());
+        // a new session (a new cell) verifies again
+        assert!(!SharedTools::default().verified_once());
+    }
+
+    /// The pinned FFmpeg set of this checkout, if present (tests that need it are `#[ignore]`d and run explicitly).
+    fn pinned_ffmpeg_dir() -> Option<PathBuf> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/ffmpeg-lgpl");
+        fn find(d: &Path) -> Option<PathBuf> {
+            for e in std::fs::read_dir(d).ok()?.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.join("avcodec-62.dll").exists() && p.join("ffmpeg.exe").exists() {
+                        return Some(p);
+                    }
+                    if let Some(f) = find(&p) {
+                        return Some(f);
+                    }
+                }
+            }
+            None
+        }
+        find(&root)
+    }
+
+    /// Task 017-V: sharing one verification between services must not weaken the identity check. With the REAL pinned set: the genuine folder is
+    /// accepted and its files are held (no write sharing); a copy with ONE changed byte in a library is refused by every service of the session, and a
+    /// refusal is not turned into acceptance by a clone of the cell or by a later call.
+    #[test]
+    #[ignore = "needs the pinned FFmpeg set in tools/ffmpeg-lgpl (copies about 170 MiB to the temp folder)"]
+    fn shared_tools_still_refuse_a_changed_library_and_hold_the_verified_files() {
+        let Some(good) = pinned_ffmpeg_dir() else {
+            println!("SHAREDTOOLS|NOT RUN|the pinned FFmpeg set is not in tools/ffmpeg-lgpl");
+            return;
+        };
+        // genuine set: accepted by the first caller, the same Arc for the second, files held against writing
+        let cell = SharedTools::default();
+        let a = cell.get(&good).expect("the pinned set must verify");
+        let b = cell.clone().get(&good).expect("second service");
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "one verification, one result"
+        );
+        assert!(a.held_files() >= 8);
+        let dll = good.join("avcodec-62.dll");
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&dll).is_err(),
+            "a verified library must not be openable for writing while the tools are alive"
+        );
+        // tampered copy
+        let bad =
+            std::env::temp_dir().join(format!("mf-sharedtools-tamper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bad);
+        std::fs::create_dir_all(&bad).unwrap();
+        for e in std::fs::read_dir(&good).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), bad.join(e.file_name())).unwrap();
+            }
+        }
+        let victim = bad.join("avcodec-62.dll");
+        let mut bytes = std::fs::read(&victim).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        std::fs::write(&victim, &bytes).unwrap();
+        let tampered = SharedTools::default();
+        let first = tampered.get(&bad);
+        let second = tampered.clone().get(&bad); // the other service of the session
+        assert!(first.is_err(), "a changed library must be refused");
+        assert!(second.is_err(), "the other service must be refused as well");
+        // a verdict for the tampered folder is not a licence for another folder, and the genuine verdict is not a licence for the tampered one
+        assert!(
+            cell.clone().get(&bad).is_err(),
+            "the verdict of the genuine folder must not be reused for a changed copy"
+        );
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&bad);
+    }
 
     #[test]
     fn the_decode_check_counts_pictures_without_changing_them() {

@@ -59,6 +59,31 @@ fn blob(n: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+// ---- the row the UI works with carries the CONTENT identity (Task 017-U: a stored edit was keyed by the random uid) ------------------------------
+
+#[test]
+fn a_clip_row_carries_the_content_identity_not_the_random_uid() {
+    let t = TestDir::new("idr-row");
+    let root = t.join("rec");
+    std::fs::create_dir_all(&root).expect("dir");
+    write_aged(&root.join("a.mp4"), &good_mp4(120), 3600);
+    let db = t.join("data").join("library.db");
+    let mut lib = Library::open(&db).expect("open");
+    let f = lib.add_folder(&root, true, None).expect("add");
+    scan(&mut lib, f.id);
+    let r = row_named(&db, "a.mp4");
+    assert_eq!(r.identity, identity_of(&db, "a.mp4"));
+    assert!(
+        r.identity.starts_with("fp2-"),
+        "a fingerprinted clip: {}",
+        r.identity
+    );
+    assert_ne!(
+        r.identity, r.uid,
+        "the uid is a random row key, never the identity"
+    );
+}
+
 // ---- the fingerprint itself ----------------------------------------------------------------------------------------------------------------
 
 #[test]

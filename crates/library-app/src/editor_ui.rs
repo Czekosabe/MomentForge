@@ -8,6 +8,7 @@
 //!
 //! Texts shown to the user are Polish (the window's language); the code and comments are English.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -36,11 +37,19 @@ use editor::exact::{
 use editor::export::{ExportReport, ExportStatus, export_save};
 use editor::isolated::{Isolation, helper_next_to_exe};
 use editor::save::{Opened, SaveReport, fast_save_isolated, open_for_edit_isolated};
+use editor::timeline_thumbs::{
+    CACHE_BUDGET_BYTES, TILE_H, TILE_W, TileCache, TileKey, TimelineThumbs, step_ms_for,
+    visible_indices,
+};
+use editor::timeline_wave::{Column, TimelineWaves};
 use export_core::plan::{ExportPlan, FileInput, TrackInput};
 use export_core::queue::{CancelOutcome, ExportQueue, JobStatus};
 use player_ffmpeg::{Ffmpeg, FfmpegOptions, HwMode};
 
+use crate::autosave::Autosave;
+use crate::edit_project::{HeldChoice, Recovery, SessionProject};
 use crate::video::{Cmd as VCmd, Info};
+use edit_core::project::ViewState;
 
 const GREY: Color32 = Color32::from_gray(150);
 const WARN: Color32 = Color32::from_rgb(230, 150, 80);
@@ -333,6 +342,34 @@ struct Session {
     last_scrub: Instant,
     /// Visible window of the timeline: (start seconds, span seconds).
     view: (f64, f64),
+    /// Timeline thumbnails of this clip (Task 017-T, ADR 0049): one helper at a time, bounded caches; `None` without a configured FFmpeg folder.
+    thumbs: Option<TimelineThumbs>,
+    /// Tiles in memory (RGB, byte-bounded LRU).
+    thumb_cache: TileCache,
+    /// Textures of the tiles on screen (at most `MAX_THUMB_TEXTURES`): (texture, frame of the last use).
+    thumb_tex: HashMap<TileKey, (egui::TextureHandle, u64)>,
+    thumb_frame: u64,
+    /// Autosave and the stored edit of this source (Task 017-U).
+    project: SessionProject,
+    /// Per-track waveforms of this clip (Task 017-T part C, ADR 0049); `None` without FFmpeg or without audio tracks.
+    waves: Option<TimelineWaves>,
+    /// Columns of the lanes as last computed, with what they were computed for: (analysis version, window start, window span, width in pixels).
+    wave_cols: (Vec<Vec<Column>>, (u64, u64, u64, usize)),
+}
+
+/// Most thumbnail textures kept (about 2 MiB of video memory at 96x54).
+const MAX_THUMB_TEXTURES: usize = 96;
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // stopping the thumbnail helper may take a moment: never on the window thread
+        let (thumbs, waves) = (self.thumbs.take(), self.waves.take());
+        if thumbs.is_some() || waves.is_some() {
+            let _ = std::thread::Builder::new()
+                .name("timeline-assets-close".into())
+                .spawn(move || drop((thumbs, waves)));
+        }
+    }
 }
 
 enum Stage {
@@ -351,6 +388,11 @@ pub struct EditorUi {
     stage: Stage,
     /// Last problem that stopped the editor from opening.
     pub notice: Option<String>,
+    /// Writer of unfinished edits (Task 017-U); `None` without a library database.
+    autosave: Option<Arc<Autosave>>,
+    db_path: Option<PathBuf>,
+    /// Stored edits of earlier runs.
+    pub recovery: Recovery,
 }
 
 impl EditorUi {
@@ -371,7 +413,25 @@ impl EditorUi {
             unfinished,
             stage: Stage::Closed,
             notice: None,
+            autosave: None,
+            db_path: None,
+            recovery: Recovery::default(),
         }
+    }
+
+    /// Switches autosave and recovery on for the library database (started once, after the database is migrated).
+    pub fn enable_projects(&mut self, db: PathBuf) {
+        self.autosave = Autosave::start(&db).ok().map(Arc::new);
+        self.recovery.refresh(&db);
+        self.db_path = Some(db);
+    }
+
+    /// The list of stored edits of earlier runs (above the library); the window opens the clip when the user chooses "Wznów".
+    pub fn recovery_ui(&mut self, ui: &mut egui::Ui) -> Option<ClipRef> {
+        let a = self.autosave.clone();
+        self.recovery
+            .ui(ui, a.as_deref())
+            .map(|crate::edit_project::RecoveryAction::Resume(c)| c)
     }
 
     /// Leftovers of interrupted saves (earlier sessions) with a choice: remove the provably-own unfinished files, or leave everything.
@@ -519,6 +579,9 @@ impl EditorUi {
             Stage::Loading(l) => l.cancel.store(true, Ordering::Relaxed),
             _ => {}
         }
+        if let Some(a) = &self.autosave {
+            let _ = a.flush(Duration::from_millis(1500)); // the last change reaches the database before the session goes
+        }
         self.stage = Stage::Closed;
         true
     }
@@ -532,6 +595,19 @@ impl EditorUi {
                     let clip = l.clip.clone();
                     let (mut s, cmd) = Session::new(clip, opened, self.ffmpeg_dir.as_deref());
                     s.registry_dir = self.registry_dir.clone();
+                    s.project = SessionProject::open(
+                        self.autosave.clone(),
+                        self.db_path.as_deref(),
+                        s.ed.doc(),
+                    );
+                    if self.recovery.auto_resume.take().as_deref() == Some(s.clip.identity.as_str())
+                    {
+                        s.resume_project();
+                        // the edit is now the open session (its autosave continues the stored record): the offer is not shown again for it
+                        if s.project.resumed_note.is_some() {
+                            self.recovery.forget(&s.clip.identity);
+                        }
+                    }
                     out.open = Some(cmd);
                     self.stage = Stage::Open(Box::new(s));
                 }
@@ -631,6 +707,30 @@ impl Session {
             .map_or(1.0, Time::as_secs_f64)
             .max(0.001);
         let baseline = doc.clone();
+        let doc_for_project = doc.clone();
+        // one verification (hashing) of the pinned FFmpeg set for both timeline services of this editor session
+        let shared_tools = editor::exact::SharedTools::default();
+        let thumbs = ffmpeg.and_then(|d| {
+            TimelineThumbs::start_with_tools(
+                d.to_path_buf(),
+                clip.path.clone(),
+                std::env::temp_dir().join("MomentForge-timeline-thumbs"),
+                shared_tools.clone(),
+            )
+            .ok()
+        });
+        let waves = ffmpeg.and_then(|d| {
+            let streams: Vec<i32> = p.audio_streams.iter().map(|(_, i)| *i).collect();
+            TimelineWaves::start_with_tools(
+                d.to_path_buf(),
+                clip.path.clone(),
+                std::env::temp_dir().join("MomentForge-timeline-waves"),
+                streams,
+                span,
+                shared_tools.clone(),
+            )
+            .ok()
+        });
         let s = Session {
             clip,
             ffmpeg: ffmpeg.map(Path::to_path_buf),
@@ -670,8 +770,75 @@ impl Session {
             cursor: None,
             last_scrub: Instant::now(),
             view: (first.as_secs_f64(), span),
+            thumbs,
+            thumb_cache: TileCache::new(CACHE_BUDGET_BYTES),
+            thumb_tex: HashMap::new(),
+            thumb_frame: 0,
+            project: SessionProject::open(None, None, &doc_for_project),
+            waves,
+            wave_cols: (Vec::new(), (u64::MAX, 0, 0, 0)),
         };
         (s, cmd)
+    }
+
+    /// View state worth keeping with the edit: cursor (quarter seconds), zoom and scroll (three decimals), so that mere playback or panning does not
+    /// produce a write per frame.
+    fn project_view(&self, info: &Info) -> ViewState {
+        let (lo, hi) = self.bounds();
+        let full = hi.checked_sub(lo).map_or(1.0, Time::as_secs_f64).max(0.001);
+        let span = self.view.1.clamp(1e-6, full);
+        let zoom = ((full / span) * 1000.0).round() / 1000.0;
+        let scroll = if full - span > 1e-6 {
+            ((self.view.0 - lo.as_secs_f64()) / (full - span)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ms = (self.pos(info).as_secs_f64() * 1000.0 / 250.0).floor() * 250.0;
+        ViewState {
+            cursor: Time::from_millis(ms as i64),
+            zoom: zoom.max(1.0),
+            scroll: (scroll * 1000.0).round() / 1000.0,
+        }
+    }
+
+    fn apply_project_view(&mut self, v: ViewState) {
+        let (lo, hi) = self.bounds();
+        let full = hi.checked_sub(lo).map_or(1.0, Time::as_secs_f64).max(0.001);
+        let span = (full / v.zoom.max(1.0)).clamp(MIN_SPAN_SECS.min(full), full);
+        self.view = clamp_view(
+            (lo.as_secs_f64() + v.scroll * (full - span), span),
+            lo.as_secs_f64(),
+            full,
+        );
+    }
+
+    fn project_tick(&mut self, info: &Info) {
+        let view = self.project_view(info);
+        let size = self.ed.doc().source().size;
+        self.project.tick(self.ed.doc(), view, &self.clip, size);
+    }
+
+    /// Applies the held stored edit (one undo step) and restores the timeline view; the cursor follows when the player has the clip.
+    fn resume_project(&mut self) {
+        match self.project.resume(&mut self.ed) {
+            Ok((r, view)) => {
+                self.apply_project_view(view);
+                self.selected = None;
+                self.project.resumed_note = Some(format!(
+                    "Wznowiono zachowaną edycję: {} zakres(ów){}.",
+                    r.ranges,
+                    if r.missing_tracks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; pominięto ustawienia nieistniejących ścieżek: {}",
+                            r.missing_tracks.join(", ")
+                        )
+                    }
+                ));
+            }
+            Err(e) => self.msg = Some(e),
+        }
     }
 
     fn bounds(&self) -> (Time, Time) {
@@ -910,11 +1077,20 @@ impl Session {
         let ctx = ui.ctx().clone();
         self.keys(&ctx, info, send);
         self.sync_player(info, send);
+        self.project_tick(info);
+        match self.project.banner(ui) {
+            Some(HeldChoice::Resume) => self.resume_project(),
+            Some(HeldChoice::Discard) => self.project.discard(&self.clip),
+            None => {}
+        }
         ui.horizontal(|ui| {
             ui.heading("Edytor zakresów");
             ui.add(
                 egui::Label::new(egui::RichText::new(self.clip.name.as_str()).strong()).truncate(),
             );
+            if let Some(t) = self.project.status_text() {
+                ui.weak(t);
+            }
             if ui
                 .add_enabled(self.save.is_none(), egui::Button::new("Zamknij edytor"))
                 .clicked()
@@ -953,6 +1129,11 @@ impl Session {
 
     /// Keeps the player in step with the document: the preview plan and the per-track preview mute/gain.
     fn sync_player(&mut self, info: &Info, send: &mut dyn FnMut(VCmd)) {
+        if info.open
+            && let Some(c) = self.project.pending_cursor.take()
+        {
+            self.seek(c, send); // the cursor of a resumed edit
+        }
         let want: Vec<(i64, i64)> = if self.preview_selection {
             self.ed
                 .doc()
@@ -1070,6 +1251,175 @@ impl Session {
         }
     }
 
+    /// Thumbnails in the band of the timeline: the tiles of the visible window on the grid of the current zoom; a placeholder where a tile is not there
+    /// yet. Playing or saving holds the helper (the player has priority). A thumbnail is the key frame near that place, never the frame of a cut.
+    fn draw_thumbs(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        band: Rect,
+        lo_s: f64,
+        full: f64,
+        info: &Info,
+    ) {
+        let (v0, vspan) = self.view;
+        let px_per_s = f64::from(band.width()) / vspan.max(1e-9);
+        let tile_px = f64::from(band.height()) * f64::from(TILE_W) / f64::from(TILE_H);
+        let step = step_ms_for(px_per_s, tile_px);
+        let idx = visible_indices(v0 - lo_s, vspan, step, 0.0, full);
+        let key = |i: i64| TileKey {
+            step_ms: step,
+            index: i,
+        };
+        if let Some(svc) = self.thumbs.as_ref() {
+            svc.set_hold(info.playing || self.save.is_some());
+            for (k, rgb) in svc.take_done() {
+                for gone in self.thumb_cache.insert(k, rgb) {
+                    self.thumb_tex.remove(&gone);
+                }
+            }
+            let missing: Vec<i64> = idx
+                .iter()
+                .copied()
+                .filter(|i| !self.thumb_cache.contains(&key(*i)))
+                .collect();
+            svc.want(step, &missing);
+            if svc.busy() {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        self.thumb_frame += 1;
+        let frame = self.thumb_frame;
+        for i in &idx {
+            let k = key(*i);
+            let x0 = band.min.x + ((lo_s + k.time_s() - v0) / vspan) as f32 * band.width();
+            let w = (f64::from(step) / 1000.0 * px_per_s) as f32; // the tile fills its whole step; a wider step crops the picture vertically
+            let full_r =
+                Rect::from_min_size(Pos2::new(x0, band.min.y), Vec2::new(w, band.height()));
+            let r = full_r.intersect(band);
+            if r.width() <= 0.5 || w <= 0.5 {
+                continue;
+            }
+            if !self.thumb_tex.contains_key(&k)
+                && let Some(rgb) = self.thumb_cache.get(&k)
+            {
+                let img = egui::ColorImage::from_rgb([TILE_W as usize, TILE_H as usize], rgb);
+                let h = ui.ctx().load_texture(
+                    format!("tl{}-{}", k.step_ms, k.index),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.thumb_tex.insert(k, (h, frame));
+            }
+            let _ = self.thumb_cache.get(&k); // on screen = recently used
+            if let Some((h, used)) = self.thumb_tex.get_mut(&k) {
+                *used = frame;
+                let shown_h = (band.height() / (w * TILE_H as f32 / TILE_W as f32)).min(1.0);
+                let uv = Rect::from_min_max(
+                    Pos2::new((r.min.x - x0) / w, (1.0 - shown_h) / 2.0),
+                    Pos2::new((r.max.x - x0) / w, (1.0 + shown_h) / 2.0),
+                );
+                painter.image(h.id(), r, uv, Color32::WHITE);
+            } else {
+                painter.rect_filled(r.shrink(1.0), 2.0, Color32::from_gray(38));
+            }
+        }
+        while self.thumb_tex.len() > MAX_THUMB_TEXTURES {
+            let Some(old) = self
+                .thumb_tex
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.thumb_tex.remove(&old);
+        }
+    }
+
+    /// One lane per audio track under the timeline: the RAW envelope of the source (never the preview gain or mute; a muted track is only dimmed),
+    /// on the same time axis as the timeline, filled in gradually. A track that starts later shows a flat line before its first sample.
+    fn draw_wave_lanes(&mut self, ui: &mut egui::Ui, rect: Rect, lo_s: f64, info: &Info) {
+        let Some(w) = self.waves.as_ref() else {
+            return;
+        };
+        w.set_hold(info.playing || self.save.is_some());
+        let (v0, vspan) = self.view;
+        w.set_view(v0 - lo_s, vspan);
+        let n = w.tracks();
+        let lane_h = 22.0;
+        let (_, painter) = ui.allocate_painter(
+            Vec2::new(rect.width(), lane_h * n as f32 + 2.0),
+            Sense::hover(),
+        );
+        let top = painter.clip_rect().min.y;
+        let px = rect.width().max(1.0) as usize;
+        let key = (w.version(), v0.to_bits(), vspan.to_bits(), px);
+        if self.wave_cols.1 != key {
+            self.wave_cols = (
+                (0..n).map(|k| w.columns(k, v0 - lo_s, vspan, px)).collect(),
+                key,
+            );
+        }
+        if w.busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        let muted: Vec<bool> = self
+            .ed
+            .doc()
+            .tracks()
+            .iter()
+            .map(|t| t.preview_muted)
+            .collect();
+        for (k, cols) in self.wave_cols.0.iter().enumerate() {
+            let lane = Rect::from_min_size(
+                Pos2::new(rect.min.x, top + lane_h * k as f32),
+                Vec2::new(rect.width(), lane_h - 2.0),
+            );
+            painter.rect_filled(lane, 2.0, Color32::from_gray(24));
+            let mid = lane.center().y;
+            let half = lane.height() / 2.0 - 1.0;
+            let color = if muted.get(k).copied().unwrap_or(false) {
+                Color32::from_gray(80)
+            } else {
+                Color32::from_rgb(110, 190, 150)
+            };
+            painter.line_segment(
+                [Pos2::new(lane.min.x, mid), Pos2::new(lane.max.x, mid)],
+                Stroke::new(1.0, Color32::from_gray(50)),
+            );
+            for (j, c) in cols.iter().enumerate() {
+                if let Column::Range(lo, hi) = c {
+                    let x = lane.min.x + j as f32 + 0.5;
+                    let y0 = mid - f32::from(*hi) / 127.0 * half;
+                    let y1 = mid - f32::from(*lo) / 127.0 * half;
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, y0.min(y1 - 1.0)),
+                            Pos2::new(x, y1.max(y0 + 1.0)),
+                        ],
+                        Stroke::new(1.0, color),
+                    );
+                }
+            }
+            painter.text(
+                Pos2::new(lane.min.x + 4.0, lane.min.y + 1.0),
+                Align2::LEFT_TOP,
+                format!("Ścieżka {}", k + 1),
+                FontId::monospace(10.0),
+                GREY,
+            );
+            let x =
+                lane.min.x + ((self.pos(info).as_secs_f64() - v0) / vspan) as f32 * lane.width();
+            if x >= lane.min.x && x <= lane.max.x {
+                painter.line_segment(
+                    [Pos2::new(x, lane.min.y), Pos2::new(x, lane.max.y)],
+                    Stroke::new(1.0, Color32::from_rgb(255, 90, 90)),
+                );
+            }
+        }
+    }
+
     fn timeline(&mut self, ui: &mut egui::Ui, info: &Info, send: &mut dyn FnMut(VCmd)) {
         let (lo, hi) = self.bounds();
         let full = hi.checked_sub(lo).map_or(1.0, Time::as_secs_f64).max(0.001);
@@ -1112,6 +1462,7 @@ impl Session {
             Pos2::new(rect.min.x, rect.min.y + 24.0),
             Pos2::new(rect.max.x, rect.max.y - 6.0),
         );
+        self.draw_thumbs(ui, &painter, band, lo_s, full, info);
         for e in self.ed.doc().ranges() {
             let (a, b) = (
                 x_of(e.range.start().as_secs_f64()),
@@ -1125,7 +1476,16 @@ impl Session {
                 continue;
             }
             let sel = self.selected == Some(e.id);
-            painter.rect_filled(r, 2.0, if sel { RANGE_SEL } else { RANGE_FILL });
+            // translucent: the thumbnails stay visible under a range
+            painter.rect_filled(
+                r,
+                2.0,
+                if sel {
+                    RANGE_SEL.gamma_multiply(0.55)
+                } else {
+                    RANGE_FILL.gamma_multiply(0.45)
+                },
+            );
             painter.rect_stroke(
                 r,
                 2.0,
@@ -1293,6 +1653,7 @@ impl Session {
             self.ed.end_gesture(true);
             self.result = None;
         }
+        self.draw_wave_lanes(ui, rect, lo_s, info);
         if resp.hovered() || self.drag.is_some() {
             let hover = ui
                 .input(|i| i.pointer.hover_pos())
@@ -2719,6 +3080,61 @@ impl EditorUi {
             }),
             _ => None,
         }
+    }
+
+    /// Changes a track like the track controls do (any argument may be `None`).
+    pub fn script_track(
+        &mut self,
+        index: usize,
+        gain: Option<f32>,
+        mute: Option<bool>,
+        include: Option<bool>,
+    ) -> Result<(), String> {
+        let s = self.session()?;
+        let id =
+            s.ed.doc()
+                .tracks()
+                .get(index)
+                .map(|t| t.id.clone())
+                .ok_or("no such track")?;
+        s.apply(|d| {
+            if let Some(g) = gain {
+                d.set_preview_gain(&id, g)?;
+            }
+            if let Some(m) = mute {
+                d.set_preview_muted(&id, m)?;
+            }
+            if let Some(i) = include {
+                d.set_include_in_output(&id, i)?;
+            }
+            Ok(())
+        })
+        .ok_or_else(|| s.msg.clone().unwrap_or_default())
+    }
+
+    /// The edit description as autosave would store it (default view).
+    #[must_use]
+    pub fn script_project_text(&self) -> Option<String> {
+        match &self.stage {
+            Stage::Open(s) => Some(
+                edit_core::project::Project::capture(s.ed.doc(), ViewState::default()).encode(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Writes stored by autosave so far.
+    #[must_use]
+    pub fn script_autosave_writes(&self) -> u64 {
+        self.autosave.as_ref().map_or(0, |a| a.stats().writes)
+    }
+
+    /// Discards a stored edit exactly as the "Odrzuć" button of the recovery list does.
+    pub fn script_discard_stored(&mut self, identity: &str, path: &Path) {
+        if let Some(a) = &self.autosave {
+            a.discard(identity, path);
+        }
+        self.recovery.forget(identity);
     }
 
     /// Adds a range (as the "add range" control does).

@@ -10,6 +10,13 @@ param([string]$StateRoot = '')
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $guard = Join-Path $PSScriptRoot 'resource-guard.ps1'
+# Task 017-U (L-126): isolate the cases from an ENCLOSING guard. A guarded parent (scripts/resource-guard.ps1) sets CARGO_BUILD_JOBS and
+# MF_RESOURCE_GUARDED; inherited here they made G7, G8a and G8b judge the parent's environment instead of their own (9 of 12 PASS when run inside a guard,
+# 12 of 12 directly). The cases now start from a clean environment and the caller's values are restored afterwards. No check is weakened: the guard
+# and quality.ps1 run their full resource precheck in the cases that test it, and the enclosing guard's protection of this process is untouched.
+$savedGuardEnv = @{ MF_RESOURCE_GUARDED = $env:MF_RESOURCE_GUARDED; CARGO_BUILD_JOBS = $env:CARGO_BUILD_JOBS }
+Remove-Item -LiteralPath Env:\MF_RESOURCE_GUARDED -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath Env:\CARGO_BUILD_JOBS -ErrorAction SilentlyContinue
 if (-not $StateRoot) { $StateRoot = Join-Path $repo 'perf-results/task015' }
 $scratch = Join-Path $StateRoot ("guardtest-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $scratch | Out-Null
@@ -120,6 +127,7 @@ try {
     $qText = $q -join "`n"
     Add-MfGuardTestResult 'G8b' 'quality.ps1 under the registered criteria -> Q-21 PASS and the check runs' (($LASTEXITCODE -eq 0) -and ($qText -match '\[Q-21\] PASS') -and ($qText -match '\[Q-03\] PASS')) "exit=$LASTEXITCODE"
 } finally {
+    foreach ($k in $savedGuardEnv.Keys) { if ($null -ne $savedGuardEnv[$k]) { Set-Item -LiteralPath "Env:\$k" -Value $savedGuardEnv[$k] } }
     Start-Sleep -Milliseconds 500
     if (Test-Path -LiteralPath $scratch) { Remove-MfScratchItem -Target $scratch }
 }

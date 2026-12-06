@@ -363,6 +363,8 @@ pub struct App {
     args: Args,
     ctx: egui::Context,
     lib: LibraryService,
+    /// Folder watcher (Task 017-U); `None` with `--no-watch` and in benchmark runs.
+    watcher: Option<crate::watcher::Watcher>,
     q: QueryService,
     thumbs: ThumbService,
     pub(crate) video: Video,
@@ -430,6 +432,8 @@ pub struct App {
     pub(crate) editor: crate::editor_ui::EditorUi,
     ffmpeg_mode: bool,
     script: Option<crate::editor_script::Script>,
+    /// Scripted recovery check (`--recovery-selftest`, Task 017-U).
+    rscript: Option<crate::recovery_script::RecoveryScript>,
     frame_to_ui: Vec<f64>,
     // thumbnails
     textures: HashMap<i64, Tex>,
@@ -521,6 +525,16 @@ impl App {
             Arc::new(move || c.request_repaint())
         };
         let svc = LibraryService::start(lib, ScanOptions::default(), Some(Arc::clone(&wake)))?;
+        let watcher = if args.no_watch || args.bench.is_some() {
+            None
+        } else {
+            crate::watcher::Watcher::start(
+                svc.cmd_sender(),
+                Some(Arc::clone(&wake)),
+                crate::watcher::WatcherOptions::from_env(),
+            )
+            .ok()
+        };
         let views_wake = Arc::clone(&wake);
         let q = QueryService::start(&db_path, Some(wake))?;
         let views = ViewsUi::new(&db_path, views_wake);
@@ -534,6 +548,7 @@ impl App {
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             lib: svc,
+            watcher,
             q,
             thumbs,
             // audible only in the interactive window: benchmarks and `--no-audio` use the silent output
@@ -600,6 +615,18 @@ impl App {
                     args.selftest_shot,
                 )
             }),
+            rscript: args.recovery_selftest.clone().and_then(|ph| {
+                args.recovery_file.clone().map(|f| {
+                    crate::recovery_script::RecoveryScript::new(
+                        &ph,
+                        f,
+                        args.out.clone(),
+                        args.recovery_expect.clone(),
+                        args.recovery_state.clone(),
+                        args.recovery_crash.clone(),
+                    )
+                })
+            }),
             frame_to_ui: Vec::new(),
             textures: HashMap::new(),
             tex_bytes: 0,
@@ -633,6 +660,9 @@ impl App {
             || (app.args.bench.is_some() && !app.args.add_folders.is_empty() && !app.args.no_scan)
         {
             app.lib.send(Cmd::ScanAll);
+        }
+        if app.args.bench.is_none() {
+            app.editor.enable_projects(app.db_path.clone());
         }
         app.requery(true, true);
         app.build_bench();
@@ -710,6 +740,7 @@ impl App {
         }
         if let Some(f) = r.folders {
             self.folders = f;
+            self.sync_watcher();
         }
         for (off, rows) in r.pages {
             let p = off / PAGE;
@@ -1009,6 +1040,32 @@ impl App {
 
     // ---- drawing -----------------------------------------------------------------------------------------------------------------------------
 
+    /// True when the library writer has finished the startup scan (nothing scanning, nothing queued, a report exists).
+    pub(crate) fn scan_idle(&self) -> bool {
+        let st = self.lib.status();
+        st.scanning.is_none() && st.pending == 0 && st.last_report.is_some()
+    }
+
+    /// Path of the library database.
+    pub(crate) fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
+    /// Tells the watcher which folders to observe and whether the user is busy playing or editing.
+    fn sync_watcher(&mut self) {
+        let Some(w) = &self.watcher else { return };
+        w.set_folders(
+            self.folders
+                .iter()
+                .map(|f| crate::watcher::WatchedFolder {
+                    id: f.id,
+                    path: PathBuf::from(&f.path),
+                    recursive: f.recursive,
+                })
+                .collect(),
+        );
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -1099,6 +1156,32 @@ impl App {
                 .clicked()
             {
                 self.lib.send(Cmd::ScanAll);
+            }
+            if let Some(w) = &self.watcher {
+                let st = w.status();
+                let mut on = st.enabled;
+                let hover = format!(
+                    "Obserwuje dodane foldery i aktualizuje bibliotekę po zakończeniu zapisu nowych nagrań (bez ręcznego skanowania).
+Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakujące: {}, skany uzgadniające: {}{}",
+                    st.os_watches,
+                    st.pending,
+                    st.indexed,
+                    st.marked_missing,
+                    st.reconciles,
+                    if st.left_damaged > 0 {
+                        format!(", pozostawione jako uszkodzone/niedokończone: {}", st.left_damaged)
+                    } else {
+                        String::new()
+                    }
+                );
+                if ui.checkbox(&mut on, "Obserwuj foldery").on_hover_text(hover).changed() {
+                    w.set_enabled(on);
+                }
+                if !st.note.is_empty() {
+                    ui.small(st.note);
+                } else if st.pending > 0 {
+                    ui.small(format!("oczekuje na zakończenie zapisu: {}", st.pending));
+                }
             }
         });
         if changed {
@@ -1536,7 +1619,7 @@ impl App {
             {
                 self.editor.begin(
                     &self.ctx,
-                    crate::editor_ui::ClipRef { path: PathBuf::from(&r.path), name: r.file_name.clone(), identity: r.uid.clone(), codec: r.video_codec.clone() },
+                    crate::editor_ui::ClipRef { path: PathBuf::from(&r.path), name: r.file_name.clone(), identity: r.identity.clone(), codec: r.video_codec.clone() },
                 );
             }
             ui.checkbox(&mut self.ffmpeg_mode, "Tryb eksperymentalny FFmpeg (HEVC)")
@@ -1546,6 +1629,9 @@ impl App {
             ui.colored_label(Color32::from_rgb(230, 150, 80), n);
         }
         self.editor.unfinished_ui(ui);
+        if let Some(clip) = self.editor.recovery_ui(ui) {
+            self.editor.begin(&self.ctx, clip);
+        }
         if info.open && !info.backend.is_empty() {
             ui.colored_label(GREY, format!("Dekoder: {}", info.backend));
         }
@@ -3096,6 +3182,9 @@ impl eframe::App for App {
         }
         self.last_start = Some(t_start);
         self.frames_total += 1;
+        if let Some(w) = &self.watcher {
+            w.set_busy(self.editor.is_open() || self.opened_path.is_some());
+        }
         if self.frames_total == 1 {
             self.mem
                 .push(MemPoint::capture("window_first_frame_no_data_yet"));
@@ -3131,6 +3220,10 @@ impl eframe::App for App {
         if let Some(mut sc) = self.script.take() {
             sc.tick(self, &ctx);
             self.script = Some(sc);
+        }
+        if let Some(mut sc) = self.rscript.take() {
+            sc.tick(self, &ctx);
+            self.rscript = Some(sc);
         }
         // closing the window while a save runs: ask the save to stop first (it removes its temporary file), then the window may close
         if ctx.input(|i| i.viewport().close_requested()) && self.editor.saving() {

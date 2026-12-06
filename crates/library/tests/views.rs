@@ -383,13 +383,13 @@ fn a_view_written_by_a_newer_format_is_skipped_not_misread() {
 
 // ---- MIG-V3: the v2 -> v3 migration, checked with literal versions (not with the constant the code itself uses) ---------------------------------
 
-/// A genuine version-2 database: the file of a fresh library with the v3 table removed and `user_version` set back to 2 (v3 only adds `saved_views`),
-/// holding user data that must survive.
+/// A genuine version-2 database: the file of a fresh library with the tables of the later versions removed (v3 adds `saved_views`, v4 adds
+/// `edit_projects`) and `user_version` set back to 2, holding user data that must survive.
 fn make_v2(db: &std::path::Path) {
     let lib = Library::open(db).expect("create");
     lib.close().expect("close");
     let c = Connection::open(db).expect("raw");
-    c.execute_batch("DROP TABLE saved_views; PRAGMA user_version = 2;")
+    c.execute_batch("DROP TABLE saved_views; DROP TABLE edit_projects; PRAGMA user_version = 2;")
         .expect("downgrade to v2");
     c.execute(
         "INSERT INTO folders(id, uid, path, path_key, display_name, added_ms) VALUES(1, 'uid-a', 'D:\\vid\\A', 'd:\\vid\\a', 'A', 1000)",
@@ -436,11 +436,11 @@ fn a_real_v2_database_migrates_to_v3_keeping_every_row_and_leaves_a_restorable_v
     let lib = Library::open(&db).expect("migrate");
     assert_eq!(
         lib.schema_version().expect("v"),
-        3,
-        "literal: the next schema is exactly 3"
+        4,
+        "literal: the newest schema is exactly 4 (versions 3 and 4 are applied by the same open)"
     );
     lib.close().expect("close");
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), 4);
 
     let c = Connection::open(&db).expect("raw");
     // data survived
@@ -502,7 +502,67 @@ fn a_real_v2_database_migrates_to_v3_keeping_every_row_and_leaves_a_restorable_v
     assert_eq!(has_table, 0, "the copy is the old schema");
     // opening again is a no-op (no second copy, same version)
     Library::open(&db).expect("reopen").close().expect("close");
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), 4);
+}
+
+/// Task 017-U: version 4 only adds `edit_projects`; a genuine version-3 database (the fresh file with that table removed and `user_version` set back
+/// to 3) migrates in place, keeps every row and gets the new table with the documented columns.
+#[test]
+fn a_real_v3_database_migrates_to_v4_keeping_every_row_and_adding_the_stored_edits_table() {
+    let t = TestDir::new("mig-v4");
+    let db = t.join("data").join("library.db");
+    std::fs::create_dir_all(db.parent().expect("parent")).expect("dir");
+    make_v2(&db);
+    // bring it to a genuine v3 first (the same open applies v3 and v4), then take v4 away again
+    Library::open(&db)
+        .expect("to the newest")
+        .close()
+        .expect("close");
+    {
+        let c = Connection::open(&db).expect("raw");
+        c.execute_batch("DROP TABLE edit_projects; PRAGMA user_version = 3;")
+            .expect("downgrade to v3");
+    }
+    assert_eq!(
+        user_version(&db),
+        3,
+        "the starting point really is version 3"
+    );
+    let lib = Library::open(&db).expect("migrate v3 -> v4");
+    assert_eq!(lib.schema_version().expect("v"), 4, "literal");
+    lib.close().expect("close");
+    assert_eq!(user_version(&db), 4);
+    let c = Connection::open(&db).expect("raw");
+    let (clips, favs): (i64, i64) = c
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM clips), (SELECT COUNT(*) FROM user_data WHERE favorite = 1 AND game_override = 'Moja gra')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("counts");
+    assert_eq!((clips, favs), (1, 1), "every row survived");
+    let names: Vec<String> = c
+        .prepare("SELECT name FROM pragma_table_info('edit_projects') ORDER BY cid")
+        .expect("info")
+        .query_map([], |r| r.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("collect");
+    assert_eq!(
+        names,
+        [
+            "identity",
+            "last_path",
+            "last_path_key",
+            "size_bytes",
+            "payload",
+            "seq",
+            "state",
+            "range_count",
+            "created_ms",
+            "updated_ms"
+        ]
+    );
 }
 
 // ---- UX-SAFE-01: views and folder choices never touch media files or user data -------------------------------------------------------------------

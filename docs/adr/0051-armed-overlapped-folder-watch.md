@@ -1,0 +1,30 @@
+# ADR 0051 — Watcher folderów: uzbrojenie przy starcie, wywołanie nakładkowe, ograniczona kolejka, powiązanie weryfikacji FFmpeg z folderem (D-106, D-107)
+
+Status: **Rekomendowany** (Task 017-V, do przeglądu koordynatora). Funkcje są częścią zakresu przygotowanego do publikacji (zob. D-108).
+
+## Kontekst
+Task 017-U zapisał jako L-129, że synchroniczne `ReadDirectoryChangesW` „nie zgłasza zmian wykonanych między zakończeniem jednego wywołania a rozpoczęciem następnego”, i rozstawił test w czasie zamiast naprawiać przyczynę. Koordynator zakwestionował to wyjaśnienie na podstawie dokumentacji Microsoft (bufor jest związany z uchwytem od pierwszego wywołania; zmiany między wywołaniami są w nim gromadzone).
+
+## Diagnoza (Task 017-V, odtworzona przed zmianą kodu; dowód: `perf-results/task017v/l129-diagnosis-original-impl.out`, testy `fswatch::tests::os_semantics_*` i `a_watch_is_armed_when_start_returns`)
+Rozróżniono przyczyny:
+* **Zmiany między kolejnymi wywołaniami — NIE giną** (D2: 20 plików utworzonych, gdy czytelnik nie jest w wywołaniu → następne wywołanie zwróciło 41 rekordów, brak braków). Wyjaśnienie z Task 017-U było błędne w tej części.
+* **Zmiany przed pierwszym wywołaniem — giną, zgodnie z dokumentacją** (D1: plik utworzony po otwarciu uchwytu, a przed pierwszym wywołaniem, nie został zgłoszony).
+* **Prawdziwa przyczyna FAIL:** `FolderWatch::start` wracał **przed** pierwszym wywołaniem wątku, więc nie istniał stan „uzbrojone”: zmiana wykonana tuż po `start` (a także po skanie początkowym, który mógł zakończyć się przed uruchomieniem obserwacji) nie była zgłaszana ani sygnalizowana jako utracona (D3 na oryginalnej implementacji: 4 z 200 plików nigdy nie zgłoszone).
+* Nie potwierdzono w tym zadaniu (nie wystąpiły w żadnym przebiegu): przepełnienie bufora Windows w warunkach naturalnych (wymuszone tylko hakiem testowym), błędy parsowania/scalania zdarzeń (parser ma test z uszkodzonymi danymi).
+
+## Decyzja
+1. **Uzbrojenie przy starcie (D-106):** uchwyt katalogu z `FILE_FLAG_OVERLAPPED`; pierwsze `ReadDirectoryChangesW` (nakładkowe, z `OVERLAPPED` i zdarzeniem) jest wydawane **w `FolderWatch::start`**, przed utworzeniem wątku. Po powrocie z `start` każda zmiana jest zgłoszona albo zasygnalizowana jako `Lost`.
+2. **Ponowne uzbrojenie przed analizą:** po ukończeniu wątek kopiuje zwrócone bajty, **natychmiast** wydaje kolejne wywołanie i dopiero potem parsuje kopię. `Ok(0)` (przepełnienie) i `ERROR_NOTIFY_ENUM_DIR` → `Lost`; `ERROR_OPERATION_ABORTED` → koniec; inny błąd → `RootLost`.
+3. **Brak luki skan ↔ obserwacja:** koordynator po udanym `start` żąda **jednego** wymuszonego skanu uzgadniającego folderu (i folderów zarejestrowanych wewnątrz). Plik albo istniał przed uzbrojeniem (znajdzie go skan), albo powstał po (zgłosi go zdarzenie). Koszt jawny: jeden dodatkowy przyrostowy skan na folder przy starcie obserwacji (nie ciągłe skanowanie; przy zdarzeniach `Lost` obowiązuje dotychczasowy odstęp ≥ 30 s). Maksymalny okres nieaktualności indeksu po utracie informacji ≈ 30 s + czas skanu (zmierzone: 30,0 s w WATCH-R03/S12).
+4. **Cykl życia struktur (D-106):** `Armed` jest jedynym właścicielem bufora, `OVERLAPPED`, zdarzenia i uchwytu; bufor i `OVERLAPPED` leżą na stercie i nie są przenoszone. Zatrzymanie: zdarzenie stopu budzi wątek; `Drop` wykonuje `CancelIoEx` dla tej operacji i **czeka na potwierdzenie jej zakończenia** (zdarzenie `OVERLAPPED`, ≤ 5 s) przed zwolnieniem czegokolwiek; jeżeli system nie potwierdzi, struktury są celowo wyciekane (nigdy zwolnione pod trwającą operacją). Uzasadnienie z dokumentacji CancelIoEx: funkcja nie czeka na zakończenie, a aplikacja nie może zwolnić ani użyć ponownie `OVERLAPPED`, dopóki operacje się nie zakończą (RESEARCH, odczyt 2026-12-06).
+5. **Ograniczona kolejka zdarzeń:** `sync_channel(4096)` od wątków OS do koordynatora; wątek nigdy nie blokuje się na pełnej kolejce (musi móc uzbroić ponownie i się zatrzymać): zdarzenie jest odrzucane, a **dług `Lost`** jest spłacany, gdy tylko jest miejsce (krótkie oczekiwanie 250 ms, by spłacić dług także przy ciszy). `Lost` skutkuje skanem uzgadniającym, więc odrzucone zdarzenia nie przepadają.
+6. **Weryfikacja zestawu FFmpeg wspólna dla usług, ale związana z folderem (D-107):** `SharedTools::get` używa zapamiętanego wyniku **wyłącznie dla tego samego folderu**; inny folder jest weryfikowany osobno i jego wynik nie jest zapamiętywany. Test z prawdziwym zestawem (`shared_tools_still_refuse_a_changed_library_and_hold_the_verified_files`, `#[ignore]`, uruchamiany jawnie): zestaw właściwy przyjęty i trzymany bez prawa zapisu; kopia z jednym zmienionym bajtem biblioteki odrzucona przez obie usługi sesji; wynik dla folderu właściwego nie jest używany dla zmienionej kopii. Wspólna weryfikacja nie oznacza zaufania do podmienionych plików.
+
+## Konsekwencje / ryzyka
+* Nie deklarujemy absolutnej gwarancji otrzymania każdego zdarzenia systemowego. Zakres dowodów: lokalny NTFS, dane syntetyczne, WATCH-R01…R06 i LIB-WATCH-01 (zob. raport §15). **Nadal możliwa jest cicha utrata** w miejscach, które nie zgłaszają zdarzeń (część zasobów sieciowych; `ERROR_INVALID_FUNCTION` przy starcie → folder traktowany jako niedostępny i skanowany, ale bez ciągłej obserwacji) — L-129 pozostaje otwarte w tym zakresie; brak okresowego skanowania zapasowego (świadomie: koszt i nieaktualność należałoby zmierzyć na dużych folderach — NOT RUN).
+* Gałąź „system nie potwierdził anulowania” (wyciek) nie jest osiągalna w testach.
+* Semantyka zdarzenia `OVERLAPPED` jako sygnału zakończenia pochodzi z wiedzy własnej (`[WIEDZA-WŁASNA]`); dokumentacja CancelIoEx wskazuje `GetOverlappedResult`; ewentualne dodatkowe wywołanie `GetOverlappedResult(bWait = FALSE)` po zdarzeniu można dodać w kolejnym zadaniu bez zmiany zachowania.
+* `unsafe impl Send for Armed` — uzasadnienie w kodzie i w UNSAFE_INVENTORY.
+
+## Alternatywy odrzucone
+* Okresowe skanowanie jako główny mechanizm (opóźnienie i koszt); dalsze rozstawianie testów w czasie (maskuje przyczynę); portu zakończeń I/O (więcej kodu `unsafe` i stanu przy jednym wywołaniu na korzeń); procedur ukończenia APC (powiązanie z wątkiem i stanem alertowym).

@@ -15,18 +15,27 @@
 #![deny(unsafe_code)]
 
 mod app;
+mod autosave;
 mod data_dirs;
+mod edit_project;
 mod editor_script;
 mod editor_ui;
 mod explorer;
 mod export_ui;
+mod fswatch;
 mod ioprobe;
 mod memprofile;
 mod png_out;
+mod recovery_script;
 mod renderprobe;
 mod thumbgen;
 mod video;
 mod views_ui;
+#[cfg(test)]
+mod watch_e2e;
+#[cfg(test)]
+mod watch_r_e2e;
+mod watcher;
 mod winshell;
 
 use eframe::egui;
@@ -72,6 +81,8 @@ pub struct Args {
     pub add_folders: Vec<PathBuf>,
     /// Rescan nothing at start.
     pub no_scan: bool,
+    /// Do not start the folder watcher (Task 017-U); the manual rescan stays available.
+    pub no_watch: bool,
     /// Benchmark script (`full`); empty = interactive.
     pub bench: Option<String>,
     /// JSON output of the benchmark.
@@ -111,6 +122,16 @@ pub struct Args {
     pub selftest_cycles: u32,
     /// `--selftest-shot`: also write a screenshot of the window next to the JSON (the PNG encoding costs one slow frame, so measurement runs omit it).
     pub selftest_shot: bool,
+    /// Scripted recovery check (`make`, `check`, `discard`; Task 017-U).
+    pub recovery_selftest: Option<String>,
+    /// The synthetic clip of the recovery check.
+    pub recovery_file: Option<PathBuf>,
+    /// Expectation file written by `make` and read by `check`.
+    pub recovery_expect: Option<PathBuf>,
+    /// Expected state of the source in `check`.
+    pub recovery_state: Option<String>,
+    /// `late` or `early`: end `make` with `abort()` (own process crash).
+    pub recovery_crash: Option<String>,
 }
 
 fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
@@ -155,6 +176,7 @@ fn parse_args() -> Args {
             .map(PathBuf::from)
             .collect(),
         no_scan: argv.iter().any(|a| a == "--no-scan"),
+        no_watch: argv.iter().any(|a| a == "--no-watch"),
         bench: get("--bench"),
         out: get("--out").map(PathBuf::from),
         ppp: num("--ppp").unwrap_or(0.0) as f32,
@@ -172,6 +194,11 @@ fn parse_args() -> Args {
         selftest_ranges: get("--selftest-ranges"),
         selftest_cycles: num("--selftest-cycles").map_or(0, |v| v as u32),
         selftest_shot: argv.iter().any(|a| a == "--selftest-shot"),
+        recovery_selftest: get("--recovery-selftest"),
+        recovery_file: get("--recovery-file").map(PathBuf::from),
+        recovery_expect: get("--recovery-expect").map(PathBuf::from),
+        recovery_state: get("--recovery-state"),
+        recovery_crash: get("--recovery-crash"),
         ffmpeg_dir: get("--ffmpeg-dir").map(PathBuf::from).or_else(|| {
             std::env::var_os("MF_FFMPEG_DIR")
                 .filter(|v| !v.is_empty())

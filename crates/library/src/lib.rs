@@ -5,12 +5,14 @@
 pub mod db;
 pub mod identity;
 pub mod paths;
+pub mod projects;
 pub mod query;
 pub mod scanner;
 pub mod service;
 pub mod synth;
 pub mod thumbs;
 pub mod views;
+pub mod watch;
 
 pub use db::{ClipState, FolderInfo, FolderState, Library, LibraryError, Migration, Result};
 pub use query::{ClipQuery, ClipRow, GameFilter, Reader, SortKey};

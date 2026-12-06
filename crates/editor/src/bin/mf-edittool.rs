@@ -174,7 +174,9 @@ fn parse() -> Result<Args, String> {
             "--experimental-capabilities" => a.experimental = true,
             "--container" | "--codec" | "--resolution" | "--fps" | "--mode" | "--profile"
             | "--video-kbps" | "--limit" | "--audio-kbps" | "--audio-kbps-track"
-            | "--max-attempts" | "--preset" | "--audio-mode" => {
+            | "--max-attempts" | "--preset" | "--audio-mode" | "--scenario" | "--streams"
+            | "--view-start" | "--view-span" | "--width-px" | "--clip-end" | "--cache-bytes"
+            | "--delay-ms" => {
                 let v = val()?;
                 a.export_opts.push((k.clone(), v));
             }
@@ -333,6 +335,12 @@ fn run(a: &Args) -> Result<(String, bool), String> {
     }
     if a.cmd == "caps" {
         return run_caps(a);
+    }
+    if a.cmd == "thumbs" {
+        return run_thumbs(a);
+    }
+    if a.cmd == "waves" {
+        return run_waves(a);
     }
     let t0 = Instant::now();
     let ff = Ffmpeg::load(&FfmpegOptions {
@@ -1272,6 +1280,451 @@ fn run_caps(a: &Args) -> Result<(String, bool), String> {
         ),
         true,
     ))
+}
+
+/// `thumbs`: the timeline thumbnail service of the editor, driven without a window (Task 017-T, EDT-THUMB-01/02). `--scenario map|zoom|cancel|hold|close`.
+fn run_thumbs(a: &Args) -> Result<(String, bool), String> {
+    use editor::timeline_thumbs::{
+        CACHE_BUDGET_BYTES, TILE_BYTES, TILE_H, TILE_W, TileCache, TileKey, TimelineThumbs,
+        step_ms_for, visible_indices,
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let get = |k: &str| {
+        a.export_opts
+            .iter()
+            .find(|(kk, _)| kk == k)
+            .map(|(_, v)| v.as_str())
+    };
+    let num = |k: &str, d: f64| get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+    let scenario = get("--scenario").unwrap_or("map");
+    let (width, clip_end) = (num("--width-px", 1200.0), num("--clip-end", 60.0));
+    let work = a
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("mf-thumbs-harness"));
+    let start = |dir: &Path| {
+        TimelineThumbs::start(a.ffmpeg_dir.clone(), a.input.clone(), dir.to_path_buf())
+    };
+    let wait_for = |svc: &TimelineThumbs,
+                    want: &[TileKey],
+                    cache: &mut TileCache,
+                    evicted: &mut usize,
+                    limit: Duration|
+     -> bool {
+        let t = Instant::now();
+        loop {
+            for (k, rgb) in svc.take_done() {
+                *evicted += cache.insert(k, rgb).len();
+            }
+            if want.iter().all(|k| cache.contains(k) || svc.is_failed(k)) {
+                return true;
+            }
+            if t.elapsed() > limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    let stats_json = |svc: &TimelineThumbs| {
+        let s = svc.stats();
+        format!(
+            "{{\"jobs_started\":{},\"jobs_cancelled\":{},\"jobs_failed\":{},\"tiles_done\":{},\"helper_ms\":{},\"last_error\":{}}}",
+            s.jobs_started.load(Ordering::Relaxed),
+            s.jobs_cancelled.load(Ordering::Relaxed),
+            s.jobs_failed.load(Ordering::Relaxed),
+            s.tiles_done.load(Ordering::Relaxed),
+            s.helper_ms.load(Ordering::Relaxed),
+            s.last_error
+                .lock()
+                .ok()
+                .and_then(|l| l.clone())
+                .map_or("null".to_string(), |e| esc(&e))
+        )
+    };
+    let keys = |step: u32, idx: &[i64]| -> Vec<TileKey> {
+        idx.iter()
+            .map(|i| TileKey {
+                step_ms: step,
+                index: *i,
+            })
+            .collect()
+    };
+    let t0 = Instant::now();
+    let mut cache = TileCache::new(CACHE_BUDGET_BYTES);
+    let mut evicted = 0usize;
+    match scenario {
+        "map" => {
+            let (vs, vspan) = (num("--view-start", 0.0), num("--view-span", 60.0));
+            let step = step_ms_for(width / vspan, 86.0);
+            let idx = visible_indices(vs, vspan, step, 0.0, clip_end);
+            let svc = start(&work)?;
+            svc.want(step, &idx);
+            let want = keys(step, &idx);
+            let ok = wait_for(
+                &svc,
+                &want,
+                &mut cache,
+                &mut evicted,
+                Duration::from_secs(90),
+            );
+            let mut tiles = Vec::new();
+            for k in &want {
+                if let Some(rgb) = cache.get(k) {
+                    let n = (TILE_W * TILE_H) as f64;
+                    let mut m = [0f64; 3];
+                    for px in rgb.as_chunks::<3>().0 {
+                        for (c, v) in m.iter_mut().zip(px) {
+                            *c += f64::from(*v);
+                        }
+                    }
+                    tiles.push(format!(
+                        "{{\"index\":{},\"time_s\":{:.3},\"r\":{:.1},\"g\":{:.1},\"b\":{:.1}}}",
+                        k.index,
+                        k.time_s(),
+                        m[0] / n,
+                        m[1] / n,
+                        m[2] / n
+                    ));
+                }
+            }
+            Ok((
+                format!(
+                    "{{\"command\":\"thumbs\",\"scenario\":\"map\",\"ok\":{ok},\"step_ms\":{step},\"wanted\":{},\"tiles\":[{}],\"stats\":{},\"elapsed_ms\":{}}}",
+                    want.len(),
+                    tiles.join(","),
+                    stats_json(&svc),
+                    t0.elapsed().as_millis()
+                ),
+                ok,
+            ))
+        }
+        "zoom" => {
+            // a fast sequence of zoom levels and scrolls over one clip, with a deliberately small cache (evictions must happen and the budget must hold)
+            let budget = (num("--cache-bytes", 24.0 * TILE_BYTES as f64)) as usize;
+            cache = TileCache::new(budget);
+            let svc = start(&work)?;
+            let views = [
+                (0.0, 300.0),
+                (0.0, 120.0),
+                (60.0, 60.0),
+                (100.0, 20.0),
+                (100.0, 5.0),
+                (102.0, 1.5),
+                (100.0, 60.0),
+                (0.0, 300.0),
+                (200.0, 100.0),
+                (30.0, 10.0),
+            ];
+            let mut rows = Vec::new();
+            let (mut max_bytes, mut all_ok) = (0usize, true);
+            for (vs, vspan) in views {
+                let step = step_ms_for(width / vspan, 86.0);
+                let idx = visible_indices(vs, vspan, step, 0.0, clip_end);
+                // only the tiles that fit the cache are waited for (a view with more tiles than the budget is shown as far as it fits)
+                let take = idx.len().min(budget / TILE_BYTES.max(1));
+                let shown = &idx[..take];
+                let missing: Vec<i64> = shown
+                    .iter()
+                    .copied()
+                    .filter(|i| {
+                        !cache.contains(&TileKey {
+                            step_ms: step,
+                            index: *i,
+                        })
+                    })
+                    .collect();
+                // the tiles of the view that are already cached count as used now (the view on screen is what the LRU must keep)
+                for i in shown {
+                    let _ = cache.get(&TileKey {
+                        step_ms: step,
+                        index: *i,
+                    });
+                }
+                let t = Instant::now();
+                svc.want(step, &missing);
+                let want = keys(step, shown);
+                let ok = wait_for(
+                    &svc,
+                    &want,
+                    &mut cache,
+                    &mut evicted,
+                    Duration::from_secs(60),
+                );
+                all_ok &= ok;
+                max_bytes = max_bytes.max(cache.bytes());
+                rows.push(format!(
+                    "{{\"view\":[{vs},{vspan}],\"step_ms\":{step},\"tiles\":{},\"missing\":{},\"complete\":{ok},\"ms\":{}}}",
+                    idx.len(),
+                    missing.len(),
+                    t.elapsed().as_millis()
+                ));
+            }
+            let within = max_bytes <= budget;
+            Ok((
+                format!(
+                    "{{\"command\":\"thumbs\",\"scenario\":\"zoom\",\"ok\":{},\"budget_bytes\":{budget},\"max_cache_bytes\":{max_bytes},\"within_budget\":{within},\"evicted\":{evicted},\"views\":[{}],\"stats\":{},\"elapsed_ms\":{}}}",
+                    all_ok && within,
+                    rows.join(","),
+                    stats_json(&svc),
+                    t0.elapsed().as_millis()
+                ),
+                all_ok && within,
+            ))
+        }
+        "cancel" => {
+            let svc = start(&work)?;
+            let far: Vec<i64> = (200..216).collect();
+            let near: Vec<i64> = (2..10).collect();
+            svc.want(1000, &far);
+            std::thread::sleep(Duration::from_millis(num("--delay-ms", 150.0) as u64));
+            let t = Instant::now();
+            svc.want(1000, &near);
+            let want = keys(1000, &near);
+            let ok = wait_for(
+                &svc,
+                &want,
+                &mut cache,
+                &mut evicted,
+                Duration::from_secs(60),
+            );
+            let far_done = cache.len().saturating_sub(near.len());
+            Ok((
+                format!(
+                    "{{\"command\":\"thumbs\",\"scenario\":\"cancel\",\"ok\":{ok},\"new_range_ms\":{},\"far_tiles_delivered\":{far_done},\"stats\":{},\"elapsed_ms\":{}}}",
+                    t.elapsed().as_millis(),
+                    stats_json(&svc),
+                    t0.elapsed().as_millis()
+                ),
+                ok,
+            ))
+        }
+        "hold" => {
+            let svc = start(&work)?;
+            svc.set_hold(true);
+            let idx: Vec<i64> = (0..8).collect();
+            svc.want(1000, &idx);
+            std::thread::sleep(Duration::from_millis(1500));
+            let started_during_hold = svc.stats().jobs_started.load(Ordering::Relaxed);
+            let tiles_during_hold = svc.stats().tiles_done.load(Ordering::Relaxed);
+            svc.set_hold(false);
+            let t = Instant::now();
+            let want = keys(1000, &idx);
+            let ok = wait_for(
+                &svc,
+                &want,
+                &mut cache,
+                &mut evicted,
+                Duration::from_secs(60),
+            );
+            let held_ok = started_during_hold == 0 && tiles_during_hold == 0;
+            Ok((
+                format!(
+                    "{{\"command\":\"thumbs\",\"scenario\":\"hold\",\"ok\":{},\"jobs_started_during_hold\":{started_during_hold},\"tiles_during_hold\":{tiles_during_hold},\"after_release_ms\":{},\"stats\":{},\"elapsed_ms\":{}}}",
+                    ok && held_ok,
+                    t.elapsed().as_millis(),
+                    stats_json(&svc),
+                    t0.elapsed().as_millis()
+                ),
+                ok && held_ok,
+            ))
+        }
+        "close" => {
+            let svc = start(&work)?;
+            let idx: Vec<i64> = (0..16).collect();
+            svc.want(1000, &idx);
+            std::thread::sleep(Duration::from_millis(num("--delay-ms", 200.0) as u64));
+            let s = stats_json(&svc);
+            let t = Instant::now();
+            drop(svc);
+            let drop_ms = t.elapsed().as_millis();
+            let left = std::fs::read_dir(&work).map_or(0, |d| d.count());
+            Ok((
+                format!(
+                    "{{\"command\":\"thumbs\",\"scenario\":\"close\",\"ok\":{},\"drop_ms\":{drop_ms},\"files_left_in_work_dir\":{left},\"stats_before_drop\":{s}}}",
+                    left == 0
+                ),
+                left == 0,
+            ))
+        }
+        o => Err(format!(
+            "unknown --scenario {o} (map|zoom|cancel|hold|close)"
+        )),
+    }
+}
+
+/// `waves`: the per-track waveform service of the editor driven without a window (Task 017-T, EDT-WAVE-01/02). `--scenario map|hold|close`.
+fn run_waves(a: &Args) -> Result<(String, bool), String> {
+    use editor::timeline_wave::{Column, TimelineWaves};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let get = |k: &str| {
+        a.export_opts
+            .iter()
+            .find(|(kk, _)| kk == k)
+            .map(|(_, v)| v.as_str())
+    };
+    let scenario = get("--scenario").unwrap_or("map");
+    let dur: f64 = get("--clip-end")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60.0);
+    let streams: Vec<i32> = get("--streams")
+        .unwrap_or("1")
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let work = a
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("mf-waves-harness"));
+    let t0 = Instant::now();
+    let svc = TimelineWaves::start(
+        a.ffmpeg_dir.clone(),
+        a.input.clone(),
+        work.clone(),
+        streams.clone(),
+        dur,
+    )?;
+    let stats = |svc: &TimelineWaves| {
+        let s = svc.stats();
+        format!(
+            "{{\"chunks_done\":{},\"jobs_started\":{},\"jobs_cancelled\":{},\"jobs_failed\":{},\"helper_ms\":{},\"memory_bytes\":{},\"bucket_ms\":{},\"last_error\":{}}}",
+            s.chunks_done.load(Ordering::Relaxed),
+            s.jobs_started.load(Ordering::Relaxed),
+            s.jobs_cancelled.load(Ordering::Relaxed),
+            s.jobs_failed.load(Ordering::Relaxed),
+            s.helper_ms.load(Ordering::Relaxed),
+            svc.memory_bytes(),
+            svc.bucket_ms(),
+            s.last_error
+                .lock()
+                .ok()
+                .and_then(|l| l.clone())
+                .map_or("null".to_string(), |e| esc(&e))
+        )
+    };
+    let wait_all = |svc: &TimelineWaves, limit: Duration| -> bool {
+        let t = Instant::now();
+        while svc.busy() {
+            if t.elapsed() > limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    match scenario {
+        "map" => {
+            let first_ms = {
+                // time of the first visible result (gradual fill)
+                let t = Instant::now();
+                while svc.progress().0 == 0 && t.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                t.elapsed().as_millis()
+            };
+            let ok = wait_all(&svc, Duration::from_secs(300));
+            let px = (dur * 1000.0 / f64::from(svc.bucket_ms())) as usize;
+            let mut tracks = Vec::new();
+            for k in 0..svc.tracks() {
+                let cols = svc.columns(k, 0.0, dur, px);
+                let peak = |c: &Column| match c {
+                    Column::Range(lo, hi) => i32::from(*hi).max(-i32::from(*lo)),
+                    Column::Pending => -1,
+                };
+                let per_s = (px as f64 / dur).max(1.0) as usize;
+                let secs: Vec<String> = cols
+                    .chunks(per_s)
+                    .map(|c| c.iter().map(peak).max().unwrap_or(-1).to_string())
+                    .collect();
+                let loud: Vec<usize> = cols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| peak(c) >= 4)
+                    .map(|(i, _)| i)
+                    .collect();
+                let b = f64::from(svc.bucket_ms());
+                // runs of at least 200 ms below the noise floor (peak < 2 of 127): the visible silences
+                let mut runs: Vec<String> = Vec::new();
+                let (mut run_start, min_run) = (None::<usize>, (200.0 / b) as usize);
+                for (i, c) in cols
+                    .iter()
+                    .chain(std::iter::once(&Column::Range(127, 127)))
+                    .enumerate()
+                {
+                    let quiet = matches!(c, Column::Range(..)) && peak(c) < 2;
+                    match (quiet, run_start) {
+                        (true, None) => run_start = Some(i),
+                        (false, Some(s)) => {
+                            if i - s >= min_run && runs.len() < 64 {
+                                runs.push(format!("[{},{}]", s as f64 * b, i as f64 * b));
+                            }
+                            run_start = None;
+                        }
+                        _ => {}
+                    }
+                }
+                tracks.push(format!(
+                    "{{\"track\":{k},\"pending\":{},\"onset_ms\":{},\"last_loud_ms\":{},\"silent_runs\":[{}],\"peak_per_second\":[{}]}}",
+                    cols.iter().filter(|c| **c == Column::Pending).count(),
+                    loud.first().map_or(-1.0, |i| *i as f64 * b),
+                    loud.last().map_or(-1.0, |i| (*i + 1) as f64 * b),
+                    runs.join(","),
+                    secs.join(",")
+                ));
+            }
+            Ok((
+                format!(
+                    "{{\"command\":\"waves\",\"scenario\":\"map\",\"ok\":{ok},\"first_visible_ms\":{first_ms},\"progress\":[{},{}],\"tracks\":[{}],\"stats\":{},\"elapsed_ms\":{}}}",
+                    svc.progress().0,
+                    svc.progress().1,
+                    tracks.join(","),
+                    stats(&svc),
+                    t0.elapsed().as_millis()
+                ),
+                ok && svc.stats().jobs_failed.load(Ordering::Relaxed) == 0,
+            ))
+        }
+        "hold" => {
+            svc.set_hold(true);
+            std::thread::sleep(Duration::from_millis(1500));
+            let during = svc.stats().jobs_started.load(Ordering::Relaxed);
+            let done_during = svc.stats().chunks_done.load(Ordering::Relaxed);
+            svc.set_hold(false);
+            let t = Instant::now();
+            let ok = wait_all(&svc, Duration::from_secs(300));
+            let held = during == 0 && done_during == 0;
+            Ok((
+                format!(
+                    "{{\"command\":\"waves\",\"scenario\":\"hold\",\"ok\":{},\"jobs_started_during_hold\":{during},\"chunks_during_hold\":{done_during},\"after_release_ms\":{},\"stats\":{}}}",
+                    ok && held,
+                    t.elapsed().as_millis(),
+                    stats(&svc)
+                ),
+                ok && held,
+            ))
+        }
+        "close" => {
+            std::thread::sleep(Duration::from_millis(
+                get("--delay-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(150),
+            ));
+            let s = stats(&svc);
+            let t = Instant::now();
+            drop(svc);
+            let drop_ms = t.elapsed().as_millis();
+            let left = std::fs::read_dir(&work).map_or(0, |d| d.count());
+            Ok((
+                format!(
+                    "{{\"command\":\"waves\",\"scenario\":\"close\",\"ok\":{},\"drop_ms\":{drop_ms},\"files_left_in_work_dir\":{left},\"stats_before_drop\":{s}}}",
+                    left == 0
+                ),
+                left == 0,
+            ))
+        }
+        o => Err(format!("unknown --scenario {o} (map|hold|close)")),
+    }
 }
 
 fn main() {

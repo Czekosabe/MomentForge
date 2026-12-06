@@ -45,8 +45,30 @@ pub enum Cmd {
     SetClipGame(Vec<i64>, Option<String>),
     /// Mark/unmark a favourite.
     SetFavorite(i64, bool),
+    /// Targeted update for explicit paths (the folder watcher, Task 017-U): new/changed files are probed, vanished paths are marked missing.
+    IngestPaths {
+        /// The library folder the paths belong to.
+        folder_id: i64,
+        /// The paths (at most `scanner::MAX_TARGETS` are used).
+        paths: Vec<PathBuf>,
+        /// Where to report what happened to each path (the watcher uses it to re-queue files that were not finished yet).
+        reply: Option<Sender<IngestReply>>,
+    },
     /// Stop the thread.
     Shutdown,
+}
+
+/// What a targeted update did.
+#[derive(Debug, Clone)]
+pub struct IngestReply {
+    /// The folder.
+    pub folder_id: i64,
+    /// One entry per path.
+    pub results: Vec<(PathBuf, crate::scanner::PathResult)>,
+    /// More files than the bound were found below directories: a full scan is needed for the rest.
+    pub truncated: bool,
+    /// Why the whole update failed, if it did.
+    pub error: Option<String>,
 }
 
 /// What the writer is doing now.
@@ -62,6 +84,29 @@ pub struct ServiceStatus {
     pub last_report: Option<(i64, ScanReport)>,
     /// The last error, for the user.
     pub last_error: Option<String>,
+}
+
+/// Sender of commands to the writer thread, usable from another thread.
+#[derive(Clone)]
+pub struct CmdSender {
+    tx: Sender<Cmd>,
+    status: Arc<Mutex<ServiceStatus>>,
+}
+
+impl CmdSender {
+    /// Sends a command (never blocks). `false` when the writer thread is gone.
+    pub fn send(&self, c: Cmd) -> bool {
+        if let Ok(mut s) = self.status.lock() {
+            s.pending += 1;
+        }
+        self.tx.send(c).is_ok()
+    }
+}
+
+impl std::fmt::Debug for CmdSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmdSender").finish_non_exhaustive()
+    }
 }
 
 /// Handle to the writer thread.
@@ -112,6 +157,15 @@ impl LibraryService {
             s.pending += 1;
         }
         let _ = self.tx.send(c);
+    }
+
+    /// A cloneable sender for another thread (the folder watcher); it counts pending commands like [`Self::send`].
+    #[must_use]
+    pub fn cmd_sender(&self) -> CmdSender {
+        CmdSender {
+            tx: self.tx.clone(),
+            status: Arc::clone(&self.status),
+        }
     }
 
     /// Cancels the running scan (and the remaining folders of a "scan all").
@@ -245,6 +299,33 @@ fn writer_loop(
             Cmd::SetFavorite(id, f) => {
                 if let Err(e) = lib.set_favorite(id, f) {
                     set_err(status, &e);
+                }
+            }
+            Cmd::IngestPaths {
+                folder_id,
+                paths,
+                reply,
+            } => {
+                let r = lib.scan_paths(folder_id, &paths, opts, &token);
+                let msg = match r {
+                    Ok(rep) => IngestReply {
+                        folder_id,
+                        results: rep.results,
+                        truncated: rep.truncated,
+                        error: None,
+                    },
+                    Err(e) => {
+                        set_err(status, &e);
+                        IngestReply {
+                            folder_id,
+                            results: Vec::new(),
+                            truncated: false,
+                            error: Some(e.to_string()),
+                        }
+                    }
+                };
+                if let Some(tx) = reply {
+                    let _ = tx.send(msg);
                 }
             }
         }
