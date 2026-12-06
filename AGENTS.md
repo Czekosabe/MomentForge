@@ -92,6 +92,14 @@ Konkretne reguły, bez nowego systemu zabezpieczeń:
 3. Po rozpoczęciu benchmarków: bez ponownego formatowania i bez przebudowy binariów. Zmiana kodu/konfiguracji/kryteriów = nowa generacja builda i nowy manifest; wcześniejsze wyniki nie dotyczą nowej generacji, chyba że istnieje **dowód** równoważności. Aktualizacja raportów Markdown nie unieważnia pomiarów.
 4. Brak możliwości ustalenia pochodzenia wyniku = brak podstaw do PASS aktualnej implementacji. Historycznych pomiarów się nie zmienia.
 
+### 4d. Zamrożone artefakty — jedna generacja, jeden katalog (od Task 014)
+
+1. Każda oficjalna generacja pomiarowa ma **własny, niepowtarzalny** katalog zamrożonych artefaktów `perf-results/<task>/frozen-<generacja>/` i własny `manifest-<generacja>.json`.
+2. **Zabronione:** nadpisywanie, zastępowanie, przebudowa „w miejscu” i ponowne używanie artefaktów (binariów, manifestów, bibliotek natywnych) poprzedniej oficjalnej generacji; kasowanie katalogów zamrożonych.
+3. Zamrażanie i kontrolę wykonuje wyłącznie `scripts/freeze-measurement.ps1` (`-Action Freeze` odmawia, gdy generacja, katalog lub manifest już istnieją; `-Action Check` porównuje sumy SHA-256 wszystkich zarejestrowanych generacji). `measure-manifest.ps1 -Action Create` odmawia nadpisania istniejącego manifestu.
+4. Weryfikacja manifestu zawsze względem zamrożonego katalogu (`-BinDir`), nie względem `target/` przebudowywanego przez bramki.
+5. Utrata artefaktu historycznej generacji = ograniczenie identyfikowalności zapisane w `KNOWN_ISSUES.md`; nie podstawia się nowo zbudowanego pliku jako oryginału, historycznego manifestu się nie zmienia.
+
 ## 5. Zasady kodu (obowiązujące od Phase 01)
 
 - Kod i nazwy po angielsku. Zależności minimalne i uzasadnione (licencja zweryfikowana w `cargo deny`).
@@ -104,3 +112,16 @@ Konkretne reguły, bez nowego systemu zabezpieczeń:
 ## 6. Definicja „zrobione” dla zadania
 
 Zadanie jest zakończone, gdy: kryteria akceptacji z zadania spełnione **i udowodnione poleceniami**; bramki z `QUALITY_GATES.md` właściwe dla zakresu mają statusy (nie `NOT RUN` bez uzasadnienia); dokumentacja stanu zaktualizowana (protokół zakończenia w `CLAUDE.md`); agent zatrzymał się na granicy zadania.
+
+### 4e. Kryteria przed pomiarem, własne skrypty oceniające i kontrola publikacji (od Task 014)
+
+1. **Kryteria zapisuje się w nagłówku skryptu PRZED pierwszym pomiarem** i nie zmienia po zobaczeniu wyników; zmiana kryterium = nowy, osobno nazwany scenariusz. Scenariusz, który nie wykonał kroku (brak pliku wyjściowego, brak procesu), nie może przejść (`FAIL`/`BLOCKED`), a każda kontrola ma kontrolę negatywną (musi umieć zawieść).
+2. **Skrypt oceniający też jest kodem, który może się mylić.** Gdy błąd oceny wyjdzie na jaw (Task 014: L-90), zapisz go z historią (żaden wynik nie jest zmieniany ani przemilczany), popraw ocenę, powtórz i odnotuj powtórzenie. Kontrole „brak pozostałości” ograniczaj do bieżącego przebiegu (czas utworzenia ≥ start).
+3. **Budżet pomiarów** liczy się z czasów w logach i raportuje jawnie, także gdy kategoria została przekroczona (Task 014: bramki ≈ 15 z 10 min).
+4. **Przed commitem i pushem:** `scripts/check-publication.ps1` (PUB-R01, ADR 0029) dla zatwierdzonego zakresu; zgoda właściciela jest warunkowa i wiąże się ze skrótem zakresu; niczego nie wypycha.
+
+### 4f. Zasoby i skrypty pomiarowe (od Task 015)
+
+1. **Strażnik zasobów (RES-01, [ADR 0038](docs/adr/0038-resource-guard-res01.md)):** kosztowne operacje przez `scripts/resource-guard.ps1` lub `quality.ps1`/`test-gates.ps1`; sekwencyjnie; zatrzymywane jest wyłącznie własne drzewo procesów (PID + czas utworzenia); nigdy nie zamykaj gier/aplikacji użytkownika, nie zmieniaj pliku stronicowania ani ustawień Windows; po przerwaniu nie ponawiaj automatycznie.
+2. **Zmiana skryptu pomiarowego po oficjalnym przebiegu = nowa generacja** (manifest wykrywa zmianę skryptu, ale rejestr zamrożonych artefaktów nie przechowuje skryptów — L-94, L-96): zamroź nową generację i powtórz grupy, których wynik ma być przypisywalny. Identyfikator generacji: 3–61 znaków `[A-Za-z0-9._-]`; natywne katalogi podawaj **względem repozytorium**.
+3. **Tabela możliwości eksportu** zmienia stan na `Verified` tylko razem ze scenariuszem dowodowym (ADR 0036) i **nową generacją** (zmiana kodu).

@@ -54,7 +54,30 @@ fn wrong_directory_is_an_explicit_error() {
         hw: HwMode::Required,
     })
     .unwrap_err();
-    assert!(e.contains("cannot load"), "{e}");
+    assert!(
+        e.contains("FFmpeg folder") && e.contains("mf-no-such-ffmpeg-dir"),
+        "{e}"
+    );
+}
+
+#[test]
+fn relative_and_non_directory_paths_are_refused_before_anything_is_loaded() {
+    let load = |dir: PathBuf| {
+        Ffmpeg::load(&FfmpegOptions {
+            dir,
+            hw: HwMode::Software,
+        })
+        .unwrap_err()
+    };
+    let e = load(PathBuf::from("tools/ffmpeg-lgpl"));
+    assert!(e.contains("must be an absolute path"), "{e}");
+    let e = load(PathBuf::from("."));
+    assert!(e.contains("must be an absolute path"), "{e}");
+    let e = load(repo().join("Cargo.toml"));
+    assert!(
+        e.contains("not a folder") || e.contains("FFmpeg folder"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -66,8 +89,36 @@ fn directory_without_the_libraries_is_refused_each_time() {
             hw: HwMode::Software,
         })
         .unwrap_err();
-        assert!(e.contains("cannot load"), "{e}");
+        assert!(e.contains("avutil-60.dll"), "{e}");
     }
+}
+
+#[test]
+fn a_dll_that_is_not_the_pinned_build_is_refused_by_hash() {
+    // a folder whose files have the right names but other content: refused BEFORE LoadLibrary runs any code
+    let d = std::env::temp_dir().join(format!("mf-ffpin-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for (name, _) in player_ffmpeg::ffi::PINNED_DLLS {
+        std::fs::write(d.join(name), b"not a dll").unwrap();
+    }
+    let e = Ffmpeg::load(&FfmpegOptions {
+        dir: d.clone(),
+        hw: HwMode::Software,
+    })
+    .unwrap_err();
+    assert!(
+        e.contains("not the verified build") && e.contains("avutil-60.dll"),
+        "{e}"
+    );
+    // only the folder created above is removed
+    assert!(
+        d.starts_with(std::env::temp_dir())
+            && d.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mf-ffpin-")
+    );
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 #[test]

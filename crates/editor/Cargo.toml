@@ -1,0 +1,32 @@
+[package]
+name = "editor"
+description = "MomentForge editor glue (Phase 04-A, Task 013): packet scan of a recording -> edit-core planning -> FFmpeg stream-copy save with the file-safety protocol, verification and reports. The only unsafe is the free-disk-space query."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "editor"
+path = "src/lib.rs"
+
+[dependencies]
+edit-core = { path = "../edit-core", version = "0.0.0" }
+player-ffmpeg = { path = "../player-ffmpeg", version = "0.0.0" }
+proc-job = { path = "../proc-job", version = "0.0.0" }
+export-core = { path = "../export-core", version = "0.0.0" }
+# already in Cargo.lock (poc/measurement-harness); same features subset as there
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mf-edittool"
+path = "src/bin/mf-edittool.rs"
+
+[dev-dependencies]
+library = { path = "../library", version = "0.0.0" }
+media-core = { path = "../media-core", version = "0.0.0" }
+# already a dependency of `library` (same exact version); used only to read the identity column in the EDIT-13 test
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }

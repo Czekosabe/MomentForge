@@ -19,7 +19,7 @@ Zasady, które obowiązują cały projekt (stabilność przed liczbą funkcji, w
 
 ## Aktualny stan rozwoju
 
-Stan na **2026-12-03**. Projekt jest w fazie 01 („Technical Proof of Concept”), która **nie jest ukończona**; równolegle trwa faza 02 (biblioteka), też **nieukończona**. Źródło prawdy: [PROJECT_STATE](docs/PROJECT_STATE.md). Faza 03-A (odtwarzacz wielościeżkowy) jest wykonana jako checkpoint rozwojowy i także **nieukończona** (zob. niżej).
+Stan na **2026-12-05**. Projekt jest w fazie 01 („Technical Proof of Concept”), która **nie jest ukończona**; równolegle trwa faza 02 (biblioteka), też **nieukończona**. Źródło prawdy: [PROJECT_STATE](docs/PROJECT_STATE.md). Fazy 03-A (odtwarzacz wielościeżkowy), 04-A/04-B (edytor, zapis) i 05-A (eksport) są wykonane jako checkpointy rozwojowe i także **nieukończone** (zob. niżej).
 
 ### Ukończone
 
@@ -37,9 +37,14 @@ Stan na **2026-12-03**. Projekt jest w fazie 01 („Technical Proof of Concept�
 | Biblioteka klipów (Phase 02-A/02-B) | Foldery → indeks SQLite → metadane → lista/siatka, sortowanie, filtry, miniatury (cache dyskowy 256 MiB z czyszczeniem), natywne okno „Dodaj folder”, dane aplikacji w `%LOCALAPPDATA%\MomentForge`, odtwarzanie H.264 w oknie (zob. wiersz „Odtwarzacz” poniżej); **dane użytkownika (ulubione, gra) przeżywają usunięcie i ponowne dodanie folderu** (tożsamość klipu = odcisk treści, schemat v2 z migracją); 50 000 rekordów w SQLite i 1000 plików testowych | **Checkpoint rozwojowy, nie gotowy produkt.** Okno jako całość przekracza próg pamięci 800 MiB (LIB-14R: FAIL; sam renderer ≈ 452 MiB); historyczne LIB-12 i LIB-14 zachowują FAIL; wygląd interfejsu i ręczny wybór folderu nie były oceniane przez człowieka; odcisk klipu to dowód pośredni, nie gwarancja identyczności pliku |
 | Odtwarzacz wielościeżkowy (Phase 03-A) | Panel odtwarzacza w oknie biblioteki: odtwarzanie, pauza, wznowienie, stop, dokładny seek na materiale syntetycznym, głośność główna i wyciszenie, **lista ścieżek audio z niezależną głośnością i wyciszeniem każdej** (zmierzone 1, 2, 4 i 8 ścieżek), wyjście audio przez WASAPI w trybie współdzielonym (bez trybu wyłącznego, bez zmiany ustawień Windows), jasne komunikaty o błędach i formatach; pięć rzeczywistych klipów z własnej biblioteki SteelSeries GG Moments otwiera się i odtwarza | **Checkpoint rozwojowy, nie gotowy produkt.** Zmierzona synchronizacja audio–wideo dotyczy **etapu prezentera** (model zegara urządzenia), a **nie** fizycznej synchronizacji głośników i monitora. Na rzeczywistych klipach: **dokładność seek (PLY-13) i obecność dźwięku na części ścieżek są nierozstrzygnięte** (FAIL; nie ustalono, czy to cisza w nagraniu, czy błąd). **HEVC nie jest obsługiwane w oknie** (Media Foundation na testowej maszynie nie dekoduje HEVC; w oknie otwiera się tylko H.264). Eksperymentalny backend FFmpeg (HEVC 8/10-bit, 4K, D3D11VA; **tylko przez narzędzie `mf-playtool`**, biblioteki FFmpeg lokalnie, nie dołączone do repozytorium) i diagnoza dźwięku z klipów GG: dźwięk jest wykazany w 90 z 90 zbadanych okien, a cisza części ścieżek jest zapisana w plikach; dokładność seeku PLY-13R-V nadal FAIL. Pamięć okna przy generowaniu miniatur nadal przekracza próg 800 MiB (LIB-14R2: FAIL, maks. 826,6 MiB); kontrolę wyglądu wykonano na zrzutach deweloperskich, nie przez człowieka |
 
+### Checkpoint edytora, zapisu i eksportu (Phase 04-A, 04-B, 05-A; rozwojowy, nie produkt)
+
+W oknie biblioteki działa **edytor wielu zakresów** (podgląd połączony, edycja niedestrukcyjna — oryginał nigdy nie jest nadpisywany), **zapis szybki** bez ponownego kodowania i **zapis dokładny do klatki** (ponowne kodowanie H.264 + AAC, kodowanie sprzętowe NVENC lub Media Foundation), odzyskiwanie niedokończonych zapisów po awarii oraz **eksport z kontrolą rozmiaru pliku** (twardy limit w bajtach, do 3 prób; jeśli limit jest nieosiągalny, nic nie jest publikowane). Skan pliku i zapis szybki działają w osobnym procesie pomocniczym (`mf-mediahelper`), a ładowanie bibliotek FFmpeg jest utwardzone (ścieżki bezwzględne, weryfikacja skrótów). Doświadczalnie dostępny jest też backend FFmpeg (HEVC) w oknie.
+
+**Ważne ograniczenia:** to checkpoint **rozwojowy**, nie ukończony produkt. Nie ma instalatora; biblioteki FFmpeg (zbudowane lokalnie z wydania LGPL) **nie są w repozytorium** — okno z nimi uruchamia się tylko u autora/dewelopera. Część kryteriów ma zachowany wynik FAIL w historii (m.in. cykle otwarcia/zamknięcia H.264, EXP-14 z pierwszej generacji pomiarowej), a pełna ręczna ocena interakcji w oknie, pamięć okna i zachowanie na prawdziwych nagraniach **nie zostały ocenione**. Prace nad rozszerzeniem eksportu (więcej formatów, presety, kolejka, tryby audio) trwają lokalnie i nie są częścią tego checkpointu.
 ### Planowane (jeszcze nieimplementowane)
 
-Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, obsługa HEVC (alternatywny backend), edytor wielofragmentowy, silnik eksportu, produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
+Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
 
 ## Roadmapa
 
@@ -49,8 +54,8 @@ Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi
 | 01 | Prototypy techniczne (przechwytywanie, kodowanie, odtwarzanie, UI) | W toku, nieukończona |
 | 02 | Rdzeń multimediów i biblioteka | Fazy 02-A i 02-B opublikowane jako checkpointy rozwojowe; nieukończona (LIB-12 i LIB-14: FAIL historycznie, LIB-14R: FAIL) |
 | 03 | Odtwarzacz | Faza 03-A i 03-A2/B wykonane jako checkpointy rozwojowe; nieukończona (PLY-13R-V FAIL, LIB-14R2 FAIL; HEVC tylko przez `mf-playtool`, eksperymentalnie) |
-| 04 | Edytor klipów | Planowana |
-| 05 | Silnik eksportu | Planowana |
+| 04 | Edytor klipów | Fazy 04-A i 04-B wykonane jako checkpointy rozwojowe; nieukończona (EDIT-14: FAIL w historii) |
+| 05 | Silnik eksportu | Faza 05-A wykonana jako checkpoint rozwojowy (limit rozmiaru pliku); nieukończona |
 | 06 | Silnik nagrywania | Planowana |
 | 07 | Instant Replay | Planowana |
 | 08 | Wydajność i niezawodność | Planowana |

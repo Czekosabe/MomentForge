@@ -1,0 +1,16 @@
+[package]
+name = "edit-core"
+description = "MomentForge edit core (Phase 04-A, Task 013): exact time model, packet indexes, non-destructive multi-range edit document with undo/redo, fast-cut planning and the file-safety protocol of saving. No UI, no media backend, no unsafe."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "edit_core"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

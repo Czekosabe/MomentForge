@@ -27,7 +27,7 @@ const ROW_H: f32 = 70.0;
 const TILE: (u32, u32) = (library::thumbs::THUMB_W, library::thumbs::THUMB_H);
 /// Bytes of one thumbnail as an RGBA texture.
 const TILE_BYTES: usize = (library::thumbs::THUMB_W * library::thumbs::THUMB_H * 4) as usize;
-const PREVIEW_MAX: (u32, u32) = (960, 540);
+pub(crate) const PREVIEW_MAX: (u32, u32) = (960, 540);
 const GREY: Color32 = Color32::from_gray(150);
 
 // ---- helpers ---------------------------------------------------------------------------------------------------------------------------------
@@ -182,6 +182,11 @@ pub struct MemPoint {
 }
 
 impl MemPoint {
+    /// Label of the point.
+    pub(crate) fn label(&self) -> &'static str {
+        self.label
+    }
+
     /// Reads the counters now.
     #[must_use]
     pub fn capture(label: &'static str) -> Self {
@@ -199,6 +204,20 @@ impl MemPoint {
             vram_shared_mib: (ded + sh > 0).then(|| mib(sh)),
             handle_types: crate::handle_types(false),
         }
+    }
+
+    /// Open handles of the process at this point.
+    pub(crate) fn handles(&self) -> u64 {
+        self.handles
+    }
+
+    /// Private memory (MiB) at this point.
+    pub(crate) fn private_mib(&self) -> f64 {
+        self.private_mib
+    }
+
+    pub(crate) fn to_json(&self) -> Json {
+        self.json()
     }
 
     fn json(&self) -> Json {
@@ -318,7 +337,7 @@ pub struct App {
     lib: LibraryService,
     q: QueryService,
     thumbs: ThumbService,
-    video: Video,
+    pub(crate) video: Video,
     db_path: PathBuf,
     // query state
     query: ClipQuery,
@@ -374,6 +393,10 @@ pub struct App {
     seek_drag: bool,
     /// Master volume (gain, muted); persists across clips.
     ui_master: (f32, bool),
+    /// Phase 04-A: the multi-range editor (bottom panel) and the experimental FFmpeg playback switch.
+    pub(crate) editor: crate::editor_ui::EditorUi,
+    ffmpeg_mode: bool,
+    script: Option<crate::editor_script::Script>,
     frame_to_ui: Vec<f64>,
     // thumbnails
     textures: HashMap<i64, Tex>,
@@ -526,6 +549,20 @@ impl App {
             ui_tracks: Vec::new(),
             seek_drag: false,
             ui_master: (1.0, false),
+            editor: crate::editor_ui::EditorUi::new(
+                args.ffmpeg_dir.clone(),
+                Some(args.dirs.root.join("jobs")),
+            ),
+            ffmpeg_mode: false,
+            script: args.editor_selftest.clone().map(|f| {
+                crate::editor_script::Script::new(
+                    f,
+                    args.out.clone(),
+                    args.selftest_ranges.as_deref(),
+                    args.selftest_cycles,
+                    args.selftest_shot,
+                )
+            }),
             frame_to_ui: Vec::new(),
             textures: HashMap::new(),
             tex_bytes: 0,
@@ -738,14 +775,37 @@ impl App {
             return;
         };
         let damaged = matches!(row.meta_state, MetaState::Damaged | MetaState::Unsupported);
+        // H.264 always takes the Media Foundation path. HEVC only when the owner switched the experimental FFmpeg mode on AND configured the folder;
+        // otherwise the clip is refused with the reason (never a silent switch of backend).
+        let hevc = row.video_codec.as_deref() == Some("hevc");
+        let ffmpeg = self.editor.ffmpeg_dir().map(std::path::Path::to_path_buf);
+        let use_ffmpeg = hevc && self.ffmpeg_mode && ffmpeg.is_some();
         let unplayable = match row.state {
             ClipState::Missing => Some("Plik nie istnieje w tym miejscu (przeniesiony lub usunięty poza aplikacją). Wpis w bibliotece zachowano.".to_string()),
             ClipState::Unavailable => Some("Folder tego klipu jest teraz niedostępny (odłączony dysk?). Wpis w bibliotece zachowano.".to_string()),
-            ClipState::Available => video::unsupported_reason(row.video_codec.as_deref(), damaged),
+            ClipState::Available if use_ffmpeg && !damaged => None,
+            ClipState::Available => video::unsupported_reason(row.video_codec.as_deref(), damaged).map(|m| {
+                if hevc && !damaged {
+                    let how = if ffmpeg.is_none() {
+                        "uruchom okno z --ffmpeg-dir <folder z DLL> (albo MF_FFMPEG_DIR) i zaznacz tryb eksperymentalny"
+                    } else {
+                        "zaznacz „Tryb eksperymentalny FFmpeg (HEVC)” pod przyciskami"
+                    };
+                    format!("{m} HEVC można otworzyć w trybie eksperymentalnym: {how}.")
+                } else {
+                    m
+                }
+            }),
         };
         if let Some(msg) = unplayable {
             self.video.send(VCmd::Close);
             self.notice = Some(msg);
+            return;
+        }
+        // the editor shows ONE clip; opening another one in the player ends the editing session (refused while a save runs)
+        if self.editor.is_active() && !self.editor.close() {
+            self.notice =
+                Some("Trwa zapis — poczekaj albo anuluj, zanim otworzysz inny klip.".into());
             return;
         }
         self.notice = None;
@@ -755,7 +815,14 @@ impl App {
             path: row.path.clone(),
             max_out: PREVIEW_MAX,
             tag: self.open_tag,
+            ffmpeg: if use_ffmpeg { ffmpeg } else { None },
+            audio_offsets: Vec::new(),
         });
+    }
+
+    /// True once a decoded preview frame has been uploaded (the self-test waits for it).
+    pub(crate) fn has_preview_frame(&self) -> bool {
+        self.preview.is_some()
     }
 
     fn pump_video(&mut self) {
@@ -1299,6 +1366,31 @@ impl App {
                 self.video.send(VCmd::Close);
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let editable = self.selected.as_ref().is_some_and(|r| {
+                r.state == ClipState::Available && !matches!(r.meta_state, MetaState::Damaged | MetaState::Unsupported)
+            });
+            if ui
+                .add_enabled(editable && !self.editor.is_active(), egui::Button::new("Edytuj zakresy…"))
+                .on_hover_text("Wybierz kilka zakresów klipu i zapisz je bez ponownego kodowania (oryginał nie jest zmieniany).")
+                .clicked()
+                && let Some(r) = self.selected.clone()
+            {
+                self.editor.begin(
+                    &self.ctx,
+                    crate::editor_ui::ClipRef { path: PathBuf::from(&r.path), name: r.file_name.clone(), identity: r.uid.clone(), codec: r.video_codec.clone() },
+                );
+            }
+            ui.checkbox(&mut self.ffmpeg_mode, "Tryb eksperymentalny FFmpeg (HEVC)")
+                .on_hover_text("Odtwarzanie HEVC przez osobną bibliotekę FFmpeg wskazaną przez --ffmpeg-dir. Tylko dla własnych, zaufanych plików. H.264 zawsze używa dotychczasowej ścieżki.");
+        });
+        if let Some(n) = &self.editor.notice {
+            ui.colored_label(Color32::from_rgb(230, 150, 80), n);
+        }
+        self.editor.unfinished_ui(ui);
+        if info.open && !info.backend.is_empty() {
+            ui.colored_label(GREY, format!("Dekoder: {}", info.backend));
+        }
         if info.open && info.duration_s > 0.0 {
             // the seek bar shows the dragged position while dragging and the player's (audio-master) position otherwise
             let mut pos = if self.seek_drag {
@@ -2858,6 +2950,30 @@ impl eframe::App for App {
         }
         self.poll_thumbs();
         self.pump_video();
+        if let Some(mut sc) = self.script.take() {
+            sc.tick(self, &ctx);
+            self.script = Some(sc);
+        }
+        // closing the window while a save runs: ask the save to stop first (it removes its temporary file), then the window may close
+        if ctx.input(|i| i.viewport().close_requested()) && self.editor.saving() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.editor.cancel_save();
+            self.notice =
+                Some("Trwa zapis — anulowano go; zamknij okno ponownie za chwilę.".into());
+        }
+        let ed = self.editor.poll();
+        if let Some(c) = ed.open {
+            self.open_tag += 1;
+            self.open_t = Some((self.open_tag, Instant::now()));
+            self.notice = None;
+            self.video.send(c);
+        }
+        if let Some(dir) = ed.rescan {
+            // a saved clip is a new file: a limited update of the folder it was written to (unchanged files are not probed again)
+            if let Some(f) = self.folders.iter().find(|f| dir.starts_with(&f.path)) {
+                self.lib.send(Cmd::ScanFolder(f.id));
+            }
+        }
         // 2. draw
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         let left_r = egui::Panel::left("folders")
@@ -2892,7 +3008,20 @@ impl eframe::App for App {
             ui.available_rect_before_wrap().min.x,
             ui.available_rect_before_wrap().max.x,
         );
-        egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
+        if self.editor.is_active() {
+            // while a clip is being edited the editor takes the central area (the player and its tracks stay in the right panel); the grid
+            // returns when the editor is closed
+            egui::CentralPanel::default().show(ui, |ui| {
+                let info = self.video.info();
+                let mut cmds = Vec::new();
+                self.editor.show(ui, &info, &mut |c| cmds.push(c));
+                for c in cmds {
+                    self.video.send(c);
+                }
+            });
+        } else {
+            egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
+        }
         if self.first_page_ms.is_none()
             && self.cards_drawn > 0
             && self.shown_gen > 0

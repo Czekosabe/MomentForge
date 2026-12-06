@@ -14,7 +14,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use libloading::Library;
@@ -46,6 +46,12 @@ pub const MEDIA_AUDIO: c_int = 1;
 pub const SAMPLE_FLT: c_int = 3;
 /// `AVDISCARD_ALL`.
 pub const DISCARD_ALL: c_int = 48;
+/// `AVIO_FLAG_WRITE`.
+pub const AVIO_WRITE: c_int = 2;
+/// `AV_PKT_FLAG_KEY`.
+pub const PKT_KEY: c_int = 1;
+/// `AV_DICT_IGNORE_SUFFIX`.
+pub const DICT_IGNORE_SUFFIX: c_int = 2;
 /// `AV_CODEC_ID_HEVC` / `AV_CODEC_ID_H264`.
 pub const CODEC_HEVC: c_int = 173;
 /// See [`CODEC_HEVC`].
@@ -57,6 +63,14 @@ pub mod off {
     pub const FMT_STREAMS: usize = 48;
     pub const FMT_DURATION: usize = 104;
     pub const FMT_START_TIME: usize = 96;
+    /// `AVFormatContext.pb` (the output `AVIOContext*`, remux).
+    pub const FMT_PB: usize = 32;
+    /// `AVFormatContext.metadata`.
+    pub const FMT_METADATA: usize = 192;
+    /// `AVFormatContext.iformat` and `AVInputFormat.name`.
+    pub const FMT_IFORMAT: usize = 8;
+    /// See [`FMT_IFORMAT`].
+    pub const IFMT_NAME: usize = 0;
     pub const STREAM_INDEX: usize = 8;
     pub const STREAM_ID: usize = 12;
     pub const STREAM_CODECPAR: usize = 16;
@@ -74,6 +88,10 @@ pub mod off {
     pub const PAR_SAMPLE_RATE: usize = 152;
     pub const PAR_CH_NB: usize = 128 + 4;
     pub const PKT_PTS: usize = 8;
+    pub const PKT_DTS: usize = 16;
+    pub const PKT_SIZE: usize = 32;
+    pub const PKT_DURATION: usize = 64;
+    pub const PKT_POS: usize = 72;
     pub const PKT_STREAM_INDEX: usize = 36;
     pub const PKT_FLAGS: usize = 40;
     pub const FRAME_DATA: usize = 0;
@@ -107,6 +125,8 @@ macro_rules! api {
         #[derive(Debug)]
         pub struct Api {
             _libs: Vec<Library>,
+            /// The verified DLL files, held open WITHOUT write/delete sharing from the hash until the `Api` is dropped (see [`verify_pinned`]).
+            _guards: Vec<std::fs::File>,
             // SAFETY: each field is a plain C function pointer resolved from the library kept alive in `_libs` (never unloaded while the `Api` exists);
             // every call site documents the contract of the function it calls.
             $( pub $field: unsafe extern "C" fn($($a),*) $(-> $r)?, )*
@@ -138,6 +158,7 @@ macro_rules! assemble {
         let mut it = $addrs.into_iter();
         Api {
             _libs: $libs,
+            _guards: Vec::new(),
             $( $field: {
                 let addr = it.next().ok_or("internal: symbol table too short")?;
                 // SAFETY: `addr` is the address of the exported function bound with exactly this prototype in `bind` (same order).
@@ -160,6 +181,8 @@ api! {
     av_buffer_ref: "av_buffer_ref" => fn(Ptr) -> Ptr,
     av_buffer_unref: "av_buffer_unref" => fn(*mut Ptr),
     av_dict_get: "av_dict_get" => fn(Ptr, *const c_char, Ptr, c_int) -> Ptr,
+    av_dict_set: "av_dict_set" => fn(*mut Ptr, *const c_char, *const c_char, c_int) -> c_int,
+    av_dict_free: "av_dict_free" => fn(*mut Ptr),
     av_channel_layout_default: "av_channel_layout_default" => fn(Ptr, c_int),
     av_channel_layout_uninit: "av_channel_layout_uninit" => fn(Ptr),
     swresample_version: "swresample_version" => fn() -> u32,
@@ -186,32 +209,150 @@ api! {
     av_read_frame: "av_read_frame" => fn(Ptr, Ptr) -> c_int,
     av_seek_frame: "av_seek_frame" => fn(Ptr, c_int, i64, c_int) -> c_int,
     avformat_close_input: "avformat_close_input" => fn(*mut Ptr),
+    avformat_alloc_output_context2: "avformat_alloc_output_context2" => fn(*mut Ptr, Ptr, *const c_char, *const c_char) -> c_int,
+    avformat_new_stream: "avformat_new_stream" => fn(Ptr, Ptr) -> Ptr,
+    avcodec_parameters_copy: "avcodec_parameters_copy" => fn(Ptr, Ptr) -> c_int,
+    avio_open2: "avio_open2" => fn(*mut Ptr, *const c_char, c_int, Ptr, *mut Ptr) -> c_int,
+    avio_closep: "avio_closep" => fn(*mut Ptr) -> c_int,
+    avformat_write_header: "avformat_write_header" => fn(Ptr, *mut Ptr) -> c_int,
+    av_interleaved_write_frame: "av_interleaved_write_frame" => fn(Ptr, Ptr) -> c_int,
+    av_write_trailer: "av_write_trailer" => fn(Ptr) -> c_int,
+    avformat_free_context: "avformat_free_context" => fn(Ptr),
+}
+
+/// The DLLs the offsets of [`off`] were verified against, with the SHA-256 of the exact binaries (BtbN `n8.1.3-1018-g945159fc5b-20261130`, win64, LGPL,
+/// shared; `scripts/check-ffmpeg-offsets.ps1` compiles the offsets against the headers of this very build). A DLL with any other content is refused:
+/// matching ABI numbers do not prove that the hand-written offsets are valid for another binary.
+pub const PINNED_DLLS: [(&str, &str); 4] = [
+    (
+        "avutil-60.dll",
+        "0B1870622B21D574C1A3A47E4D3F8CD60A01F699C2EEFB8ED6A1798E641E107D",
+    ),
+    (
+        "swresample-6.dll",
+        "A2678653B0111DA64B1514A995265CE0F7B055C7B71AADE6D293D1C8FD38FA16",
+    ),
+    (
+        "avcodec-62.dll",
+        "20C9273F71FD94BB9B55B6F57493101C1BF211A02A4B987E77E4707D9EEF0DA0",
+    ),
+    (
+        "avformat-62.dll",
+        "B8CD8FB5ED6CD12825B1C4BD2B5F62F04120A8214EE6A969B861F0F40CD56C04",
+    ),
+];
+
+/// Resolves the DLL folder to a canonical, absolute, non-verbatim directory. Refuses relative paths, files and missing folders: the loader is never
+/// handed anything that could be resolved against the current directory or `PATH`.
+pub fn canonical_dll_dir(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err(format!(
+            "the FFmpeg folder must be an absolute path: {}",
+            dir.display()
+        ));
+    }
+    let c =
+        std::fs::canonicalize(dir).map_err(|e| format!("FFmpeg folder {}: {e}", dir.display()))?;
+    if !c.is_dir() {
+        return Err(format!("not a folder: {}", c.display()));
+    }
+    // verbatim drive path -> plain drive path (the search-path flags of the loader want a plain path); UNC verbatim paths stay as they are
+    let s = c.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.len() > 2
+        && rest.as_bytes()[1] == b':'
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(c)
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const ATTR_REPARSE_POINT: u32 = 0x400;
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link itself instead of following it, so that a link is SEEN (and refused) rather than silently resolved.
+const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_SHARE_READ` only: nobody else can open the file for writing, delete it or rename it while our handle exists.
+const SHARE_READ_ONLY: u32 = 1;
+
+/// A verified file: the path and the handle that keeps it unchanged.
+#[derive(Debug)]
+pub struct PinnedFile {
+    /// Absolute canonical path of the file.
+    pub path: PathBuf,
+    /// Open handle without write/delete sharing; hashed through this very handle.
+    pub guard: std::fs::File,
+}
+
+/// Checks the files of `dir` against `pins` (regular files, no links/reparse points, exact SHA-256).
+///
+/// Time-of-check/time-of-use (L-82): every file is opened ONCE, with `FILE_SHARE_READ` only (so no other process can write to, replace, delete or rename
+/// it, nor rename its folder, while the handle exists), hashed through that same handle, and the handle is returned to be kept open across the load and
+/// for the lifetime of the loaded library. The bytes that were checked are therefore the bytes that the loader maps. The folder itself and every DLL
+/// must not be a reparse point (symbolic link, junction). A process that already has the file open for writing makes the open fail (sharing violation):
+/// refused, not ignored.
+pub fn verify_pinned(dir: &Path, pins: &[(&str, &str)]) -> Result<Vec<PinnedFile>, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let dmd = std::fs::symlink_metadata(dir).map_err(|e| format!("FFmpeg folder: {e}"))?;
+    if dmd.file_attributes() & ATTR_REPARSE_POINT != 0 {
+        return Err("the FFmpeg folder is a link/reparse point (refused)".into());
+    }
+    let mut out = Vec::new();
+    for (name, want) in pins {
+        let p = dir.join(name);
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_ONLY)
+            .custom_flags(FLAG_OPEN_REPARSE_POINT)
+            .open(&p)
+            .map_err(|e| format!("{name}: cannot open for exclusive verification: {e}"))?;
+        let md = f.metadata().map_err(|e| format!("{name}: {e}"))?;
+        if !md.is_file() || md.file_attributes() & ATTR_REPARSE_POINT != 0 {
+            return Err(format!("{name} is not a regular file (links are refused)"));
+        }
+        let got = crate::sha256::sha256_reader(&mut f).map_err(|e| format!("{name}: {e}"))?;
+        if !got.eq_ignore_ascii_case(want) {
+            return Err(format!(
+                "{name} is not the verified build (SHA-256 {got}, expected {want}); the FFI offsets are only verified for the pinned binaries"
+            ));
+        }
+        out.push(PinnedFile { path: p, guard: f });
+    }
+    Ok(out)
 }
 
 impl Api {
-    /// Loads the four libraries from `dir` and binds the functions. Refuses a build with other major versions, a GPL/nonfree build and a build whose
-    /// licence is not LGPL.
+    /// Loads the four libraries from `dir` and binds the functions. The folder must be absolute; the four DLLs must be the pinned binaries
+    /// ([`PINNED_DLLS`]); they are loaded by full path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` (dependencies resolve only
+    /// in that folder and System32, never in `PATH` or the current directory). Refuses a build with other major versions, a GPL/nonfree build and a build
+    /// whose licence is not LGPL.
     pub fn load(dir: &Path) -> Result<Arc<Api>, String> {
+        let dir = canonical_dll_dir(dir)?;
+        let pinned = verify_pinned(&dir, &PINNED_DLLS)?;
+        let before = crate::loadcheck::loaded_modules()?;
         let mut libs = Vec::new();
-        // order matters on Windows only for readability; LOAD_WITH_ALTERED_SEARCH_PATH makes dependent DLLs resolve in the same folder
-        for name in [
-            "avutil-60.dll",
-            "swresample-6.dll",
-            "avcodec-62.dll",
-            "avformat-62.dll",
-        ] {
-            let p = dir.join(name);
-            // SAFETY: loading a DLL runs its initialisation code. The path is an explicit file in the folder the user configured for the decoder
-            // backend (never searched in PATH or the current directory); FFmpeg's DLL initialisation has no side effects beyond the process.
+        let mut guards = Vec::new();
+        for PinnedFile { path: p, guard } in pinned {
+            let name = p
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            // SAFETY: loading a DLL runs its initialisation code. The file was just hashed and equals the pinned, verified FFmpeg binary; the path is
+            // absolute and canonical; the flags restrict the search for its dependencies to the DLL's own folder and System32 (no PATH, no current
+            // directory). FFmpeg's DLL initialisation has no side effects beyond the process. Time-of-check/time-of-use: the hash was computed through
+            // a handle that denies write/delete/rename sharing and that is kept in `guards` until after the load (and then for the life of the `Api`),
+            // so the verified bytes are the loaded bytes; the modules that really got loaded are checked below (`loadcheck`).
             let lib = unsafe {
                 libloading::os::windows::Library::load_with_flags(
                     &p,
-                    libloading::os::windows::LOAD_WITH_ALTERED_SEARCH_PATH,
+                    libloading::os::windows::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                        | libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
                 )
             }
             .map_err(|e| format!("cannot load {name}: {e}"))?;
             libs.push(Library::from(lib));
+            guards.push(guard);
         }
+        // the modules that REALLY came in: our four from the canonical folder, nothing else from that folder, nothing from a writable search location
+        crate::loadcheck::verify_loaded(&dir, &PINNED_DLLS, &before)?;
         let addrs = Api::bind(&libs)?;
         let api = assemble!(libs, addrs;
             avutil_version: fn() -> u32,
@@ -226,6 +367,8 @@ impl Api {
             av_buffer_ref: fn(Ptr) -> Ptr,
             av_buffer_unref: fn(*mut Ptr),
             av_dict_get: fn(Ptr, *const c_char, Ptr, c_int) -> Ptr,
+            av_dict_set: fn(*mut Ptr, *const c_char, *const c_char, c_int) -> c_int,
+            av_dict_free: fn(*mut Ptr),
             av_channel_layout_default: fn(Ptr, c_int),
             av_channel_layout_uninit: fn(Ptr),
             swresample_version: fn() -> u32,
@@ -252,6 +395,15 @@ impl Api {
             av_read_frame: fn(Ptr, Ptr) -> c_int,
             av_seek_frame: fn(Ptr, c_int, i64, c_int) -> c_int,
             avformat_close_input: fn(*mut Ptr),
+            avformat_alloc_output_context2: fn(*mut Ptr, Ptr, *const c_char, *const c_char) -> c_int,
+            avformat_new_stream: fn(Ptr, Ptr) -> Ptr,
+            avcodec_parameters_copy: fn(Ptr, Ptr) -> c_int,
+            avio_open2: fn(*mut Ptr, *const c_char, c_int, Ptr, *mut Ptr) -> c_int,
+            avio_closep: fn(*mut Ptr) -> c_int,
+            avformat_write_header: fn(Ptr, *mut Ptr) -> c_int,
+            av_interleaved_write_frame: fn(Ptr, Ptr) -> c_int,
+            av_write_trailer: fn(Ptr) -> c_int,
+            avformat_free_context: fn(Ptr),
         );
         // SAFETY: plain version/licence getters without arguments, valid after the libraries loaded.
         let (vu, vc, vf, vs) = unsafe {
@@ -284,6 +436,8 @@ impl Api {
         }
         // SAFETY: plain setter; quiet logging (errors are reported through return codes).
         unsafe { (api.av_log_set_level)(16) };
+        let mut api = api;
+        api._guards = guards;
         Ok(Arc::new(api))
     }
 
@@ -295,6 +449,32 @@ impl Api {
             (self.av_strerror)(code, buf.as_mut_ptr(), buf.len());
             format!("{} ({code})", cstr(buf.as_ptr()))
         }
+    }
+
+    /// Every entry of an `AVDictionary*` (key, value), in dictionary order. Null gives an empty list.
+    pub(crate) fn dict_all(&self, dict: Ptr) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if dict.is_null() {
+            return out;
+        }
+        let empty = c"";
+        let mut prev: Ptr = std::ptr::null_mut();
+        // bounded: a dictionary cannot hold more entries than this in any file we accept
+        for _ in 0..4096 {
+            // SAFETY: valid dictionary owned by its context; an empty key with AV_DICT_IGNORE_SUFFIX iterates all entries; `prev` is the previous
+            // entry (or null), still valid because nothing modifies the dictionary during the iteration; the entry strings are copied immediately.
+            unsafe {
+                let e = (self.av_dict_get)(dict, empty.as_ptr(), prev, DICT_IGNORE_SUFFIX);
+                if e.is_null() {
+                    break;
+                }
+                let k: *const c_char = rd(e.cast::<u8>(), off::DICT_KEY);
+                let v: *const c_char = rd(e.cast::<u8>(), off::DICT_VALUE);
+                out.push((cstr(k), cstr(v)));
+                prev = e;
+            }
+        }
+        out
     }
 
     /// Reads a metadata tag (`key`) of an `AVDictionary*`.

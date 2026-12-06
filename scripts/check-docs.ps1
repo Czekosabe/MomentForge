@@ -20,7 +20,10 @@
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [ValidateSet('Current', 'Historical', 'All')][string]$Mode = 'Current',
-    [switch]$Candidate
+    [switch]$Candidate,
+    # DOC-07 compares the declared count with (actual commits + CommitDelta). check-publication.ps1 passes 1 before the commit it
+    # guards (the declared number is the count AFTER that commit) and 0 after it; any other value is refused.
+    [ValidateRange(0, 1)][int]$CommitDelta = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -325,7 +328,7 @@ function Invoke-Current {
         }
         if ($badRemotes.Count -gt 0) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'unauthorized remote repository (only origin = the owner repository is allowed)' ($badRemotes -join ','))) }
         elseif (-not $m.Success) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'PROJECT_STATE.md lacks the line "Liczba commitow: N"' '')) }
-        elseif ([int]$m.Groups[1].Value -ne $facts.Commits) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'commit count differs from PROJECT_STATE.md' "actual=$($facts.Commits) declared=$($m.Groups[1].Value)")) }
+        elseif ([int]$m.Groups[1].Value -ne ($facts.Commits + $CommitDelta)) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'commit count differs from PROJECT_STATE.md' "actual=$($facts.Commits) delta=$CommitDelta declared=$($m.Groups[1].Value)")) }
         else { $res.Add((New-Result 'DOC-07' 'AUTO' 'PASS' 'no unauthorized remote; commit count matches PROJECT_STATE.md' "commits=$($facts.Commits)")) }
     }
     return $res

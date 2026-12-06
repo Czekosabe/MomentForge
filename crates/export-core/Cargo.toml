@@ -1,0 +1,16 @@
+[package]
+name = "export-core"
+description = "MomentForge export model (Phase 05-A, Task 015): the export request, codec/container capability model, output geometry, file-size budget and the bounded size-correction controller. Pure std, no media backend, no UI, no unsafe: everything is testable without a window or a native library."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "export_core"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

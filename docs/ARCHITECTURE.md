@@ -170,3 +170,28 @@ Warstwy: `player` (model, miks, zegar, silnik; bez `unsafe`) → `audio-win` (WA
 ## Backend dekodowania FFmpeg w modelu odtwarzacza (Task 012, ADR 0023)
 
 `Session` (zegar audio, mikser, prezenter D3D11) jest niezależna od dekodera: wideo dostarcza implementacja `FrameSource` (Media Foundation: `VideoSource`; FFmpeg: `FfVideo` z `crates/player-ffmpeg`), audio implementacja `TrackSource` (`MfTrack`/`FfAudio`). Backend wybiera `OpenOptions.backend` — jawnie, bez cichego przełączania. FFmpeg: ładowanie dynamiczne czterech bibliotek z jawnego folderu (kontrola ABI i licencji LGPL), D3D11VA na urządzeniu aplikacji (tekstury bez kopii do pamięci systemowej), osobny demuxer na ścieżkę audio, `swresample` do stereo f32 48 kHz. Semantykę seeku (`Fast`/`ExactAtOrAfter`/`ExactInEffect`) realizuje wspólny, czysty `SeekSelector` (`crates/player/src/seek.rs`) na PTS w kolejności prezentacji — oba backendy podlegają tym samym testom względem referencji `ffprobe`. Kontrakt osi czasu dla edytora: `Session::{duration, position, seek_mode, seek_report, timeline}` (czas **źródła**; czas prezentacji z listą przedziałów zostanie zdefiniowany z edytorem, Phase 04). Pierwsza klatka po seeku nigdy nie jest odrzucana jako spóźniona.
+
+## 14. Stan implementacji edytora (Phase 04-A, Task 013; wykonane lokalnie, checkpoint do przeglądu)
+
+Warstwy (zależności tylko w dół; szczegóły: [raport fazy](phases/PHASE_04_A_MULTI_RANGE_EDITOR.md), ADR 0024–0028):
+
+* **`crates/edit-core`** (`forbid(unsafe_code)`, bez zależności): `time` (dokładny `Time` i128, `TimeBase`, `Rounding`), `index` (`VideoIndex`/`AudioIndex`, punkty podziału, czyste starty), `range`/`edl` (`Document`, `Editor`, historia), `fastcut` (`plan_fast_save` → `FastSavePlan` albo lista blokerów), `plan` (`preview_step`), `savesafe` (`CancelToken`, `SourceGuard`, `TempFile`, `publish_no_clobber`, `run_save`). Czysta logika — testowana bez mediów i bez okna.
+* **`crates/player-ffmpeg`**: skan pakietów i remux (`mux.rs`) obok dekodera; jedyne miejsce FFI FFmpeg (utwardzone: SHA-256 DLL, `DLL_LOAD_DIR`, whitelisty).
+* **`crates/editor`** (`deny(unsafe_code)`; jedyny wyjątek `disk.rs`): spina skan, plan, remux i weryfikację (`open_for_edit`, `fast_save`), teksty po polsku (`describe`), niezależna weryfikacja odczytem (`verify`), narzędzie `mf-edittool` (CLI do scenariuszy).
+* **`crates/library-app`**: `editor_ui` (panel edytora w CentralPanel: podgląd, oś czasu, lista zakresów, ścieżki, okno planu zapisu z postępem i anulowaniem), `video` (wątek odtwarzacza: `SetPlan` wykonuje `plan_step` na wątku odtwarzacza), `editor_script` (samotest w prawdziwym oknie).
+
+Przepływy wątków: UI (egui) nigdy nie czeka na plik — skan idzie na wątku roboczym; zapis na wątku zapisu z jednomiejscową skrzynką postępu i `CancelToken`; odtwarzacz na własnym wątku z kanałem poleceń i jednomiejscową skrzynką klatek. Wybór backendu jawny (H.264 → Media Foundation; HEVC → FFmpeg tylko w trybie eksperymentalnym), brak cichego fallbacku.
+
+Granice zaufania: oryginał tylko do odczytu; wynik powstaje wyłącznie jako nowy plik tymczasowy w folderze docelowym i jest publikowany bez nadpisania ([0027](adr/0027-output-file-safety.md)).
+
+## 15. Stan implementacji zapisu dokładnego i niezawodności (Phase 04-B, Task 014; wykonane lokalnie, checkpoint do przeglądu)
+
+Warstwy: `edit-core` (`exact` — czysty plan; `recovery` — rejestr zapisów; `savesafe` — protokół zapisu z rejestrem) → `editor` (`exact` — format, graf filtrów, uruchomienie kodera, `verify_exact` — odczyt zwrotny, `jobs` — tożsamość właściciela i sprzątanie) → `proc-job` (Job Object, uruchomienie wstrzymane, limity, anulowanie) → `library-app` (przełącznik szybki/dokładny, panel niedokończonych zapisów). Granica izolacji: **kodowanie w osobnym procesie** (przypięty `ffmpeg.exe`); skan, remux szybki i odtwarzacz FFmpeg w procesie okna (projekt izolacji: ADR 0031). Ładowanie bibliotek FFmpeg utwardzone (ADR 0034). Decyzje: D-075…D-079; ADR 0030–0034.
+
+## Task 015 — eksport i proces pomocniczy mediów (Phase 05-A, lokalnie)
+
+* **`export-core`** (czysty crate, `forbid(unsafe_code)`, zero zależności): żądanie eksportu → tabela możliwości z dowodem → geometria → budżet → kontroler rozmiaru → plan (estymacja ≠ gwarancja). Nie zna FFmpeg ani okna. [ADR 0035](adr/0035-export-model-and-size-control.md), [0036](adr/0036-capability-table-with-evidence.md).
+* **`editor::export`** rozszerza potok zapisu dokładnego (nie powiela): `edit-core::plan_exact_save` → filtr (trim/concat + `scale`/`fps`) → proces kodujący w Job Object (`proc-job`) → plik tymczasowy → **pomiar zamkniętego pliku** (bajty, ładunek obrazu/dźwięku, narzut kontenera) → weryfikacja → publikacja bez nadpisywania → rejestr odzyskiwania. Pętla ≤ 3 prób zmienia wyłącznie bitrate obrazu.
+* **`mf-mediahelper`** (proces pomocniczy, [ADR 0037](adr/0037-media-helper-process-for-scan-and-remux.md)): skan pliku źródłowego i szybki zapis (remux) poza procesem okna; protokół tekstowy (`editor::helperproto`), klient `editor::isolated`; Job Object kill-on-close, limity linii/czasu, anulowanie, ≤ 2 równolegle, brak cichego powrotu do ścieżki w procesie. Granice zaufania: pomocnik ma uprawnienia użytkownika (nie piaskownica); biblioteki FFmpeg ładowane z zapisywalnego folderu (FFI-R01, L-95).
+* **UI:** `library-app/src/export_ui.rs` (panel eksportu w oknie edytora; podsumowanie, estymacja vs gwarancja, postęp, próba, anulowanie, wynik) — wątek roboczy, UI nie blokuje się.
+* **Środowisko:** `scripts/resource-guard.ps1` (RES-01) chroni kosztowne operacje programistyczne; nie jest częścią aplikacji.

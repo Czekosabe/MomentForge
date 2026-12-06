@@ -74,12 +74,21 @@
 
 ## Phase 04 — Clip Editor
 
+**Status (Task 014, 2026-12-03, lokalnie, do przeglądu koordynatora): Phase 04-B** — zapis dokładny do klatki (H.264 + AAC, NVENC/Media Foundation, proces pomocniczy), rejestr i odzyskiwanie niedokończonych zapisów, utwardzenie FFI, lokalna kontrola publikacji, stabilizacja Q-10; [raport](phases/PHASE_04_B_ACCURATE_SAVE_RELIABILITY.md). **Nie oznacza ukończenia Phase 04:** ocena ręczna interakcji (L-84), izolacja skanu/remuxu/odtwarzacza (ADR 0031), inteligentne renderowanie (ADR 0033, plan), trwałość listy zakresów, miniatury osi czasu i przebiegi falowe pozostają. Nagrywanie (Phase 05) wymaga osobnego zadania.
+
+**Status (Task 013, 2026-12-03, lokalnie, do przeglądu koordynatora):** Phase 04-A wykonana jako **checkpoint rozwojowy**: edytor wielu zakresów z podglądem połączonym, ustawieniami ścieżek audio i **zapisem szybkim** (kopiowanie pakietów, bez cichej zmiany granic), protokół bezpiecznego zapisu, FFmpeg jako jawny tryb eksperymentalny w oknie (HEVC), model czasu wymiernego (rozstrzyga L-71) — [raport](phases/PHASE_04_A_MULTI_RANGE_EDITOR.md). **Niezrealizowane:** zapis dokładny (BLOCKED → Phase 04-B), miniatury osi czasu (NOT RUN), trwałość listy zakresów, automatyczna interakcja myszą (NOT RUN, L-84). Phase 04-B (zapis dokładny, odzyskiwanie niedokończonych zapisów, parser kontenera w `media-core`) wymaga osobnego zadania.
+
 - **Zakres:** oś czasu, przycinanie, wycinanie ze środka, undo/redo, wizualizacja audio (waveform), niedestrukcyjna edycja (EDL), zapis/odzyskiwanie projektów.
 - **Zależności:** Phase 03.
 - **Akceptacja:** REQ-EDT-01…07; test „kill procesu → odzyskanie sesji”; źródło nigdy zmodyfikowane (test hash przed/po).
 - **Ryzyka:** wydajność timeline/waveform dla długich nagrań (cache waveform z limitem).
 
 ## Phase 05 — Export Engine
+
+> **Następny priorytet po fazie 05 (tylko planowanie, nie rozpoczęte): „Library & Editor UX — Practical Desktop Workflow”** — praktyczny, codzienny przepływ pracy w oknie (nawigacja po bibliotece, wybór klipu i jego otwarcie w edytorze/odtwarzaczu, listy rozwijane i zapamiętywanie ustawień eksportu, ręczna lista kontrolna interakcji). Wymaga osobnego zadania zatwierdzonego przez właściciela/koordynatora; nie wolno go zacząć w ramach bieżących zadań.
+
+**Status (Task 015, 2026-12-05, wspólny checkpoint rozwojowy Task 013 + 014 + 015): Phase 05-A** — silnik eksportu (`export-core`, `editor::export`, `mf-edittool export`, panel w oknie) z trzema trybami jakości, **twardym limitem rozmiaru** (pomiar zamkniętego pliku, ≤ 3 próby, brak publikacji ponad limit; H.264 + AAC w MP4 na NVENC, dowód sprzętu licznikiem GPU), izolacja skanu i szybkiego zapisu w procesie pomocniczym (FFI-ISO-01), strażnik zasobów RES-01. Pomiary generacji `task015-g3` na materiale syntetycznym: EXP-01…14 PASS; limity poniżej dolnej granicy kodera nie dają pliku (L-93). **Niezrealizowane:** HEVC/MKV (NotVerified), kolejka eksportów, presety (poza „własnym limitem”), ręczna ocena panelu, Phase 05-B (smart rendering), publikacja. Raport: [PHASE_05_A](phases/PHASE_05_A_EXPORT_ENGINE.md). **Wykrywanie gier, wybór źródeł, profile, widoki biblioteki i autostart: wyłącznie plan** ([ADR 0039](adr/0039-game-discovery-and-source-selection-plan.md), REQUIREMENTS §U) — przypisane do faz nagrywania (Phase 06+) po osobnym zadaniu.
+
 
 - **Zakres:** stream copy, przekodowanie, HW encode, ścieżki osobno/miks, limit rozmiaru (wieloprzebiegowo, ograniczone próby), kolejka, anulowanie, walidacja wyniku.
 - **Zależności:** Phase 02, 04.

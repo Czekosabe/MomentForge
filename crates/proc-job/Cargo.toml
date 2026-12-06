@@ -1,0 +1,24 @@
+[package]
+name = "proc-job"
+description = "MomentForge helper-process runner (Phase 04-B, Task 014): starts a local helper program inside a Windows Job Object (killed with the job), with bounded output, cancel and timeout. Not a sandbox."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "proc_job"
+path = "src/lib.rs"
+
+[dependencies]
+# already in Cargo.lock (poc/measurement-harness, editor); subset of the same features
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -2452,7 +2452,7 @@ fn edit_pre01(c: &Ctx) -> Rec {
             "paused exact seek to a mid-clip frame: exactly one frame is presented, its PTS equals the reference (<= 2 us) and NO further frame follows during 400 ms",
             "after that seek `position()` is the target within 2 ms (the editor can show the playhead on the frame)",
             "audio track ids: unique, non-empty, identical after re-opening the file, derived from container ids when the container states them",
-            "REPORTED, not judged: audio start offsets (`start_offset` is None = not reported by any backend yet: an open prerequisite for per-track offsets in the editor)",
+            "REPORTED, not judged: audio start offsets (`start_offset`: reported by the FFmpeg backend from the first packet of each track; `None` = the Media Foundation backend does not report it and the editor supplies it from its demuxer scan, never a guessed 0; see Task 013 TIME-03)",
             "independent mute/gain per track and cancellation of stale seeks are judged by PLY-05, HEVC-04 and PLY-03R (rapid seeks), not repeated here",
         ],
     );

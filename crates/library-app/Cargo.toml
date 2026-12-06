@@ -17,6 +17,12 @@ media-core = { path = "../media-core", version = "0.0.0" }
 # Phase 03-A: the multitrack player (session = video + per-track audio decoders + WASAPI output)
 player = { path = "../player", version = "0.0.0" }
 player-mf = { path = "../player-mf", version = "0.0.0" }
+# Phase 04-A: the multi-range editor (exact time model, non-destructive edit document, safe stream-copy save) and the experimental FFmpeg backend
+edit-core = { path = "../edit-core", version = "0.0.0" }
+editor = { path = "../editor", version = "0.0.0" }
+# Phase 05-A: the export model (request, capability table, size budget); pure std
+export-core = { path = "../export-core", version = "0.0.0" }
+player-ffmpeg = { path = "../player-ffmpeg", version = "0.0.0" }
 # Same pins as the UI PoC (Task 008): eframe/egui 0.37.0 with its own wgpu. No bundled fonts: the system UI font is loaded at run time.
 eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "accesskit"] }
 # Reused as they are (not modified): the limited H.264 player and own-process counters (Task 006/007), JSON writer of the harness.

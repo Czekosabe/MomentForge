@@ -14,6 +14,15 @@ $Root = (Resolve-Path -LiteralPath $Root).Path
 Set-Location $Root
 . (Join-Path $Root 'scripts/env.ps1') 3>$null
 
+# RES-01 (Task 015): the negative-test run builds the whole workspace several times - heavy class. Not started on a machine
+# that does not meet the registered criteria; the cases below call quality.ps1 (their own precheck is skipped when this run
+# is itself guarded, MF_RESOURCE_GUARDED=1). No automatic retry.
+if ($env:MF_RESOURCE_GUARDED -ne '1') {
+    $resOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'resource-guard.ps1') -Action Check -Class Heavy -Name 'test-gates'
+    if ($LASTEXITCODE -ne 0) { Write-Output "test-gates BLOCKED (RES-01): $($resOut -join ' ')"; exit 2 }
+    $env:MF_RESOURCE_GUARDED = '1'   # this process now owns the precheck for all nested quality.ps1 calls
+}
+if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '4' }
 $work = Join-Path $Root 'target/gatetest'
 $targetRoot = [IO.Path]::GetFullPath((Join-Path $Root 'target'))
 if (-not [IO.Path]::GetFullPath($work).StartsWith($targetRoot + [IO.Path]::DirectorySeparatorChar)) { throw 'unsafe work dir' }   # every deletion below is confined to this task-owned scratch directory
@@ -174,6 +183,22 @@ if ($hasBaseline) {
 }
 $copy = New-Copy 'D5'
 try { $p = Join-Path $copy 'docs/MANUAL_REVIEWS.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\| G0-09 ' }) -Encoding utf8; Test-Docs 'D5' 'missing manual review record is NOT RUN, not PASS' $copy @('-Mode', 'Historical') 2 'G0-09   NOT RUN' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+
+# DOC-07 with -CommitDelta (Task 017): before the guarded commit the declared count is actual+1, after it exactly actual; both are exact comparisons
+$copy = New-Copy 'D6'
+try {
+    $actual = [int](& git -C $copy rev-list --count HEAD)
+    $statePath = Join-Path $copy 'docs/PROJECT_STATE.md'
+    $stateText = Get-Content -LiteralPath $statePath -Raw -Encoding utf8
+    $setCount = { param([int]$n) [regex]::Replace($stateText, '(?m)^(\s*Liczba commit\u00f3w:\s*)\d+(\s*)$', ('${1}' + $n + '${2}')) }
+    Set-Content -LiteralPath $statePath -Value (& $setCount ($actual + 1)) -Encoding utf8 -NoNewline
+    Test-Docs 'D6' 'DOC-07: declared = actual+1 passes before the guarded commit (-CommitDelta 1)' $copy @('-Mode', 'Current', '-CommitDelta', '1') 0 'DOC-07  PASS'
+    Test-Docs 'D7' 'DOC-07: declared = actual+1 FAILS after the commit (delta 0)' $copy @('-Mode', 'Current') 1 'DOC-07  FAIL'
+    Set-Content -LiteralPath $statePath -Value (& $setCount $actual) -Encoding utf8 -NoNewline
+    Test-Docs 'D8' 'DOC-07: declared = actual FAILS before the guarded commit (-CommitDelta 1)' $copy @('-Mode', 'Current', '-CommitDelta', '1') 1 'DOC-07  FAIL'
+    Test-Docs 'D9' 'DOC-07: declared = actual passes after the commit (delta 0)' $copy @('-Mode', 'Current') 0 'DOC-07  PASS'
+    Test-Docs 'D10' 'DOC-07: a delta other than 0/1 is refused (no loophole)' $copy @('-Mode', 'Current', '-CommitDelta', '2') 1 'CommitDelta'
+} finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
 
 # ---------- Q-16 / measurement orchestrator (Task 004, P010R-08 closure) ----------
 . (Join-Path $Root 'scripts/measure-lib.ps1')

@@ -150,3 +150,36 @@ Laptop referencyjny: [ENVIRONMENT.md](ENVIRONMENT.md) (AMD Ryzen 5 5600H + RTX 3
 ## 6e8. Stan implementacji (Task 012, Phase 03-A2/B)
 
 Nowe testy: `crates/player` — 9 testów jednostkowych selektora seeku; `crates/player-ffmpeg/tests/ffprobe_crosscheck.rs` — 2 testy negatywne zawsze (zły/pusty folder bibliotek, nieudane ładowanie nie jest buforowane) i 2 testy `#[ignore]` z powodem (potrzebują lokalnej kompilacji FFmpeg LGPL i mediów syntetycznych: zgodność pól i offsetów FFI z niezależnym `ffprobe`, kontrola ABI/licencji) uruchamiane jawnie `cargo test -p player-ffmpeg -- --include-ignored` (ignorowane = NOT RUN, nie PASS). Scenariusze `mf-playtool`: PLY-03R, PLY-13R-V/A (tylko na wyraźne żądanie), HEVC-01…05, EDIT-PRE-01, narzędzia deweloperskie `skprobe`/`startup`/`leak`. Runner `scripts/run-task012-measurements.ps1` (weryfikuje manifest przed i po, kryteria, media, metadane rzeczywistych klipów, budżety, procesy). Testy wykrywają brak wykonania zamierzonego scenariusza (brak backendu = BLOCKED).
+
+## 6e9. Stan implementacji (Task 013, Phase 04-A)
+
+* **Testy jednostkowe:** `edit-core` 73 (czas, indeks, zakresy, historia, planer zapisu szybkiego, `preview_step`, protokół `savesafe`); `editor` (opisy, weryfikacja, dysk); `player-ffmpeg` (SHA-256 z wektorami NIST, skan/remux w `scan_remux.rs`, `ffprobe_crosscheck.rs` — `#[ignore]`); `library-app` (`parse_time`, `format_time`, `output_names`, `plan_step`). Test `editor/tests/library_index.rs` (EDIT-13) jest `#[ignore]` (wymaga skompilowanego narzędzia i materiału).
+* **Scenariusze (materiał syntetyczny w `perf-results/task013/media`, generator `make-task013-media.ps1`):** `run-task013-scenarios.ps1` (EDIT-07…12 przez `mf-edittool`, niezależna weryfikacja `ffprobe` CRC pakietów i dekodowanie obrazów z licznikiem klatek w pikselach), `run-task013-window.ps1` (samotest w prawdziwym oknie: TIME-HEVC-UI, EDIT-01…06, 14, zapis w oknie), `run-task013-measurements.ps1` (oficjalny przebieg na zamrożonych binariach z manifestem; kryteria zapisane przed pomiarem).
+* **Mapowanie na identyfikatory zadania:** TIME-01…03 → testy `edit-core::{time,index}` i EDIT-09 (CFR/VFR/B-ramki/niezerowe starty/offsety audio); HEVC-UI-01 → okno z `film_hevc.mp4` i `film_hevc10.mkv`; EDIT-01…06 → testy `edit-core` + kroki samotestu okna; EDIT-07…12 → `run-task013-scenarios.ps1`; EDIT-13 → `library_index.rs`; EDIT-14 → samotest okna (zamknięcie bez zapisu, cykle otwarcia/zamknięcia).
+* **Nie zautomatyzowane (jawnie):** klikanie myszą i skróty klawiszowe w oknie (L-84).
+
+## 6e10. Stan implementacji (Task 014, Phase 04-B)
+
+Zasada Task 014: **kryteria zarejestrowane przed pomiarem** (w nagłówku skryptu), niezależna wyrocznia (znaczniki czasu pakietów źródła; numer klatki odczytany z obrazu; audio z sygnału), kontrole negatywne dla każdej kontroli, przebieg bez wykonania scenariusza nie przechodzi, oficjalne przebiegi wyłącznie z zamrożonych binariów (`scripts/freeze-measurement.ps1`). Materiał wyłącznie syntetyczny.
+
+| Scenariusz | Skrypt | Wynik (Task 014) |
+|---|---|---|
+| ENC-01 wybór enkodera | `run-task014-enc01.ps1` | nvenc użyteczny, sprzęt wykazany; MF użyteczny, sprzęt niewykazany (ADR 0030) |
+| EDIT-15…20 zapis dokładny + EDIT-NEG1/NEG2 | `run-task014-exact.ps1 [-Encoder nvenc\|mf]` | 24/24 PASS (nvenc), 24/24 PASS (MF) |
+| EDIT-21…24, 26 bezpieczeństwo pliku, awaria, anulowanie | `run-task014-safety.ps1` | 9/9 PASS; **NOT RUN:** rzeczywisty pełny dysk |
+| EDIT-14R cykle (H.264, HEVC), zapis dokładny w oknie | `run-task014-window.ps1 -Clip … -Cycles 30` | PASS / PASS (H.264 +17,9 MiB — blisko limitu 20) |
+| EDIT-25 duże źródło 4,76 GiB | `make-task014-large.ps1`, `run-task014-large.ps1` | 25a–d PASS, 25e FAIL (błąd kryterium, L-90) |
+| GATE-R01 stabilność Q-10 | `run-task014-gate.ps1` | A 5/5, B 2/2 PASS (po 2 powtórzonych przebiegach B z błędem oceny, L-90) |
+| FFI-R01 ABI/ładowanie | `check-ffmpeg-native.ps1` (+ `check-ffmpeg-offsets.ps1`) | PASS, WARN ACL folderu DLL |
+| PUB-R01 kontrola publikacji | `test-publication.ps1` (17 przypadków), `check-publication.ps1` | PASS |
+| Zamrożone generacje | `test-freeze.ps1`, `freeze-measurement.ps1 -Action Check` | PASS |
+| Testy jednostkowe | `cargo test` | `edit-core` 90, `proc-job` 4 + 7, `editor` 11 + testy ignorowane z prawdziwym FFmpeg (`exact_verify`: odrzucenie obciętego/pustego/zepsutego/innego pliku — EDIT-23b) |
+
+**Nie jest zautomatyzowane (NOT RUN, ocena ręczna):** mysz (przeciąganie granic, klik, kółko), skróty klawiszowe, wygląd; lista kontrolna w raporcie Phase 04-B §P. **Znane wady własnych skryptów oceniających** i ich historia: KNOWN_ISSUES L-90.
+
+## Task 015 — testy i scenariusze eksportu
+
+* `export-core`: 53 testy jednostkowe (jednostki i zaokrąglenia, tabela możliwości, geometria, budżet, kontroler z modelem kodera — w tym zatrzymanie `EncoderFloor`).
+* `crates/editor/tests/helper_isolation.rs` (FFI-ISO-01; `#[ignore]` — wymaga lokalnego FFmpeg i korpusu Task 013; uruchamiany `--include-ignored`) i `crates/edit-core/tests/cleanup_scope.rs` (EDIT-25e-R).
+* Scenariusze pomiarowe: `scripts/measure-task015-export.ps1 -Group Export|Size|Resources|Isolation -BinDir <zamrożony katalog>`; materiał: `scripts/make-task015-media.ps1` (syntetyczny, poza Git). Każdy plik wynikowy sprawdzany niezależnym `ffprobe`/dekodowaniem.
+* Strażnik zasobów: `scripts/test-resource-guard.ps1` (12 przypadków).

@@ -421,3 +421,23 @@ Poniżej wiersze rejestru dla pakietów dodanych przez `eframe 0.37.0` (wersje i
 | `fallible-iterator` | 0.3.0 | MIT/Apache-2.0 | przechodnia `rusqlite` | `crates/library` (pośrednio) | Fallible iterator traits |
 | `fallible-streaming-iterator` | 0.1.9 | MIT/Apache-2.0 | przechodnia `rusqlite` | `crates/library` (pośrednio) | Fallible streaming iteration |
 | `vcpkg` | 0.2.15 | MIT/Apache-2.0 | build-dependency `libsqlite3-sys` (wyszukiwanie bibliotek systemowych; przy `bundled` nieużywane) | `crates/library` (pośrednio, build) | A library to find native dependencies in a vcpkg tree at build time |
+
+## Task 013 (Phase 04-A) — zmiany zależności
+
+* **Zero nowych pakietów zewnętrznych.** `Cargo.lock` zyskał wyłącznie wpisy lokalnych crate'ów `edit-core` i `editor`.
+* `windows-sys` 0.61.2 (już na liście) jest teraz zależnością bezpośrednią także crate'a `crates/editor` (cechy `Win32_Foundation`, `Win32_Storage_FileSystem`; `GetDiskFreeSpaceExW`, [UNSAFE_INVENTORY](UNSAFE_INVENTORY.md)). `rusqlite` `=0.43.0` (bundled, już używany przez `library`) jest dev-zależnością testu `editor/tests/library_index.rs` (EDIT-13).
+* `crates/library-app` zależy dodatkowo od lokalnych `edit-core`, `editor`, `player-ffmpeg`.
+* **Komponenty natywne poza repozytorium (nie publikowane):** biblioteki FFmpeg n8.1 LGPL (`avutil-60`, `swresample-6`, `avcodec-62`, `avformat-62`) przypięte w kodzie sumami SHA-256 (`crates/player-ffmpeg/src/ffi.rs`, `PINNED_DLLS`); manifest pomiarowy ma od Task 013 sekcję `natives` (DLL, archiwum, zestaw 144 nagłówków). Lokalny `ffmpeg.exe` z `PATH` (GPL) jest wyłącznie narzędziem deweloperskim generatora materiałów i niezależnej wyroczni obrazów; nie jest komponentem produktu.
+* Dystrybucja FFmpeg (obowiązki LGPL) pozostaje nierozstrzygnięta (D-064).
+
+## Task 014 (Phase 04-B) — zmiany zależności
+
+* **Zero nowych pakietów zewnętrznych** (audyt różnicy `Cargo.lock`: wyłącznie wpisy lokalnych crate'ów `edit-core`, `editor`, `proc-job` i odwołania do nich; `windows-sys 0.61.2` już był zablokowany). Nowy lokalny crate `crates/proc-job` zależy tylko od `windows-sys` 0.61 (cechy `Win32_Foundation`, `Win32_Security`, `Win32_System_Diagnostics_ToolHelp`, `Win32_System_JobObjects`, `Win32_System_Threading` — podzbiór cech już używanych przez `poc/measurement-harness`).
+* `crates/player-ffmpeg`: jedna dodatkowa cecha **istniejącego** pakietu `windows` 0.62 (`Win32_System_Diagnostics_ToolHelp`; sprawdzanie modułów po załadowaniu DLL, [UNSAFE_INVENTORY](UNSAFE_INVENTORY.md)) oraz zależność od lokalnego `edit-core`.
+* **Komponent natywny uruchamiany jako proces pomocniczy (poza repozytorium, nie publikowany):** `ffmpeg.exe` z tej samej dystrybucji LGPL n8.1.3 (BtbN, `--enable-version3`, bez `libx264`/`libx265`; kodery używane: `h264_nvenc`, `h264_mf`, `aac`). Zestaw 8 plików (`ffmpeg.exe` i jego biblioteki) jest przypięty w `crates/editor/src/exact.rs` (`HELPER_PINS`, SHA-256), weryfikowany przed każdym zapisem i trzymany bez współdzielenia zapisu. Zestaw zawiera także biblioteki stron trzecich i protokoły sieciowe — dlatego `-protocol_whitelist file`. **Deweloperski `ffmpeg.exe` z `PATH` (GPL) nadal NIE jest komponentem produktu** (generator materiału testowego i niezależna wyrocznia obrazów w skryptach).
+* Dystrybucja FFmpeg (obowiązki LGPL: tekst licencji, oferta źródeł, wymiana biblioteki) i licencja projektu pozostają nierozstrzygnięte (D-064, D-011); nic z `tools/` nie jest publikowane.
+* Narzędzia deweloperskie użyte w Task 014 (nie zależności kodu): kompilator MSVC (porównanie offsetów, `check-ffmpeg-offsets.ps1`), `Get-FileHash` (niezależny SHA-256).
+
+## Task 015 — zależności
+
+* Nowy crate lokalny `export-core` (zero pakietów zewnętrznych, `forbid(unsafe_code)`); `editor` zależy od niego; `library-app` także. Nowy plik binarny `mf-mediahelper` w crate `editor`. **Brak nowych pakietów zewnętrznych** (różnica `Cargo.lock` wyłącznie lokalne crate'y). FFmpeg: bez zmian (LGPL n8.1.3 przypięty, DLL nie są publikowane).

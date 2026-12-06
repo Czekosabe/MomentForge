@@ -271,3 +271,88 @@ Kontekst: właściciel zgłasza zacinanie SteelSeries GG przy dużej liczbie kli
 REQ-PLY-04 (wiele ścieżek audio, głośność i wyciszenie per ścieżka, głośność globalna): **zrealizowane na materiale syntetycznym** (PLY-04/05 PASS, do 8 ścieżek zmierzone); na rzeczywistych klipach nierozstrzygnięte (PLY-13 FAIL). REQ-PLY-01/03: H.264 sprzętowo przez MF; VFR nie badano w Task 011. REQ-PLY-11 (HEVC): **niezrealizowane** — MF nie dekoduje HEVC, jasny komunikat; plan ADR 0022. Nie zrealizowano: krok klatka-po-klatce, zmiana prędkości, pełny ekran (REQ-PLY-02). [raport Phase 03-A](phases/PHASE_03_A_MEDIA_PLAYER_AUDIO.md).
 
 **Status po Task 012 (2026-12-02, lokalnie):** REQ-PLY-08 (seek kluczowy vs dokładny): zrealizowane i zmierzone względem niezależnej referencji (PLY-03R PASS na materiale syntetycznym — 0 z 1824 niezgodności; na rzeczywistych klipach PLY-13R-V FAIL z dwóch jawnych powodów, L-71/L-72). REQ-PLY-11 (HEVC): zrealizowane w backendzie FFmpeg (HEVC-01…05 PASS, sprzętowe D3D11VA udowodnione licznikiem silnika), **nie podłączone do okna biblioteki**; dystrybucja FFmpeg nierozstrzygnięta (ADR 0023). REQ-AUD-13/REQ-PLY-04 na rzeczywistych klipach: cisza na ścieżkach jest zapisana w plikach (PLY-13R-A PASS, 90/90 okien). Kontrakt osi czasu edytora (EDIT-PRE-01): długość, pozycja, PTS, stabilne id ścieżek, seek dokładny, pojedyncza klatka — PASS; **przesunięcia startu ścieżek audio nieraportowane** (warunek wstępny REQ-EDT-12).
+
+## Status po Task 013 (2026-12-03; Phase 04-A, lokalnie)
+
+Stan realizacji wymagań edytora (checkpoint rozwojowy, materiał syntetyczny, szczegóły i liczby: [raport fazy](phases/PHASE_04_A_MULTI_RANGE_EDITOR.md)):
+
+| Wymaganie | Status | Uwagi |
+|---|---|---|
+| REQ-EDT-01 (oś czasu, początek/koniec, podgląd) | zrealizowane częściowo | oś, dokładne wpisanie czasu, podgląd; ocena obsługi myszą ręczna (L-84) |
+| REQ-EDT-02 (wycinanie ze środka) | zrealizowane | zapis dwóch zakresów jako jeden plik bez środka (EDIT-07) |
+| REQ-EDT-03 (undo/redo) | zrealizowane | 200 kroków, przeciągnięcie = 1 krok (testy `edit-core`) |
+| REQ-EDT-04 (audio per ścieżka) | zrealizowane częściowo | mute/gain/włączenie per ścieżka w podglądzie i w zapisie; **brak przebiegów falowych**; wtopienie głośności blokuje zapis szybki |
+| REQ-EDT-05, REQ-EDT-06 | niezrealizowane | kadrowanie; zapis projektów i odzyskiwanie sesji (brak trwałości listy zakresów) |
+| REQ-EDT-07 (niedestrukcyjność) | zrealizowane | oryginał tylko do odczytu; SHA-256 przed/po (EDIT-12 PASS) |
+| REQ-EDT-08…10 | zrealizowane | wiele zakresów (limit 1000), dodawanie/usuwanie/edycja granic, podgląd z pominięciem odrzuconych części |
+| REQ-EDT-11 (jeden film albo osobne) | zrealizowane (zapis szybki) | EDIT-07/08 |
+| REQ-EDT-12 (synchronizacja A/V) | zrealizowane dla zapisu szybkiego | przesunięcia audio zachowane (EDIT-09.5); `Unknown` blokuje zapis |
+| REQ-EDT-13 (nakładanie, puste, anulowanie, błędy) | zrealizowane **z decyzją odmienną od propozycji**: nakładanie jest **odmawiane**, nie scalane (D-068) | puste zakresy odrzucane; brak plików częściowych poza `.part` po awarii (L-81) |
+| REQ-SAF (bezpieczeństwo oryginałów) | zrealizowane dla zapisu szybkiego | ADR 0027, EDIT-10…12 |
+| Zapis dokładny / ponowne kodowanie | **zrealizowane lokalnie w Task 014** (H.264 + AAC w MP4; HEVC → komunikat; ADR 0030; EDIT-15…20 24/24 PASS dla obu koderów) | ograniczenia: L-91; niezależne od zapisu szybkiego, który pozostaje ograniczonym baseline'em |
+| REQ-SAF — odzyskiwanie po awarii (EDIT-22), kolizje po rozpoczęciu zapisu, zmiana źródła, anulowanie, awaria kodera | zrealizowane (Task 014; 9/9 PASS) | NOT RUN: rzeczywisty pełny dysk; wiele klipów = częściowy sukces bez atomowości (ADR 0032) |
+| REQ-EDT-04 — stałe wzmocnienie ścieżki | zrealizowane w zapisie dokładnym (EDIT-19a) | nigdy pokazywane jako kopiowanie pakietów |
+
+## U. Task 015 (2026-12-05): wymagania właściciela i propozycje koordynatora — ZAPLANOWANE
+
+**Wszystkie wiersze tej sekcji mają status ZAPLANOWANE (nic nie zaimplementowano ani nie zweryfikowano w Task 015)**, chyba że w kolumnie „Status” napisano inaczej. Typ: **[W]** wymaganie właściciela, **[K]** propozycja koordynatora. Źródło: uzupełnienie Task 015 (rozmowa właściciela z koordynatorem). Priorytet pozostaje: biblioteka → odtwarzacz → edytor → eksport → dopiero opcjonalne nagrywanie (Task 015 nie zmienia kolejności faz).
+
+### U.1 Wykrywanie zainstalowanych gier (Game Discovery) — Phase 06
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-GDI-01 | [W] | Wykrywanie zainstalowanych gier i aplikacji na różnych dyskach; brak założenia, że gry leżą w katalogu launchera; niestandardowe lokalizacje; wiele bibliotek jednego launchera | MUST | 06 | ZAPLANOWANE |
+| REQ-GDI-02 | [W] | Gry bez launchera, aplikacje przenośne i emulatory; ręczne dodawanie brakujących gier | MUST | 06 | ZAPLANOWANE |
+| REQ-GDI-03 | [K] | Architektura: niezależne adaptery launcherów (lokalne manifesty, rejestr, dostępne metadane), weryfikacja rzeczywistej lokalizacji plików, lokalna baza wykrytych gier i profili, aktualizacja przyrostowa; ograniczony skan dodatkowych katalogów; opcjonalne rozszerzone wyszukiwanie dysków z kontrolą kosztów | SHOULD | 06 | ZAPLANOWANE |
+| REQ-GDI-04 | [W] | Kandydaci do obsługi (lista otwarta, uwzględnić także mniej popularne): Steam, Epic Games, GOG Galaxy, EA app, Ubisoft Connect, Battle.net, Xbox/Microsoft Store, Riot Client, Rockstar Games Launcher, Amazon Games, Minecraft Launcher, Prism Launcher, Modrinth App, CurseForge, Papaya Play, Wargaming Game Center, HoYoPlay, Nexon Launcher, Gameforge Client, NCSoft PURPLE, emulatory, gry bez launchera. **Kompatybilność wolno deklarować dopiero po zweryfikowaniu formatu danych i zachowania danego launchera** | MUST | 06 | ZAPLANOWANE |
+| REQ-GDI-05 | [W] | Podstawowe wykrywanie bez logowania do kont launcherów, bez pobierania prywatnych danych użytkownika, bez uprawnień administratora i bez usługi systemowej | MUST | 06 | ZAPLANOWANE |
+| REQ-GDI-06 | [K] | Brak ciągłych kosztownych skanów; indeks wszystkich plików komputera nie jest utrzymywany w RAM bez udowodnionej potrzeby; wyszukiwarka plików nie jest obowiązkowym komponentem (zatwierdzono: brak nowej zależności) | MUST | 06 | ZAPLANOWANE |
+| REQ-GDI-07 | [K] | Research przed implementacją (porównanie: odczyt manifestów, zdarzenia systemowe, ograniczony skan katalogów, opcjonalne szybkie indeksowanie NTFS): zapisane źródła referencyjne w [RESEARCH.md](RESEARCH.md) (Playnite, Everyfind, goz, Anything, Steam, `SetWinEventHook`, Windows Graphics Capture, USN Journal, `FSCTL_ENUM_USN_DATA`); żadne z nich nie zostało jeszcze przeczytane w całości ani zweryfikowane | MUST | 06 (przed kodem) | ZAPLANOWANE |
+| REQ-GDI-08 | [W] | Minecraft: Java Edition, Bedrock Edition, różne launchery, współdzielone środowiska uruchomieniowe (np. `javaw.exe`), kilka jednoczesnych instancji, gry z niestandardowymi launcherami, aplikacje uruchamiane przez proces pośredniczący, ręczne zapisanie brakującej reguły. **Nie klasyfikować każdej aplikacji Java jako Minecrafta.** Powód: właściciel zgłasza, że SteelSeries GG nie wykrywał Minecrafta i próby zapisu klipów kończyły się brakiem nagrania | MUST | 06 | ZAPLANOWANE |
+
+### U.2 Wybór źródła nagrywania, profile i blacklista — Phase 06 (rozszerza REQ-CAP-01, CAP-02, CAP-05, CAP-07)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-SRC-01 | [W] | Tryby źródła: (1) automatyczne wykrywanie aktywnych gier, (2) ręczny wybór aktualnie otwartego okna, (3) ręczny wybór uruchomionego procesu z listy (jak Menedżer zadań), (4) dodanie nieuruchomionej aplikacji przez wskazanie EXE, folderu lub innej zweryfikowanej tożsamości, (5) nagrywanie wybranego monitora/pulpitu | MUST | 06 | ZAPLANOWANE |
+| REQ-SRC-02 | [W] | Proces bez przechwytywalnego okna nie jest automatycznie dostępnym źródłem obrazu | MUST | 06 | ZAPLANOWANE |
+| REQ-SRC-03 | [W] | Aplikacja nie jest identyfikowana wyłącznie po PID ani nazwie EXE; uwzględnić ścieżkę, tożsamość procesu, czas jego utworzenia, okno, drzewo procesów, metadane launchera i reguły użytkownika; zapisane profile działają po ponownym uruchomieniu gry i systemu | MUST | 06 | ZAPLANOWANE |
+| REQ-PRF-01 | [W] | Polityki profilu aplikacji: automatycznie nagrywaj · nagrywaj tylko po ręcznym wyborze · ignoruj podczas automatycznego wykrywania · całkowicie zablokuj jako źródło · tylko obraz · tylko audio; reguły przechwytywania obrazu i audio są rozróżnione | MUST | 06 | ZAPLANOWANE |
+| REQ-PRF-02 | [W] | Blacklista bezwzględna ma pierwszeństwo przed automatycznym i ręcznym wyborem, dopóki użytkownik jawnie nie zmieni reguły | MUST | 06 | ZAPLANOWANE |
+| REQ-PRF-03 | [W] | Ograniczenia prywatności przy przechwytywaniu całego monitora są jawnie opisane; **nie obiecujemy** niezawodnego usuwania z nagrania okien innych aplikacji | MUST | 06 | ZAPLANOWANE |
+| REQ-PRF-04 | [W] | Tryb wstrzymania nagrywania przy wykryciu zablokowanego lub niejednoznacznego źródła oraz przy blokadzie sesji Windows | MUST | 06 | ZAPLANOWANE |
+| REQ-SWT-01 | [W] | Ręcznie przypięte dozwolone źródło ma pierwszeństwo; Alt+Tab nie zmienia automatycznie nagrywania gry na pulpit | MUST | 06 | ZAPLANOWANE |
+| REQ-SWT-02 | [W] | Opcjonalne podążanie za aktywną dozwoloną grą; konfigurowalne priorytety profili; ręczny wybór i przełączanie przez UI, zasobnik lub skrót; rozpoznawanie zamknięcia i ponownego uruchomienia gry | SHOULD | 06 | ZAPLANOWANE |
+| REQ-SWT-03 | [W]/[K] | Ograniczenie nadmiernego przełączania przy szybkich zmianach fokusu (histereza); **brak cichego fallbacku do nagrywania pulpitu**; przy niejednoznaczności nagrywanie nie rozpoczyna się przypadkowo; domyślnie jedna aktywna sesja przechwytywania obrazu | MUST | 06 | ZAPLANOWANE |
+| REQ-SWT-04 | [W] | Bufor Instant Replay zachowuje tożsamość źródła i generacji; zasady dostępności wcześniejszych klipów po zmianie źródła (bez mieszania nagrań różnych gier) | MUST | 06/07 | ZAPLANOWANE |
+
+### U.3 Faktyczny status nagrywania; autostart i zasobnik — Phase 06/07 (status), 06 lub 09 (autostart; zależnie od zależności)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-STS-01 | [W] | UI i zasobnik pokazują: aktualne źródło, stan detekcji i nagrywania, **faktyczny** stan dostarczania i kodowania klatek, gotowość bufora Instant Replay, rzeczywistą długość dostępnego nagrania, problemy z przechwytywaniem, wynik zapisu klipu | MUST | 06/07 | ZAPLANOWANE |
+| REQ-STS-02 | [W] | Wykrycie gry nie oznacza poprawnego przechwytywania; gdy skrót zapisu użyto bez dostępnego nagrania — konkretna przyczyna; zapis nie jest potwierdzany, dopóki wynik nie został poprawnie utworzony | MUST | 06/07 | ZAPLANOWANE |
+| REQ-TRY-01 | [W] | Niezależne, opcjonalne ustawienia: uruchamiaj po zalogowaniu do Windows · uruchamiaj zminimalizowane do zasobnika · automatycznie wykrywaj gry · automatycznie aktywuj Instant Replay dla dozwolonych źródeł · opcjonalnie odświeżaj informacje o instalacjach | MUST | 06/09 | ZAPLANOWANE |
+| REQ-TRY-02 | [W] | Autostart nie oznacza zgody na przechwytywanie obrazu, mikrofonu ani audio; wyłączony moduł nagrywania nadal nie uruchamia capture workera, enkodera, audio ani bufora (wiąże się z REQ-MOD-02) | MUST | 06/09 | ZAPLANOWANE |
+| REQ-TRY-03 | [W] | Tryb zasobnika nie wymaga aktywnego renderera wgpu, dekoderów ani całej biblioteki miniaturek | MUST | 06/08 | ZAPLANOWANE |
+
+### U.4 Widoki biblioteki — następne zadanie rozbudowy UX biblioteki po priorytetach eksportu (rozszerza REQ-LIB-10)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-LIB-24 | [W] | Widok wszystkich nagrań ze wszystkich dodanych folderów oraz widok jednego wybranego folderu | MUST | 02-UX (po 05) | ZAPLANOWANE |
+| REQ-LIB-25 | [W] | Jednoczesne zaznaczenie dowolnej kombinacji folderów; wyświetlanie podfolderów zgodnie z ustawieniami użytkownika | MUST | 02-UX (po 05) | ZAPLANOWANE |
+| REQ-LIB-26 | [K] | Drzewo folderów; widok siatki i listy; własne zapisane widoki; wirtualne kolekcje; zapamiętywanie sortowania, filtrów i ostatniego widoku; opcjonalne liczniki klipów przypisanych do folderów | SHOULD | 02-UX (po 05) | ZAPLANOWANE |
+| REQ-LIB-27 | [W]/[K] | Zmiana widoku nie wymaga ponownego skanowania dysków ani generowania wszystkich miniatur (istniejąca baza SQLite i relacja plik–folder); nakładające się foldery nie dublują nagrań; usunięcie widoku wirtualnego nie usuwa plików; brak dodatkowych kopii nagrań na widok | MUST | 02-UX (po 05) | ZAPLANOWANE |
+
+### U.5 Wydajność i stabilność tych funkcji — Phase 08 (rozszerza REQ-PERF)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-PERF-06 | [W] | Testy kosztu: wykrywanie aplikacji w bezczynności; monitorowanie zmian procesów i okien; odświeżanie manifestów launcherów; czas wykrycia i rozpoczęcia rzeczywistego przechwytywania; CPU/RAM/GPU/IO; przełączanie źródła; wpływ na FPS gry i 1% low; wstrzymywanie kosztownych skanów podczas rozgrywki; przełączanie widoków biblioteki przy 1000–50 000 nagrań; długotrwała stabilność bezczynności i Instant Replay. **Nie zakładamy zerowego kosztu bez pomiarów** | MUST | 08 | ZAPLANOWANE |
+
+### U.6 Eksport i proces lokalny (Task 015)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-OPS-01 | [W] | Przed kosztownymi operacjami (kompilacje, pełne bramki, pomiary) sprawdzana jest dostępna pamięć/commit/dysk wg kryteriów zarejestrowanych z góry; kosztowne operacje wykonywane sekwencyjnie; własne operacje zatrzymywane kontrolowanie przy presji pamięci (tylko własny proces po PID + czasie utworzenia); brak zamykania gier i procesów użytkownika, brak zmian pagefile i globalnej konfiguracji; brak automatycznych powtórzeń | MUST | 05-A | **WYKONANE (RES-01: `scripts/resource-guard.ps1`, 12/12 PASS)** |

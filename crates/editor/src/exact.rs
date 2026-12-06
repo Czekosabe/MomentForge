@@ -1,0 +1,789 @@
+//! Exact save (Task 014, Phase 04-B): the selected ranges are DECODED, cut to the frame, joined on one timeline and RE-ENCODED (H.264 + AAC).
+//!
+//! The work is done by the local FFmpeg command-line program as a helper process ([`proc_job`]): a crash or a hang of the encoder cannot take the
+//! application down, the process is killed with its job on cancel/timeout/close. Arguments are passed as a list, never through a shell; the input is
+//! opened with the `file:` protocol only (`-protocol_whitelist file`), so file contents cannot make FFmpeg open a network address; the filter graph is
+//! written to a small file of our own (no length limit of the command line); only the pinned, verified FFmpeg binaries are started
+//! (see [`HELPER_PINS`]).
+//!
+//! Frame accuracy: every segment is its own input seeked a little before the segment (`-ss`, with `-copyts` so timestamps stay on the source clock),
+//! cut by `trim=start_pts:end_pts` in the video time base (exact integers from the plan, no decimal times) and the audio by `atrim` in sample ticks.
+//! All tracks of a segment are shifted by the SAME start, so the offsets between video and audio tracks are kept; a track that starts later (or has
+//! a hole) gets real silence, and every segment's audio is forced to exactly the length of its picture before the segments are concatenated.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use edit_core::exact::{ExactFilePlan, ExactSavePlan, ExactSegment};
+use edit_core::recovery::{Owner, Registry};
+use edit_core::savesafe::{CancelToken, Progress, SaveJob, SaveOutcome, run_save};
+use edit_core::time::{Rounding, Time, TimeBase};
+use player_ffmpeg::Ffmpeg;
+use player_ffmpeg::ffi::{PinnedFile, canonical_dll_dir, verify_pinned};
+use proc_job::{HelperEnd, HelperSpec, run_helper};
+
+use crate::disk;
+use crate::facts::Prepared;
+use crate::save::Opened;
+
+/// SHA-256 of every file of the FFmpeg build that `ffmpeg.exe` (the helper) loads from its own folder. The four libraries of the in-process loader are
+/// pinned in `player_ffmpeg::ffi::PINNED_DLLS` (same hashes); this list adds the program and the other three libraries. `scripts/check-ffmpeg-native.ps1`
+/// cross-checks all of them with Windows' own hash.
+pub const HELPER_PINS: [(&str, &str); 8] = [
+    (
+        "ffmpeg.exe",
+        "FBA2D2584579A961C879D58491D572FC805CEB60C67C959C4C0D8405D1A65CB9",
+    ),
+    (
+        "avutil-60.dll",
+        "0B1870622B21D574C1A3A47E4D3F8CD60A01F699C2EEFB8ED6A1798E641E107D",
+    ),
+    (
+        "swresample-6.dll",
+        "A2678653B0111DA64B1514A995265CE0F7B055C7B71AADE6D293D1C8FD38FA16",
+    ),
+    (
+        "avcodec-62.dll",
+        "20C9273F71FD94BB9B55B6F57493101C1BF211A02A4B987E77E4707D9EEF0DA0",
+    ),
+    (
+        "avformat-62.dll",
+        "B8CD8FB5ED6CD12825B1C4BD2B5F62F04120A8214EE6A969B861F0F40CD56C04",
+    ),
+    (
+        "avdevice-62.dll",
+        "8CF5D055FD305A9A201246463C7659A3619813B0FAA2619D5E536A4CEF1E3051",
+    ),
+    (
+        "avfilter-11.dll",
+        "A9AF0928A3B91D8D53F1EC230E3772BC2BA76A742DA70AF6D5EA2DF974C99339",
+    ),
+    (
+        "swscale-9.dll",
+        "97587940FA9003E2B245B8B5FEA040C57C0DD1561CFA05B0CD0E93B29A4AAD28",
+    ),
+];
+
+/// The video encoders the exact save can use (both are H.264, both from the verified LGPL FFmpeg build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactEncoder {
+    /// NVIDIA hardware encoder.
+    Nvenc,
+    /// Media Foundation encoder (hardware use is up to the system; NOT demonstrated on the test machine).
+    MediaFoundation,
+}
+
+impl ExactEncoder {
+    /// FFmpeg encoder name.
+    #[must_use]
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            ExactEncoder::Nvenc => "h264_nvenc",
+            ExactEncoder::MediaFoundation => "h264_mf",
+        }
+    }
+}
+
+/// How the exact save encodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactSettings {
+    /// Video encoder.
+    pub encoder: ExactEncoder,
+    /// Constant-quality target, FFmpeg's `cq` scale (lower = better, 0..=51). NVENC: used as is. Media Foundation: mapped to its 0..=100 quality.
+    pub quality: u8,
+    /// Upper bound of the video bit rate (Mbit/s): quality-controlled VBR, never constant-bit-rate filler.
+    pub max_video_mbps: u32,
+    /// Audio bit rate per track (kbit/s).
+    pub audio_kbps: u32,
+    /// Seconds of silence of the whole helper (hang guard); `None` = none.
+    pub hang_timeout: Option<Duration>,
+}
+
+impl Default for ExactSettings {
+    fn default() -> Self {
+        ExactSettings {
+            encoder: ExactEncoder::Nvenc,
+            quality: 21,
+            max_video_mbps: 40,
+            audio_kbps: 160,
+            hang_timeout: None,
+        }
+    }
+}
+
+/// The format of the files an exact save will write, shown to the user BEFORE saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFormat {
+    /// Container (`mp4` / `matroska`), the same family as the source.
+    pub container: &'static str,
+    /// Video codec (`h264`).
+    pub video_codec: &'static str,
+    /// Encoder.
+    pub encoder: &'static str,
+    /// Audio codec (`aac`).
+    pub audio_codec: &'static str,
+    /// Number of audio tracks written.
+    pub audio_tracks: usize,
+    /// Plain-language rate control description.
+    pub rate_control: String,
+}
+
+/// Why an exact save cannot be done at all with this source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsupported {
+    /// The source video is not H.264 (the default scope of the exact save; no silent change of codec).
+    SourceCodec(String),
+    /// The container is not MP4/MOV or Matroska.
+    Container(&'static str),
+    /// An output file would be built from more ranges than one helper run can open ([`MAX_SEGMENTS_PER_FILE`]).
+    TooManyRanges(usize),
+}
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unsupported::SourceCodec(c) => write!(
+                f,
+                "exact save supports H.264 sources in this version; this file is {c} (use the fast save, or wait for HEVC support)"
+            ),
+            Unsupported::Container(c) => {
+                write!(f, "exact save does not support the container '{c}'")
+            }
+            Unsupported::TooManyRanges(n) => write!(
+                f,
+                "one output file can be built from at most {MAX_SEGMENTS_PER_FILE} ranges ({n} selected); save as separate clips or in several steps"
+            ),
+        }
+    }
+}
+
+/// Checks that the exact save can handle `prep` and describes what it will write.
+pub fn planned_format(
+    prep: &Prepared,
+    plan: &ExactSavePlan,
+    s: &ExactSettings,
+) -> Result<PlannedFormat, Unsupported> {
+    let codec = prep.video_scan().codec.clone();
+    if codec != "h264" {
+        return Err(Unsupported::SourceCodec(codec));
+    }
+    if let Some(n) = plan
+        .files
+        .iter()
+        .map(|f| f.segments.len())
+        .find(|n| *n > MAX_SEGMENTS_PER_FILE)
+    {
+        return Err(Unsupported::TooManyRanges(n));
+    }
+    let container = match prep.out_format {
+        "mp4" => "mp4",
+        "matroska" => "matroska",
+        other => {
+            return Err(Unsupported::Container(match other {
+                "webm" => "webm",
+                _ => "other",
+            }));
+        }
+    };
+    Ok(PlannedFormat {
+        container,
+        video_codec: "h264",
+        encoder: s.encoder.ffmpeg_name(),
+        audio_codec: "aac",
+        audio_tracks: plan.tracks.len(),
+        rate_control: match s.encoder {
+            ExactEncoder::Nvenc => format!(
+                "quality-controlled variable bit rate (target quality {}, at most {} Mbit/s), audio {} kbit/s per track",
+                s.quality, s.max_video_mbps, s.audio_kbps
+            ),
+            ExactEncoder::MediaFoundation => format!(
+                "quality mode of the Media Foundation encoder (quality {}); this encoder has no upper bit-rate limit, audio {} kbit/s per track",
+                100 - u32::from(s.quality.min(51)) * 100 / 51,
+                s.audio_kbps
+            ),
+        },
+    })
+}
+
+fn ticks(t: Time, base: TimeBase, r: Rounding) -> Result<i64, String> {
+    t.to_ticks(base, r).map_err(|e| e.to_string())
+}
+
+/// `seconds` of `t` as a decimal with microseconds, rounded DOWN (for a seek position that must not be after the wanted instant).
+fn seek_seconds(t: Time) -> String {
+    let us = t.to_ticks(
+        TimeBase::new(1, 1_000_000).unwrap_or(TimeBase::MILLIS),
+        Rounding::Floor,
+    );
+    let us = us.unwrap_or(0).max(0);
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// Where the decoder is started for a segment: the PTS of a clean start at or before the first frame, one millisecond earlier (a seek lands on a key
+/// frame at or before this instant; frames before the instant are dropped, so the instant must not be later than the first wanted frame).
+fn seek_position(prep: &Prepared, seg: &ExactSegment) -> Time {
+    let v = &prep.facts.video;
+    let start = v
+        .decode_start_for(seg.first_frame.decode_index)
+        .map_or(seg.start, |d| v.pts_time(d));
+    let start = if start < seg.start { start } else { seg.start };
+    start
+        .checked_sub(Time::from_millis(1))
+        .unwrap_or(Time::ZERO)
+        .max(Time::ZERO)
+}
+
+/// Most ranges one output file may be built from: every range is an open input with its own decoder, so the number is bounded.
+pub const MAX_SEGMENTS_PER_FILE: usize = 64;
+
+/// The filter graph of one output file (see the module documentation). Pure: no I/O.
+///
+/// Video: every segment is cut by `trim` and moved to its planned place on the output timeline (`setpts`), then the segments are merged by `interleave`
+/// (ordering by timestamp, nothing is estimated). The `concat` filter is NOT used for video: it estimates how long the last picture of a segment is shown
+/// as the MEAN picture interval of the segment, which moves everything after it when a segment has a stall (variable frame rate).
+/// Audio: every track of a segment is cut, put at the segment's own start, filled with real silence where the track has no samples, forced to exactly the
+/// length of the picture span, and the segments of a track are joined by `concat` (audio lengths are exact sample counts, nothing to estimate).
+pub fn filter_graph(
+    prep: &Prepared,
+    plan: &ExactSavePlan,
+    file: &ExactFilePlan,
+) -> Result<String, String> {
+    if file.segments.is_empty() || file.segments.len() > MAX_SEGMENTS_PER_FILE {
+        return Err(format!(
+            "an output file needs between 1 and {MAX_SEGMENTS_PER_FILE} ranges (it has {})",
+            file.segments.len()
+        ));
+    }
+    let vbase = plan.video_base;
+    let n = file.segments.len();
+    let t = plan.tracks.len();
+    let mut g = String::new();
+    for (i, seg) in file.segments.iter().enumerate() {
+        let out0 = ticks(seg.out_start, vbase, Rounding::Nearest)?;
+        let label = if n == 1 {
+            "vout".to_string()
+        } else {
+            format!("v{i}")
+        };
+        g.push_str(&format!(
+            "[{i}:{vs}]trim=start_pts={a}:end_pts={b},setpts=PTS-{a}+{out0}[{label}];\n",
+            vs = prep.video_stream,
+            a = seg.start_ticks,
+            b = seg.end_ticks,
+        ));
+        let dur = seg.duration();
+        for (k, track) in plan.tracks.iter().enumerate() {
+            let si = prep
+                .stream_of(&track.id)
+                .ok_or_else(|| format!("track {} is not in the source", track.id))?;
+            // audio ticks = samples; the sample rate comes from the audio index when there is one, otherwise from the stream time base
+            let abase = prep
+                .facts
+                .audio
+                .iter()
+                .find(|a| a.id() == track.id)
+                .map(edit_core::index::AudioIndex::base)
+                .or_else(|| {
+                    prep.stream(si).and_then(|s| {
+                        u32::try_from(s.time_base.0)
+                            .ok()
+                            .zip(u32::try_from(s.time_base.1).ok())
+                            .and_then(|(n, d)| TimeBase::new(n, d).ok())
+                    })
+                })
+                .ok_or("unknown audio time base")?;
+            let a0 = ticks(seg.start, abase, Rounding::Nearest)?;
+            let a1 = ticks(seg.end, abase, Rounding::Nearest)?;
+            let len = ticks(dur, abase, Rounding::Nearest)?;
+            let gain = if (track.gain - 1.0).abs() > f32::EPSILON {
+                format!(",volume={:.6}", track.gain)
+            } else {
+                String::new()
+            };
+            let label = if n == 1 {
+                format!("aout{k}")
+            } else {
+                format!("a{i}_{k}")
+            };
+            g.push_str(&format!(
+                "[{i}:{si}]atrim=start_pts={a0}:end_pts={a1},asetpts=PTS-{a0},aresample=async=1:first_pts=0,apad,atrim=end_pts={len}{gain},asetpts=N/SR/TB[{label}];\n"
+            ));
+        }
+    }
+    if n > 1 {
+        for i in 0..n {
+            g.push_str(&format!("[v{i}]"));
+        }
+        g.push_str(&format!("interleave=n={n}[vout];\n"));
+        for k in 0..t {
+            for i in 0..n {
+                g.push_str(&format!("[a{i}_{k}]"));
+            }
+            g.push_str(&format!("concat=n={n}:v=0:a=1[aout{k}];\n"));
+        }
+    }
+    Ok(g)
+}
+
+/// The part of the helper command line that every output has in common: the inputs with their seeks, the filter graph file, the stream maps (`final_label` is
+/// the video label the graph ends with), the tags copied from the source, the timing and the key-frame interval. The encoder, the audio codec and the
+/// container come after it (helper_args for the exact save, xport::export_args for the export).
+pub fn common_args(
+    prep: &Prepared,
+    plan: &ExactSavePlan,
+    file: &ExactFilePlan,
+    input: &Path,
+    filter_file: &Path,
+    final_label: &str,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    let mut push = |x: &str| a.push(OsString::from(x));
+    for x in [
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-v",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-protocol_whitelist",
+        "file",
+        "-y",
+        "-copyts",
+    ] {
+        push(x);
+    }
+    let mut inputs: Vec<OsString> = Vec::new();
+    for seg in &file.segments {
+        inputs.push("-ss".into());
+        inputs.push(seek_seconds(seek_position(prep, seg)).into());
+        inputs.push("-i".into());
+        let mut p = OsString::from("file:");
+        p.push(input.as_os_str());
+        inputs.push(p);
+    }
+    a.extend(inputs);
+    a.push("-/filter_complex".into());
+    a.push(filter_file.as_os_str().to_os_string());
+    let mut push = |x: &str| a.push(OsString::from(x));
+    push("-map");
+    push(&format!("[{final_label}]"));
+    for k in 0..plan.tracks.len() {
+        push("-map");
+        push(&format!("[aout{k}]"));
+    }
+    push("-map_metadata");
+    push("-1");
+    // the stream tags the fast save copies (language, title, ...), read from the SOURCE scan, never from a file name
+    for (k, track) in plan.tracks.iter().enumerate() {
+        if let Some(si) = prep.stream_of(&track.id)
+            && let Some(sc) = prep.stream(si)
+        {
+            for key in player_ffmpeg::mux::COPIED_STREAM_TAGS {
+                if let Some((_, v)) = sc.metadata.iter().find(|(kk, _)| kk == key)
+                    && !v.is_empty()
+                    && !(key == "language" && v == "und")
+                {
+                    let out_key = if key == "name" { "title" } else { key };
+                    push(&format!("-metadata:s:a:{k}"));
+                    push(&format!("{out_key}={v}"));
+                }
+            }
+        }
+    }
+    let den = plan.video_base.den();
+    for x in ["-fps_mode:v", "passthrough", "-enc_time_base:v"] {
+        push(x);
+    }
+    push(&format!("1:{den}"));
+    push("-video_track_timescale");
+    push(&den.to_string());
+    for x in ["-g", "60"] {
+        push(x);
+    }
+    a
+}
+
+/// Everything for the helper command line of one output file. `filter_file` and `output` are paths of our own.
+pub fn helper_args(
+    prep: &Prepared,
+    plan: &ExactSavePlan,
+    file: &ExactFilePlan,
+    input: &Path,
+    filter_file: &Path,
+    output: &Path,
+    s: &ExactSettings,
+) -> Result<Vec<OsString>, String> {
+    let mut a = common_args(prep, plan, file, input, filter_file, "vout");
+    let mut push = |x: &str| a.push(OsString::from(x));
+    match s.encoder {
+        ExactEncoder::Nvenc => {
+            for x in [
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-profile:v",
+                "high",
+            ] {
+                push(x);
+            }
+            push("-cq");
+            push(&s.quality.min(51).to_string());
+            push("-b:v");
+            push("0");
+            push("-maxrate");
+            push(&format!("{}M", s.max_video_mbps));
+            push("-bufsize");
+            push(&format!("{}M", s.max_video_mbps.saturating_mul(2)));
+        }
+        ExactEncoder::MediaFoundation => {
+            // MF quality 0..=100 (higher = better); the cq scale 0..=51 (lower = better) is mapped linearly
+            let q = 100 - u32::from(s.quality.min(51)) * 100 / 51;
+            // the Media Foundation encoder takes NV12 only (the same 8-bit 4:2:0 picture in another memory layout)
+            for x in [
+                "-pix_fmt",
+                "nv12",
+                "-c:v",
+                "h264_mf",
+                "-hw_encoding",
+                "1",
+                "-rate_control",
+                "quality",
+            ] {
+                push(x);
+            }
+            push("-quality");
+            push(&q.to_string());
+        }
+    }
+    push("-c:a");
+    push("aac");
+    push("-b:a");
+    push(&format!("{}k", s.audio_kbps));
+    push("-f");
+    push(match prep.out_format {
+        "matroska" => "matroska",
+        _ => "mp4",
+    });
+    a.push(OsString::from(format!("file:{}", output.display())));
+    Ok(a)
+}
+
+/// The last `n` non-empty lines of a message tail, joined (the first line of an error is often the cause, the last one only its consequence).
+fn last_messages(tail: &str, n: usize) -> String {
+    let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return "no message".into();
+    }
+    lines[lines.len().saturating_sub(n)..].join(" | ")
+}
+
+/// Arguments of the helper run that decodes a whole written file to nowhere (`-v error`: any message is a problem).
+#[must_use]
+pub fn decode_check_args(path: &Path) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    for x in [
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+    ] {
+        a.push(x.into());
+    }
+    let mut p = OsString::from("file:");
+    p.push(path.as_os_str());
+    a.push(p);
+    for x in ["-map", "0", "-f", "null", "-"] {
+        a.push(x.into());
+    }
+    a
+}
+
+/// Upper bound of the size of one output file (for the free-space check): the rate bounds times the duration, plus container overhead.
+#[must_use]
+pub fn estimate_bytes(file: &ExactFilePlan, plan: &ExactSavePlan, s: &ExactSettings) -> u64 {
+    let secs = file.duration.as_secs_f64().max(0.0).ceil() as u64 + 1;
+    let video = u64::from(s.max_video_mbps) * 1_000_000 / 8;
+    let audio = u64::from(s.audio_kbps) * 1000 / 8 * plan.tracks.len() as u64;
+    (video + audio).saturating_mul(secs) * 102 / 100
+}
+
+/// The verified FFmpeg folder as a helper: the held files keep the verified bytes in place while it runs.
+#[derive(Debug)]
+pub struct HelperTools {
+    /// Canonical folder.
+    pub dir: PathBuf,
+    /// `ffmpeg.exe` in it.
+    pub exe: PathBuf,
+    held: Vec<PinnedFile>,
+}
+
+impl HelperTools {
+    /// Verifies the whole pinned set of `ffmpeg_dir` (see [`HELPER_PINS`]) and keeps it open without write/delete sharing.
+    pub fn verify(ffmpeg_dir: &Path) -> Result<Self, String> {
+        let dir = canonical_dll_dir(ffmpeg_dir)?;
+        let held = verify_pinned(&dir, &HELPER_PINS)?;
+        let exe = held
+            .iter()
+            .find(|h| h.path.file_name().is_some_and(|n| n == "ffmpeg.exe"))
+            .map(|h| h.path.clone())
+            .ok_or("ffmpeg.exe is not in the verified set")?;
+        Ok(HelperTools { dir, exe, held })
+    }
+
+    /// Number of files held.
+    #[must_use]
+    pub fn held_files(&self) -> usize {
+        self.held.len()
+    }
+}
+
+fn out_time_fraction(line: &str, total_us: f64) -> Option<f32> {
+    let v = line.strip_prefix("out_time_us=")?;
+    let us: f64 = v.trim().parse().ok()?;
+    if total_us <= 0.0 {
+        return None;
+    }
+    Some((us / total_us).clamp(0.0, 1.0) as f32)
+}
+
+/// The result of running the helper for one file.
+#[derive(Debug, Clone)]
+pub struct EncodeRun {
+    /// How the helper ended.
+    pub end: HelperEnd,
+    /// Tail of its stderr.
+    pub stderr_tail: String,
+    /// Seconds it ran.
+    pub seconds: f64,
+    /// Process id (log only).
+    pub pid: u32,
+}
+
+/// Runs the helper for one output file and writes the result to `output` (a temporary file of the save protocol).
+#[allow(clippy::too_many_arguments)] // one flat call per save; a parameter struct would only rename the same inputs
+pub fn encode_file(
+    tools: &HelperTools,
+    prep: &Prepared,
+    plan: &ExactSavePlan,
+    file: &ExactFilePlan,
+    input: &Path,
+    output: &Path,
+    s: &ExactSettings,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<EncodeRun, String> {
+    let graph = filter_graph(prep, plan, file)?;
+    let work = std::env::temp_dir().join(format!(
+        "mf-exact-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir(&work).map_err(|e| format!("cannot create the work folder: {e}"))?;
+    let filter_file = work.join("graph.txt");
+    let result = (|| {
+        std::fs::write(&filter_file, graph)
+            .map_err(|e| format!("cannot write the filter graph: {e}"))?;
+        let args = helper_args(prep, plan, file, input, &filter_file, output, s)?;
+        let mut spec = HelperSpec::new(&tools.exe, args);
+        spec.timeout = s.hang_timeout;
+        let total_us = file.duration.as_secs_f64() * 1_000_000.0;
+        let started = std::time::Instant::now();
+        let outcome = run_helper(&spec, cancel, &mut |l| {
+            if let Some(f) = out_time_fraction(l, total_us) {
+                progress(f);
+            }
+        })?;
+        Ok(EncodeRun {
+            end: outcome.end,
+            stderr_tail: outcome.stderr_tail,
+            seconds: started.elapsed().as_secs_f64(),
+            pid: outcome.pid,
+        })
+    })();
+    // only the folder created above (name and location checked)
+    if work.starts_with(std::env::temp_dir())
+        && work
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("mf-exact-"))
+    {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    result
+}
+
+/// What the exact save wrote.
+#[derive(Debug)]
+pub struct ExactReport {
+    /// Save outcome (published files and the error that stopped the job, if any).
+    pub outcome: SaveOutcome,
+    /// One entry per published file.
+    pub files: Vec<ExactFileReport>,
+}
+
+/// One published file of an exact save.
+#[derive(Debug, Clone)]
+pub struct ExactFileReport {
+    /// Final path.
+    pub path: PathBuf,
+    /// Encoder run.
+    pub run: EncodeRunSummary,
+    /// Result check.
+    pub check: crate::verify_exact::ExactCheck,
+}
+
+/// Compact form of [`EncodeRun`] for reports.
+#[derive(Debug, Clone)]
+pub struct EncodeRunSummary {
+    /// Seconds the helper ran.
+    pub seconds: f64,
+    /// Encoder.
+    pub encoder: &'static str,
+}
+
+/// Writes `plan` as exact (re-encoded) files named `names` into `out_dir` (never overwriting; temporary file → verify → publish).
+#[allow(clippy::too_many_arguments)] // one flat call per save; a parameter struct would only rename the same inputs
+pub fn exact_save(
+    ff: &Ffmpeg,
+    tools: &HelperTools,
+    opened: &Opened,
+    plan: &ExactSavePlan,
+    out_dir: &Path,
+    names: &[String],
+    s: &ExactSettings,
+    cancel: &CancelToken,
+    registry: Option<(&Registry, Owner)>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExactReport, String> {
+    planned_format(&opened.prepared, plan, s).map_err(|e| e.to_string())?;
+    let estimates: Vec<u64> = plan
+        .files
+        .iter()
+        .map(|f| estimate_bytes(f, plan, s))
+        .collect();
+    let runs: std::cell::RefCell<Vec<Option<EncodeRun>>> =
+        std::cell::RefCell::new(vec![None; plan.files.len()]);
+    let checks: std::cell::RefCell<Vec<Option<crate::verify_exact::ExactCheck>>> =
+        std::cell::RefCell::new(vec![None; plan.files.len()]);
+    let sj = SaveJob {
+        guard: &opened.guard,
+        dir: out_dir,
+        names,
+        estimated_bytes: &estimates,
+        cancel,
+        registry,
+    };
+    let input = opened.guard.path().to_path_buf();
+    let outcome = run_save(
+        &sj,
+        &|d| disk::free_bytes(d),
+        &mut |i, tmp, c, prog| {
+            let run = encode_file(
+                tools,
+                &opened.prepared,
+                plan,
+                &plan.files[i],
+                &input,
+                tmp,
+                s,
+                &|| c.is_cancelled(),
+                prog,
+            )?;
+            let res = match run.end {
+                HelperEnd::Exited(0) => Ok(()),
+                HelperEnd::Cancelled => Err("cancelled".to_string()),
+                HelperEnd::TimedOut => {
+                    Err("the encoder did not finish in time and was stopped".into())
+                }
+                HelperEnd::OutputLimit => {
+                    Err("the encoder produced too much output and was stopped".into())
+                }
+                HelperEnd::Exited(code) => Err(format!(
+                    "the encoder stopped with code {code}: {}",
+                    last_messages(&run.stderr_tail, 3)
+                )),
+            };
+            runs.borrow_mut()[i] = Some(run);
+            res
+        },
+        &mut |i, tmp| {
+            let check = crate::verify_exact::verify_exact_output(
+                ff,
+                tools,
+                tmp,
+                &opened.prepared,
+                plan,
+                &plan.files[i],
+                &|| cancel.is_cancelled(),
+            )?;
+            checks.borrow_mut()[i] = Some(check);
+            Ok(())
+        },
+        progress,
+    );
+    let runs = runs.into_inner();
+    let checks = checks.into_inner();
+    let mut files = Vec::new();
+    for (i, p) in outcome.published.iter().enumerate() {
+        if let (Some(Some(r)), Some(Some(c))) = (runs.get(i), checks.get(i)) {
+            files.push(ExactFileReport {
+                path: p.clone(),
+                run: EncodeRunSummary {
+                    seconds: r.seconds,
+                    encoder: s.encoder.ffmpeg_name(),
+                },
+                check: c.clone(),
+            });
+        }
+    }
+    Ok(ExactReport { outcome, files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_text_is_rounded_down_to_microseconds() {
+        assert_eq!(seek_seconds(Time::new(1, 3).unwrap()), "0.333333");
+        assert_eq!(seek_seconds(Time::from_secs(5)), "5.000000");
+        assert_eq!(seek_seconds(Time::from_millis(-5)), "0.000000");
+    }
+
+    #[test]
+    fn progress_lines_are_parsed_and_bounded() {
+        assert_eq!(
+            out_time_fraction("out_time_us=500000", 1_000_000.0),
+            Some(0.5)
+        );
+        assert_eq!(
+            out_time_fraction("out_time_us=9000000", 1_000_000.0),
+            Some(1.0)
+        );
+        assert_eq!(out_time_fraction("frame=3", 1_000_000.0), None);
+        assert_eq!(out_time_fraction("out_time_us=N/A", 1_000_000.0), None);
+        assert_eq!(out_time_fraction("out_time_us=5", 0.0), None);
+    }
+
+    #[test]
+    fn the_helper_pin_set_matches_the_loader_pins_for_shared_files() {
+        for (name, hash) in player_ffmpeg::ffi::PINNED_DLLS {
+            let h = HELPER_PINS.iter().find(|(n, _)| *n == name);
+            assert_eq!(h.map(|x| x.1), Some(hash), "{name}");
+        }
+    }
+}

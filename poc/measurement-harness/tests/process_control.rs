@@ -69,6 +69,67 @@ fn is_dead(pid: u32) -> bool {
     }
 }
 
+/// A process identity: Windows reuses process ids quickly, so `pid` alone does not identify a process that was observed some seconds ago.
+/// `(pid, creation time)` does (the same rule the harness records, `ProcessProbe::start_filetime`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ident {
+    pid: u32,
+    start: u64,
+}
+
+/// The identity of `pid` if that process is running now, `None` if it is gone.
+fn alive_identity(pid: u32) -> Option<Ident> {
+    match ProcessProbe::open(pid) {
+        Err(ProbeError::NotFound) => None,
+        Ok(p) => p.exit_status().is_none().then(|| Ident {
+            pid,
+            start: p.start_filetime(),
+        }),
+        Err(_) => ProcessProbe::open(pid).ok().map(|p| Ident {
+            pid,
+            start: p.start_filetime(),
+        }),
+    }
+}
+
+/// Is the very process `id` still running? A different process that has taken over the same pid (creation time differs) is NOT the observed one:
+/// it is counted in `reused` and reported as dead for this question. (Cause of the Q-10 flake: the final check asked about pids observed many seconds
+/// earlier, and under load Windows had handed such a pid to an unrelated process.)
+fn same_process_alive(id: Ident, reused: &mut Vec<(Ident, u64)>) -> bool {
+    match ProcessProbe::open(id.pid) {
+        Err(ProbeError::NotFound) => false,
+        Ok(p) => {
+            if p.start_filetime() != id.start {
+                reused.push((id, p.start_filetime()));
+                false
+            } else {
+                p.exit_status().is_none()
+            }
+        }
+        Err(_) => true,
+    }
+}
+
+/// Waits until none of the observed processes (by identity) is running; returns the survivors. `reused` collects pids taken over by other processes.
+fn wait_identities_dead(
+    ids: &[Ident],
+    within: Duration,
+    reused: &mut Vec<(Ident, u64)>,
+) -> Vec<Ident> {
+    let t0 = Instant::now();
+    loop {
+        let alive: Vec<Ident> = ids
+            .iter()
+            .copied()
+            .filter(|i| same_process_alive(*i, reused))
+            .collect();
+        if alive.is_empty() || t0.elapsed() > within {
+            return alive;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_all_dead(pids: &[u32], within: Duration) -> Vec<u32> {
     let t0 = Instant::now();
     loop {
@@ -360,7 +421,7 @@ fn pc2b_deterministic_race_proves_detection_power_and_the_fix() {
     // Legacy mode: the children created in that window escape the job -> the test MUST see survivors (detection power).
     // Default mode: the process is suspended during the delay -> 0 survivors.
     let mut legacy_reps_with_escape = 0;
-    let mut legacy_pids = Vec::new();
+    let mut legacy_ids: Vec<Ident> = Vec::new();
     for rep in 0..5 {
         let s = Scratch::new(&format!("pc2b-l-{rep}"));
         let (code, err) = run_tree(
@@ -369,11 +430,11 @@ fn pc2b_deterministic_race_proves_detection_power_and_the_fix() {
             "1",
         );
         assert_eq!(code, 0, "{err}");
-        let alive: Vec<u32> = s.pids().into_iter().filter(|p| !is_dead(*p)).collect();
+        let alive: Vec<Ident> = s.pids().into_iter().filter_map(alive_identity).collect();
         if !alive.is_empty() {
             legacy_reps_with_escape += 1;
         }
-        legacy_pids.extend(alive);
+        legacy_ids.extend(alive);
     }
     eprintln!(
         "PC2b legacy + 300 ms assignment delay: {legacy_reps_with_escape}/5 repetitions had escapees"
@@ -393,9 +454,59 @@ fn pc2b_deterministic_race_proves_detection_power_and_the_fix() {
             "default mode must keep the whole tree in the job even with a delayed assignment"
         );
     }
-    let still = wait_all_dead(&legacy_pids, Duration::from_secs(9));
+    let mut reused = Vec::new();
+    let still = wait_identities_dead(&legacy_ids, Duration::from_secs(9), &mut reused);
+    if !reused.is_empty() {
+        eprintln!(
+            "PC2b: {} observed pid(s) were taken over by other processes before the final check (not survivors): {reused:?}",
+            reused.len()
+        );
+    }
     assert!(
         still.is_empty(),
         "legacy escapees did not stop by their own deadline: {still:?}"
     );
+}
+
+#[test]
+fn pc2c_pid_reuse_is_not_mistaken_for_a_survivor() {
+    // Regression of the real cause of the Q-10 flake, deterministic: the identity of a RUNNING process (this test process) is recorded with a
+    // creation time that does not match -> the same pid now belongs to "another" process -> it must not be counted as the observed survivor.
+    let me = std::process::id();
+    let real = alive_identity(me).expect("this process is running");
+    assert_eq!(real.pid, me);
+    let mut reused = Vec::new();
+    assert!(
+        same_process_alive(real, &mut reused),
+        "the same process must be seen as alive"
+    );
+    assert!(reused.is_empty());
+    let impostor = Ident {
+        pid: me,
+        start: real.start.wrapping_add(10_000_000),
+    };
+    assert!(
+        !same_process_alive(impostor, &mut reused),
+        "a different creation time means a different process"
+    );
+    assert_eq!(reused.len(), 1, "the takeover must be reported");
+    // a child that has really ended: gone by identity as well
+    let mut child = Command::new(TARGET)
+        .arg("idle")
+        .arg("--duration-s")
+        .arg("1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("child");
+    let id = alive_identity(child.id());
+    let _ = child.wait();
+    if let Some(id) = id {
+        let mut r = Vec::new();
+        assert!(
+            wait_identities_dead(&[id], Duration::from_secs(5), &mut r).is_empty(),
+            "an ended child must be seen as dead"
+        );
+    }
 }

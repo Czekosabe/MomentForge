@@ -696,6 +696,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "edit-core"
+version = "0.0.0"
+
+[[package]]
+name = "editor"
+version = "0.0.0"
+dependencies = [
+ "edit-core",
+ "export-core",
+ "library",
+ "media-core",
+ "player-ffmpeg",
+ "proc-job",
+ "rusqlite",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "eframe"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -900,6 +918,10 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "export-core"
+version = "0.0.0"
 
 [[package]]
 name = "fallible-iterator"
@@ -1373,12 +1395,16 @@ name = "library-app"
 version = "0.0.0"
 dependencies = [
  "capture-poc",
+ "edit-core",
+ "editor",
  "eframe",
+ "export-core",
  "library",
  "measurement-harness",
  "media-core",
  "playback-poc",
  "player",
+ "player-ffmpeg",
  "player-mf",
  "windows",
 ]
@@ -2117,6 +2143,7 @@ version = "0.0.0"
 name = "player-ffmpeg"
 version = "0.0.0"
 dependencies = [
+ "edit-core",
  "libloading",
  "playback-poc",
  "player",
@@ -2196,6 +2223,13 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "proc-job"
+version = "0.0.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "proc-macro-crate"

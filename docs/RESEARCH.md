@@ -345,3 +345,18 @@ Dwie wskazane strony wsparcia — „I can't find my Moments clips” (<https://
 * **Seek po `SetCurrentPosition` w MF** ląduje blisko lub po celu (przy plikach z przesunięciem startu — po); wymagany jest powrót do wcześniejszej klatki kluczowej i preroll; w open-GOP po `Fast` zdarzała się błędna klatka (stan dekodera) — 2,5 s preroll jako zmierzona heurystyka.
 * **FFmpeg n8.1.3 LGPL + D3D11VA przez własne FFI** jest wykonalny bez generatora wiązań (offsety z nagłówków + test krzyżowy z `ffprobe`); sprzętowe dekodowanie dowodzone licznikiem silnika wideo procesu, nie utworzeniem urządzenia. Ładowanie/zwalnianie DLL przecieka uchwyty (L-69). CVE-2026-64831 (dekoder Vulkan HEVC, 8.0–8.1.2) nie dotyczy wariantu; poprawka w n8.1.3 niezweryfikowana.
 * **Cisza w klipach GG** to cisza zapisana w plikach (potwierdzona niezależnym dekoderem), nie usterka odtwarzacza.
+
+## Task 015 — źródła referencyjne dla wykrywania gier, źródeł przechwytywania i dziennika zmian (2026-12-05; **NIE CZYTANE w Task 015**)
+
+Wskazane przez koordynatora jako materiał do badania **przed** implementacją Phase 06+ (ADR 0039). W Task 015 nie pobierano ani nie czytano ich treści; nic z nich nie zostało zweryfikowane ani zaimplementowane. Adresy wpisano z pamięci jako punkt startowy — **przed użyciem sprawdzić ich aktualność i treść**; pozycje bez adresu należy odnaleźć.
+
+| Źródło | Do czego | Status |
+|---|---|---|
+| Playnite (otwarty menedżer biblioteki gier, github.com/JosefNemec/Playnite) | jak adaptery launcherów odnajdują i identyfikują gry; ręczne dodawanie | do zbadania |
+| Everyfind, goz, Anything (narzędzia szybkiego wyszukiwania plików; adresy do odszukania) | koszt, uprawnienia i sposób indeksowania NTFS; czy jakakolwiek ścieżka nie wymaga administratora | do zbadania |
+| Steam — FAQ / dokumentacja lokalnych manifestów bibliotek (adres do odszukania) | gdzie leżą biblioteki Steam i manifesty `appmanifest` na wielu dyskach | do zbadania, **format sprawdzić na rzeczywistej instalacji** |
+| `SetWinEventHook` (Microsoft Learn: learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook) | zdarzenia okien (utworzenie, fokus) bez odpytywania | do zbadania |
+| Windows Graphics Capture (Microsoft Learn: learn.microsoft.com/windows/uwp/audio-video-camera/screen-capture) | wybór okna/monitora, ograniczenia prywatności i ochrony treści | do zbadania |
+| Dziennik USN / `FSCTL_ENUM_USN_DATA` (Microsoft Learn: learn.microsoft.com/windows/win32/fileio/change-journals) | opcjonalne szybkie indeksowanie NTFS; uprawnienia, koszt | do zbadania |
+
+Reguły przyszłej implementacji: [ADR 0039](adr/0039-game-discovery-and-source-selection-plan.md); wymagania: [REQUIREMENTS.md §U](REQUIREMENTS.md).

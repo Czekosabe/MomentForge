@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 player = { path = "../player", version = "0.0.0" }
+edit-core = { path = "../edit-core", version = "0.0.0" }
 playback-poc = { path = "../../poc/playback-poc", version = "0.0.0" }
 # Task 012, owner-approved variant B1: `libloading` 0.8.9 (ISC, MSRV 1.71) is ALREADY in Cargo.lock as a transitive dependency; it becomes a direct one.
 # No new package version enters the lock file; no FFmpeg binding crate, no bindgen/libclang.
@@ -22,6 +23,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    # Task 014 (L-82): module list of the process after the DLLs are loaded (same package, one more feature)
+    "Win32_System_Diagnostics_ToolHelp",
 ] }
 
 [lints]

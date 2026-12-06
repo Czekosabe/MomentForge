@@ -43,7 +43,7 @@ Nie zapisuj w dokumentach surowych transkrypcji rozmów — tylko trwałe ustale
 - Brak nieograniczonych kolejek/buforów/cache. Brak blokowania UI przez ciężkie operacje.
 - Edycja niedestrukcyjna; oryginalne nagrania nigdy nie są nadpisywane; żadnego automatycznego usuwania klipów bez skonfigurowanej zgody.
 - Brak sztucznego limitu liczby ścieżek audio; brak zależności od SteelSeries Sonar.
-- **Kod:** eksperymenty w `poc/`, biblioteka (Phase 02-A) w `crates/` (`media-core`, `library`, `library-app`; `forbid(unsafe_code)`); bramki DOC-06/Q-11/Q-12/manifest obejmują oba katalogi. Phase 02-A jest opublikowana jako **checkpoint rozwojowy** (D-053), nie jako ukończony fundament produkcyjny (LIB-12/LIB-14 FAIL); zmiany Task 010 (Phase 02-B) są lokalne do przeglądu koordynatora; stan: `docs/PROJECT_STATE.md`, raport: `docs/phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md`.
+- **Kod:** eksperymenty w `poc/`, produkt w `crates/` (`media-core`, `library`, `library-app`, `player*`, `audio-win`, `edit-core`, `editor`, `proc-job`; poza modułami z udokumentowanym `unsafe` obowiązuje `forbid`/`deny(unsafe_code)`); bramki DOC-06/Q-11/Q-12/manifest obejmują oba katalogi. Phase 02-A/02-B/03-A/03-A2/B są opublikowane jako **checkpointy rozwojowe** (nie ukończony produkt); **Task 013 (Phase 04-A), Task 014 (Phase 04-B) i Task 015 (Phase 05-A) są LOKALNE, niezacommitowane, do przeglądu koordynatora**; stan: `docs/PROJECT_STATE.md`, raporty: `docs/phases/`.
 - Każde `unsafe`/FFI/natywna biblioteka/proces zewnętrzny wymaga uzasadnienia i zabezpieczeń (ADR).
 - Nie omijaj bramek jakości, nie wyłączaj testów, nie osłabiaj asercji. Brak testu ≠ PASS. Niedostępne narzędzie ≠ PASS.
 - Statusy kontroli wyłącznie: `PASS` / `FAIL` / `BLOCKED` / `NOT RUN` / `N/A`.
@@ -53,6 +53,11 @@ Nie zapisuj w dokumentach surowych transkrypcji rozmów — tylko trwałe ustale
 - **Commit = zgoda właściciela ORAZ spełnione warunki tej zgody** (np. zaliczone bramki). Zgoda nie oznacza pozwolenia na zapis dowolnego stanu. `9bc7493` to lokalny checkpoint nieukończonej pracy, nie baseline; historii nie przepisujemy (po publikacji — wyłącznie za osobną zgodą; zob. sekcja GitHub poniżej).
 - **PowerShell:** funkcje pomocnicze tylko z jednoznaczną nazwą i przedrostkiem projektu (`Get-MfX`), sprawdzone `Get-Command`; bez aliasów przy operacjach na plikach; `-LiteralPath`; usuwanie tylko w katalogu tymczasowym utworzonym przez zadanie, po sprawdzeniu ścieżki; kopia zapasowa nie jest zgodą na usuwanie ([AGENTS.md §4a](AGENTS.md)).
 - **Pomiary muszą być przypisywalne:** manifest (źródła, konfiguracja, toolchain, skrypty, wszystkie uruchamiane binaria) tworzony po zamrożeniu kodu i weryfikowany po pomiarach; bez przebudowy w trakcie ([AGENTS.md §4b](AGENTS.md)).
+
+- **Kontrola przed publikacją (D-073, od Task 014):** przed każdym `git commit` i `git push` uruchom `pwsh -File scripts/check-publication.ps1` (PUB-R01) dla zatwierdzonego zakresu; zgoda właściciela na przyszłą publikację nie pozwala jej wykonać, dopóki wszystkie warunki tej zgody nie są spełnione (poprawka FFI, pełny Strict zakresu). Skrypt niczego nie wypycha.
+- **Zamrożone artefakty pomiarowe (stała zasada od Task 014):** każda generacja pomiarowa ma **własny, niepowtarzalny katalog zamrożonych artefaktów** (`perf-results/<task>/frozen-<generacja>/` + `manifest-<generacja>.json`); **zabronione jest nadpisywanie, zastępowanie i ponowne używanie artefaktów poprzednich oficjalnych przebiegów** (powód: w Task 013 zamrożony `mf-library.exe` przebiegu r1 został nadpisany przy przygotowaniu r2 i nie da się go odzyskać — [KNOWN_ISSUES L-88](docs/KNOWN_ISSUES.md)). Zamrażanie wyłącznie przez `scripts/freeze-measurement.ps1`; kontrola wszystkich zarejestrowanych generacji: `-Action Check`.
+
+- **Zasoby (RES-01, od Task 015):** kompilacje, pełne bramki i pomiary uruchamiaj przez `scripts/resource-guard.ps1` (albo `quality.ps1` / `test-gates.ps1` z kontrolą Q-21); sekwencyjnie; **nigdy nie zamykaj gier ani aplikacji użytkownika i nie zmieniaj pliku stronicowania**; brak zasobów = `BLOCKED`, nie PASS ([QUALITY_GATES §13](docs/QUALITY_GATES.md)).
 
 ## Wymagana zgoda właściciela (nie rób sam)
 

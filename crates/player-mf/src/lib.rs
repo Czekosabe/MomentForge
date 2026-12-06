@@ -87,6 +87,10 @@ pub struct OpenedAudio {
     pub duration: i64,
     /// Time to enumerate and open everything (ms).
     pub open_ms: f64,
+    /// Start offset of each track on the container timeline (100 ns), parallel to `slots`; `None` = not reported by this backend (never a guessed 0).
+    /// The FFmpeg path reports it from the first packet of each track; the Media Foundation path does not and callers that know it (the editor, from
+    /// its demuxer scan) pass it through [`Session::set_audio_start_offsets`].
+    pub start_offsets: Vec<Option<i64>>,
 }
 
 fn unavailable(ordinal: usize, info: TrackInfo, why: &str) -> TrackSlot {
@@ -211,6 +215,7 @@ pub fn open_audio_tracks(path: &str) -> Result<OpenedAudio, String> {
         container,
         duration: fi.duration,
         open_ms: t0.elapsed().as_secs_f64() * 1e3,
+        start_offsets: Vec::new(),
     })
 }
 
@@ -288,6 +293,7 @@ fn open_ffmpeg(
             container: None,
             duration: probe.duration,
             open_ms: t0.elapsed().as_secs_f64() * 1e3,
+            start_offsets: probe.audio.iter().map(|a| a.start).collect(),
         },
     ))
 }
@@ -488,6 +494,7 @@ pub struct Session {
     video_eos: bool,
     pending_frame: bool,
     first_video_pts: Option<i64>,
+    audio_start_offsets: Vec<Option<i64>>,
 }
 
 impl Session {
@@ -553,6 +560,7 @@ impl Session {
             skew: SkewRecorder::default(),
             reanchors: 0,
             binding_note: audio.binding_note,
+            audio_start_offsets: audio.start_offsets,
             output_error,
             video_eos: false,
             pending_frame: true,
@@ -585,7 +593,7 @@ impl Session {
 
     /// Timeline facts an editor needs (source timeline, 100 ns): duration, PTS of the first video frame (`None` until it was presented), the nominal
     /// frame period is not reported (VFR clips have none) and every audio track with its stable id (`id:<container id>`, or `ordinal:<n>` when the
-    /// container states none) and its start offset (`None`: not reported by the backends yet).
+    /// container states none) and its start offset (`None`: this backend did not report it; see [`OpenedAudio::start_offsets`]; never a guessed 0).
     #[must_use]
     pub fn timeline(&self) -> player::ClipTimeline {
         player::ClipTimeline {
@@ -601,9 +609,22 @@ impl Session {
                     } else {
                         format!("ordinal:{}", t.ordinal)
                     },
-                    start_offset: None,
+                    start_offset: self.audio_start_offsets.get(t.ordinal).copied().flatten(),
                 })
                 .collect(),
+        }
+    }
+
+    /// Supplies the start offsets (100 ns, by track ordinal) of the audio tracks when the backend does not report them. Offsets that are already
+    /// reported are kept unless `overwrite` is true.
+    pub fn set_audio_start_offsets(&mut self, offsets: &[Option<i64>], overwrite: bool) {
+        if self.audio_start_offsets.len() < offsets.len() {
+            self.audio_start_offsets.resize(offsets.len(), None);
+        }
+        for (i, o) in offsets.iter().enumerate() {
+            if overwrite || self.audio_start_offsets[i].is_none() {
+                self.audio_start_offsets[i] = *o;
+            }
         }
     }
 

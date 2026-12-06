@@ -30,12 +30,18 @@ param(
     [string[]]$Scripts = @('scripts/run-task005.ps1', 'scripts/run-p010-measurements.ps1', 'scripts/measure-lib.ps1', 'scripts/measure-manifest.ps1', 'scripts/quality.ps1'),
     [string]$Profile = 'release',
     [string]$Features = 'default (none selected)',
+    # Task 013: native components that are not Rust sources. NativeDirs: folders below the repository (a folder named "include" is recorded as ONE entry:
+    # the ordered set of all its files; any other folder: every .dll/.exe/.lib in it). NativeFiles: single files (e.g. the downloaded archive).
+    [string[]]$NativeDirs = @(),
+    [string[]]$NativeFiles = @(),
     [switch]$NoEnvironment
 )
 $ErrorActionPreference = 'Stop'
 # pwsh -File delivers an array argument as ONE comma-joined string: split explicitly (same rule as quality.ps1).
 $RequiredBinaries = @($RequiredBinaries | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
 $Scripts = @($Scripts | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
+$NativeDirs = @($NativeDirs | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
+$NativeFiles = @($NativeFiles | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $Root = (Resolve-Path -LiteralPath $Root).Path
 if (-not $BinDir) { $BinDir = Join-Path $Root "target/$Profile" }
@@ -70,6 +76,25 @@ function Get-MfBinaryEntries {
         [pscustomobject]@{ path = $_.Name; sha256 = (Get-MfFileHash $_.FullName); bytes = $_.Length; modified = $_.LastWriteTime.ToString('s') }
     }
 }
+function Get-MfNativeEntries([string[]]$Dirs, [string[]]$Files) {
+    foreach ($d in $Dirs) {
+        $full = Join-Path $Root $d
+        if (-not (Test-Path -LiteralPath $full)) { [pscustomobject]@{ path = $d; kind = 'dir'; sha256 = 'MISSING'; bytes = 0 }; continue }
+        if ((Split-Path -Leaf $full) -eq 'include') {
+            $inner = @(Get-ChildItem -LiteralPath $full -Recurse -File | ForEach-Object { [pscustomobject]@{ path = [IO.Path]::GetRelativePath($full, $_.FullName).Replace('\', '/'); sha256 = (Get-MfFileHash $_.FullName) } })
+            [pscustomobject]@{ path = $d; kind = 'header-set'; sha256 = (Get-MfSetHash $inner); bytes = $inner.Count }
+        } else {
+            Get-ChildItem -LiteralPath $full -File | Where-Object { $_.Extension -in '.dll', '.exe', '.lib' } | ForEach-Object {
+                [pscustomobject]@{ path = (Get-MfRelative $_.FullName); kind = 'binary'; sha256 = (Get-MfFileHash $_.FullName); bytes = $_.Length }
+            }
+        }
+    }
+    foreach ($f in $Files) {
+        $full = Join-Path $Root $f
+        if (Test-Path -LiteralPath $full) { [pscustomobject]@{ path = $f; kind = 'file'; sha256 = (Get-MfFileHash $full); bytes = (Get-Item -LiteralPath $full).Length } }
+        else { [pscustomobject]@{ path = $f; kind = 'file'; sha256 = 'MISSING'; bytes = 0 } }
+    }
+}
 function Get-MfScriptEntries {
     foreach ($p in $Scripts) {
         $f = Join-Path $Root $p
@@ -85,6 +110,8 @@ function Invoke-MfGit([string[]]$GitArgs) {
 }
 
 if ($Action -eq 'Create') {
+    # Task 014 rule: a historical manifest is never overwritten (every measurement generation has its own manifest and its own frozen folder).
+    if (Test-Path -LiteralPath $Path) { Write-Host ('ERROR: ' + "manifest already exists and is never overwritten: $Path"); exit 2 }
     $bins = @(Get-MfBinaryEntries)
     $missing = @($RequiredBinaries | Where-Object { $n = $_; -not ($bins | Where-Object { $_.path -eq $n }) })
     if ($missing.Count) { Write-Host ("ERROR: " + "required binaries missing in ${BinDir}: $($missing -join ', ')"); exit 2 }
@@ -94,6 +121,9 @@ if ($Action -eq 'Create') {
     $scr = @(Get-MfScriptEntries)
     $badScripts = @($scr | Where-Object { $_.sha256 -eq 'MISSING' })
     if ($badScripts.Count) { Write-Host ("ERROR: " + "scripts missing: $($badScripts.path -join ', ')"); exit 2 }
+    $nat = @(Get-MfNativeEntries $NativeDirs $NativeFiles)
+    $badNat = @($nat | Where-Object { $_.sha256 -eq 'MISSING' })
+    if ($badNat.Count) { Write-Host ("ERROR: " + "native components missing: $($badNat.path -join ', ')"); exit 2 }
     $head = Invoke-MfGit @('rev-parse', 'HEAD')
     $dirty = @(Invoke-MfGit @('status', '--porcelain'))
     $rustc = if (Get-Command rustc -ErrorAction SilentlyContinue) { (& rustc -V) } else { 'NOT AVAILABLE' }
@@ -124,6 +154,9 @@ if ($Action -eq 'Create') {
         binaries = $bins
         required_binaries = $RequiredBinaries
         scripts = $scr
+        native_dirs = $NativeDirs
+        native_files = $NativeFiles
+        natives = $nat
         acceptance_criteria = [pscustomobject]@{ defined_in = @('scripts/run-task005.ps1 (header)', 'scripts/run-p010-measurements.ps1 (header)', 'poc/capture-poc/src/criteria.rs', 'poc/capture-poc/src/phases.rs'); note = 'the files above are hashed as sources/scripts; criteria cannot change without changing a recorded hash' }
         environment = $envInfo
     }
@@ -165,6 +198,14 @@ foreach ($e in @($m.binaries)) {
 foreach ($e in @($m.scripts)) {
     $f = Join-Path $Root $e.path
     if (-not (Test-Path -LiteralPath $f)) { $problems.Add("script removed: $($e.path)") } elseif ((Get-MfFileHash $f) -ne $e.sha256) { $problems.Add("script changed: $($e.path)") }
+}
+if ($m.natives) {
+    $curNat = @(Get-MfNativeEntries @($m.native_dirs) @($m.native_files))
+    foreach ($e in @($m.natives)) {
+        $c = $curNat | Where-Object { $_.path -eq $e.path }
+        if (-not $c) { $problems.Add("native component removed: $($e.path)") } elseif ($c.sha256 -ne $e.sha256) { $problems.Add("native component changed: $($e.path)") }
+    }
+    foreach ($c in $curNat) { if (-not ($m.natives | Where-Object { $_.path -eq $c.path })) { $problems.Add("native component added: $($c.path)") } }
 }
 $headNow = Invoke-MfGit @('rev-parse', 'HEAD')
 if ($m.git.head -and $headNow -and $headNow -ne $m.git.head) { $problems.Add("git HEAD changed: $($m.git.head) -> $headNow") }

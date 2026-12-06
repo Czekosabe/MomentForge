@@ -6,7 +6,7 @@
 //!
 //! Usage: `mf-library [--data-dir DIR | --portable | --library-dir DIR] [--add-folder PATH]... [--no-scan] [--bench full|scroll] [--out results.json] [--scroll-secs S] [--play-secs S]
 //!        [--idle-secs S] [--thumb-mem-mib M] [--thumb-disk-mib M] [--ppp X] [--no-thumbs] [--scroll-passes N] [--no-audio]
-//!        [--ui-review DIR] [--window-size WxH]
+//!        [--ui-review DIR] [--window-size WxH] [--ffmpeg-dir DIR] [--editor-selftest FILE]
 //!        | --io-probe FILE... [--out FILE]
 //!        | --render-probe none|wgpu|empty [--backend default|dx12|vulkan|gl] [--idle-secs S] [--anim-secs S] [--out FILE]` (`--ui-review`: scripted review of this window with screenshots of the window only; use synthetic data)
 //! Without `--bench` it is an interactive window. Data lives in `%LOCALAPPDATA%\MomentForge` (Known Folder) unless `--data-dir DIR` (structured
@@ -16,6 +16,9 @@
 
 mod app;
 mod data_dirs;
+mod editor_script;
+mod editor_ui;
+mod export_ui;
 mod ioprobe;
 mod memprofile;
 mod png_out;
@@ -95,6 +98,17 @@ pub struct Args {
     pub ui_review: Option<PathBuf>,
     /// Initial inner size of the window in points (`--window-size WxH`), default 1360x820.
     pub window: (f32, f32),
+    /// Folder with the pinned LGPL FFmpeg DLLs (`--ffmpeg-dir DIR` or `MF_FFMPEG_DIR`): enables the editor and the experimental HEVC playback.
+    /// Never searched for automatically; without it those features say so instead of falling back to anything.
+    pub ffmpeg_dir: Option<PathBuf>,
+    /// `--editor-selftest FILE`: scripted check of the editor on a SYNTHETIC clip (see `editor_script`); the window closes itself.
+    pub editor_selftest: Option<PathBuf>,
+    /// `--selftest-ranges a0-b0,a1-b1` (seconds, key-frame aligned for an exact save): ranges of the self-test; default `1-3,6-8`.
+    pub selftest_ranges: Option<String>,
+    /// `--selftest-cycles N`: after the scripted run, open and close the editor N more times and judge the growth of handles and private memory.
+    pub selftest_cycles: u32,
+    /// `--selftest-shot`: also write a screenshot of the window next to the JSON (the PNG encoding costs one slow frame, so measurement runs omit it).
+    pub selftest_shot: bool,
 }
 
 fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
@@ -152,6 +166,15 @@ fn parse_args() -> Args {
         scroll_passes: num("--scroll-passes").map_or(4, |v| v as usize),
         no_audio: argv.iter().any(|a| a == "--no-audio"),
         ui_review: get("--ui-review").map(PathBuf::from),
+        editor_selftest: get("--editor-selftest").map(PathBuf::from),
+        selftest_ranges: get("--selftest-ranges"),
+        selftest_cycles: num("--selftest-cycles").map_or(0, |v| v as u32),
+        selftest_shot: argv.iter().any(|a| a == "--selftest-shot"),
+        ffmpeg_dir: get("--ffmpeg-dir").map(PathBuf::from).or_else(|| {
+            std::env::var_os("MF_FFMPEG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        }),
         window: get("--window-size")
             .and_then(|v| {
                 let (w, h) = v.split_once('x')?;

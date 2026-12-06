@@ -36,3 +36,19 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0021](0021-clip-identity-fp2.md) | Tożsamość klipu v2 (`fp2`), egzemplarz a treść (D-062; uzupełnia 0018) | **Rekomendowana** (Task 011, do przeglądu) |
 | [0022](0022-second-decoder-backend-hevc-plan.md) | Drugi backend dekodowania (HEVC): plan Phase 03-B (D-063) | **Proponowany** — wymaga zgody właściciela |
 | [0023](0023-ffmpeg-backend-in-shared-player-model.md) | Backend FFmpeg (HEVC, D3D11VA) w modelu odtwarzacza, w procesie (D-064; uzupełnia 0022) | **Rekomendowany** (Task 012, do przeglądu) |
+| [0024](0024-exact-rational-timeline.md) | Dokładny wymierny model czasu i indeks pakietów; rozstrzyga L-71 (D-067) | **Rekomendowany** (Task 013, do przeglądu) |
+| [0025](0025-multi-range-edit-model.md) | Model edycji wielu zakresów: niedestrukcyjny, półotwarte rozłączne zakresy, historia, ścieżki audio (D-068) | **Rekomendowany** (Task 013, do przeglądu) |
+| [0026](0026-fast-and-exact-save-modes.md) | Tryby zapisu: szybki (stream copy, zrealizowany) i dokładny (odroczony do 04-B) (D-069) | **Rekomendowany** (Task 013, do przeglądu) |
+| [0027](0027-output-file-safety.md) | Bezpieczeństwo pliku wyjściowego: plik tymczasowy, weryfikacja, publikacja bez nadpisania, anulowanie, awaria (D-070) | **Rekomendowany** (Task 013, do przeglądu) |
+| [0028](0028-ffmpeg-in-window-and-remux.md) | FFmpeg w oknie (tryb eksperymentalny), remux i utwardzenie FFI; rozliczenie odchylenia od 0022 (D-071) | **Rekomendowany** (Task 013, do przeglądu) |
+| [0029](0029-local-publication-check.md) | Lokalna kontrola warunków publikacji PUB-R01 (D-073) | **Rekomendowany** (Task 014, do przeglądu) |
+| [0030](0030-exact-save-and-encoder-choice.md) | Zapis dokładny (do klatki) i wybór enkodera: NVENC domyślny, Media Foundation opcjonalny (D-075; rozwija 0026) | **Rekomendowany** (Task 014, do przeglądu) |
+| [0031](0031-helper-process-isolation.md) | Proces pomocniczy dla zapisu dokładnego (Job Object), badanie izolacji skanu/remuxu/odtwarzacza (D-076) | **Rekomendowany** (Task 014, do przeglądu) |
+| [0032](0032-crash-recovery-registry.md) | Rejestr zapisów w toku i odzyskiwanie po awarii; częściowy sukces wielu klipów (D-077; rozstrzyga L-81) | **Rekomendowany** (Task 014, do przeglądu) |
+| [0033](0033-smart-rendering-plan.md) | Inteligentne renderowanie — wyłącznie plan (D-078) | **Proponowany** — nie zaimplementowany |
+| [0034](0034-ffi-loading-hardening.md) | Utwardzenie ładowania FFmpeg i walidacja ABI (D-079; domyka L-82) | **Rekomendowany** (Task 014, do przeglądu) |
+| [0035](0035-export-model-and-size-control.md) | Model eksportu i kontrola rozmiaru pliku: trzy obietnice jakości, limit w bajtach, pomiar i ≤ 3 próby (D-080) | **Rekomendowany** (Task 015, do przeglądu) |
+| [0036](0036-capability-table-with-evidence.md) | Tabela możliwości z dowodem i wybór kodera (D-081) | **Rekomendowany** (Task 015, do przeglądu) |
+| [0037](0037-media-helper-process-for-scan-and-remux.md) | Proces pomocniczy mediów: skan źródła i zapis szybki poza procesem okna (D-082; zmienia D-076) | **Rekomendowany** (Task 015, do przeglądu) |
+| [0038](0038-resource-guard-res01.md) | Strażnik zasobów RES-01 dla kosztownych operacji (D-083) | **Rekomendowany** (Task 015, do przeglądu) |
+| [0039](0039-game-discovery-and-source-selection-plan.md) | Wykrywanie gier, wybór źródła, profile i widoki biblioteki — wyłącznie plan (D-084) | **Proponowany** — nie zaimplementowany |

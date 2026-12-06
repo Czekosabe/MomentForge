@@ -10,6 +10,9 @@
 //! * Everything is bounded: one packet, one decoded frame per call, the player's frame channel (3 frames) and the extra decoder surfaces below.
 
 pub mod ffi;
+mod loadcheck;
+pub mod mux;
+pub mod sha256;
 
 use std::ffi::{CString, c_int};
 use std::path::{Path, PathBuf};
@@ -83,6 +86,9 @@ pub struct AudioProbe {
     pub name: Option<String>,
     /// Language tag, if any (not "und").
     pub language: Option<String>,
+    /// Presentation time of the first packet of the track (100 ns, container timeline): the explicit start offset of the track. `None` = not
+    /// found within the first packets (never replaced by 0).
+    pub start: Option<i64>,
 }
 
 /// Everything the player needs to know about a clip before opening decoders.
@@ -105,6 +111,12 @@ pub struct Ffmpeg {
     hw: HwMode,
 }
 
+/// Options of every input opened by this crate: local files only, MP4/MOV and Matroska/WebM only.
+pub(crate) const OPEN_OPTIONS: &[(&str, &str)] = &[
+    ("protocol_whitelist", "file"),
+    ("format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"),
+];
+
 /// An opened demuxer. Used by one thread at a time.
 #[derive(Debug)]
 struct Fmt {
@@ -119,15 +131,29 @@ impl Fmt {
     fn open(api: &Arc<Api>, path: &str) -> Result<Self, String> {
         let c = CString::new(path).map_err(|_| "path contains NUL".to_string())?;
         let mut p: Ptr = std::ptr::null_mut();
-        // SAFETY: valid out-pointer, NUL-terminated UTF-8 path, no format/options; on failure FFmpeg frees everything and leaves `p` null.
+        // Input protocols and containers are restricted: a local file in MP4/MOV or Matroska/WebM only. Without this a playlist or a crafted file could
+        // make FFmpeg open network or other protocols (input-protocol hardening, Task 013).
+        let mut opts: Ptr = std::ptr::null_mut();
+        for (k, v) in OPEN_OPTIONS {
+            let (k, v) = (
+                CString::new(*k).unwrap_or_default(),
+                CString::new(*v).unwrap_or_default(),
+            );
+            // SAFETY: `opts` is a valid out-pointer to a (possibly null) dictionary; key and value are NUL-terminated and copied by FFmpeg (flags 0).
+            let r = unsafe { (api.av_dict_set)(&mut opts, k.as_ptr(), v.as_ptr(), 0) };
+            if r < 0 {
+                // SAFETY: `opts` is null or a dictionary created above.
+                unsafe { (api.av_dict_free)(&mut opts) };
+                return Err(format!("av_dict_set: {}", api.err(r)));
+            }
+        }
+        // SAFETY: valid out-pointer, NUL-terminated UTF-8 path, no forced format; `opts` is a valid dictionary: avformat_open_input consumes the entries it
+        // knows and leaves the rest, which are freed below; on failure FFmpeg frees the context and leaves `p` null.
         let r = unsafe {
-            (api.avformat_open_input)(
-                &mut p,
-                c.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
+            (api.avformat_open_input)(&mut p, c.as_ptr(), std::ptr::null_mut(), &mut opts)
         };
+        // SAFETY: `opts` is null or the dictionary with the entries FFmpeg did not use.
+        unsafe { (api.av_dict_free)(&mut opts) };
         if r < 0 {
             return Err(format!("avformat_open_input: {}", api.err(r)));
         }
@@ -443,6 +469,7 @@ fn probe_streams(api: &Arc<Api>, fmt: &Fmt) -> ClipProbe {
                 rate: rate.max(0) as u32,
                 name,
                 language,
+                start: None,
             });
         }
     }
@@ -454,11 +481,58 @@ fn probe_streams(api: &Arc<Api>, fmt: &Fmt) -> ClipProbe {
     }
 }
 
+/// Packets read at most while looking for the first packet of every audio track (a track that starts late in an interleaved file still shows up
+/// within the first seconds).
+const START_SCAN_PACKETS: usize = 4096;
+
+/// Reads the first packet of every audio track (bounded) to learn where each track starts on the container timeline.
+fn fill_audio_starts(api: &Arc<Api>, fmt: &Fmt, probe: &mut ClipProbe) {
+    if probe.audio.is_empty() {
+        return;
+    }
+    let Ok(pkt) = Pkt::new(api) else { return };
+    for _ in 0..START_SCAN_PACKETS {
+        if probe.audio.iter().all(|a| a.start.is_some()) {
+            break;
+        }
+        // SAFETY: live context and an empty reusable packet.
+        let r = unsafe { (api.av_read_frame)(fmt.p, pkt.p) };
+        if r < 0 {
+            break;
+        }
+        // SAFETY: packet just filled by av_read_frame; plain field reads at verified offsets.
+        let (si, pts, dts) = unsafe {
+            (
+                rd::<c_int>(pkt.p.cast(), off::PKT_STREAM_INDEX),
+                rd::<i64>(pkt.p.cast(), off::PKT_PTS),
+                rd::<i64>(pkt.p.cast(), off::PKT_DTS),
+            )
+        };
+        // SAFETY: releases the packet's data.
+        unsafe { (api.av_packet_unref)(pkt.p) };
+        if let Some(a) = probe
+            .audio
+            .iter_mut()
+            .find(|a| a.stream == si && a.start.is_none())
+        {
+            let ts = if pts != NOPTS { pts } else { dts };
+            if ts != NOPTS {
+                // SAFETY: `stream(si)` is valid for a stream index the probe reported.
+                let tb: [i32; 2] =
+                    unsafe { rd(fmt.stream(si as usize).cast(), off::STREAM_TIME_BASE) };
+                a.start = Some(to_hns(ts, tb[0], tb[1]));
+            }
+        }
+    }
+}
+
 /// Process-wide cache of the loaded libraries, per folder. MEASURED (Task 012): loading and unloading the four FFmpeg DLLs leaks about 34 kernel handles per
 /// load/unload cycle even when nothing is decoded (the libraries' own initialisation, not this crate), so the libraries are loaded ONCE per folder and
 /// stay loaded for the life of the process: the cost is bounded (one load) instead of growing with every clip opened. A failed load is not cached.
 fn cached_api(dir: &Path) -> Result<Arc<Api>, String> {
     static CACHE: Mutex<Vec<(PathBuf, Arc<Api>)>> = Mutex::new(Vec::new());
+    // the key is the canonical folder, so two spellings of one folder share one load
+    let dir = &ffi::canonical_dll_dir(dir)?;
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -482,7 +556,9 @@ impl Ffmpeg {
     /// Reads the facts of a clip (demuxer only; nothing is decoded).
     pub fn probe(&self, path: &str) -> Result<ClipProbe, String> {
         let fmt = Fmt::open(&self.api, path)?;
-        Ok(probe_streams(&self.api, &fmt))
+        let mut p = probe_streams(&self.api, &fmt);
+        fill_audio_starts(&self.api, &fmt, &mut p);
+        Ok(p)
     }
 
     /// Opens the video decoder (hardware when the policy allows) on the application's device.

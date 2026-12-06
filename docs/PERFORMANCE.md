@@ -346,3 +346,44 @@ Pełne tabele, model kosztu (stały koszt na workera), odrzucone warianty (wspó
 * **Rzeczywiste klipy GG (5):** czas pierwszej klatki dokładnego seeku ≤ 831 ms w czterech klipach; w klipie z długim GOP 1080p60 1049 / 989 ms (próg 1000 ms; przebiegi 1 i 2).
 * **HEVC, dekodowanie sprzętowe (jedno urządzenie):** silnik „Video Codec 0” procesu max 28,4 % (1080p60) / 56,4 % (4K30); zero klatek w pamięci systemowej; pamięć prywatna stabilna; 0 uchwytów na cykl otwórz/graj/zamknij; czas otwarcia 256–267 ms. Czas procesora ≈ 1 % rdzenia — **orientacyjnie** (gruby krok pomiaru, L-67).
 * **Znalezisko:** ładowanie/zwalnianie DLL FFmpeg przecieka ≈ 34 uchwytów na cykl (L-69) — biblioteki ładowane raz na proces.
+
+## 11. Wyniki Task 013 (Phase 04-A; przebiegi na zamrożonych binariach, release; szczegóły w [raport fazy](phases/PHASE_04_A_MULTI_RANGE_EDITOR.md))
+
+Jedna maszyna, materiał syntetyczny, plik w pamięci podręcznej systemu (zimny dysk: NOT RUN, L-83). Przebieg oficjalny r2 (manifest `task013-official-r2`): **RUN FAIL** z powodu jednego kryterium cykli (poniżej); r1 (bez cykli): PASS.
+
+* **Skan pakietów:** 9000 pakietów (5 min) 77 ms; 300–1800 pakietów 5–16 ms; ładowanie FFmpeg ≈ 440–450 ms (SHA-256 DLL); proces mediana 471–559 ms.
+* **Okno, edytor:** otwarcie 599–618 ms (klip 30 s) / 751–759 ms (5 min); dokładny seek 7–8 ms; klatka UI p95 8,1–8,3 ms, maks. 9,2–10,4 ms (r1 z zapisem zrzutu ekranu: maks. 65–70 ms — jedna wolna klatka z kodowania PNG, zrzut usunięty z pomiaru); working set szczytowy 361–380 MiB, CPU 0,9–1,4 s na samotest.
+* **Zapis szybki w oknie (UI nie blokuje się):** 35–42 ms (30 s), 416–451 ms (5 min, 121 s wyniku); maks. klatka UI w trakcie zapisu 7,2–8,5 ms.
+* **Podgląd połączony:** 0 próbek w odrzuconej luce; p95 A/V ≤ 2,4 ms.
+* **HEVC w oknie:** otwarcie 793 ms (8-bit), 819 ms (Main10); working set 329–330 MiB.
+* **Zapis (19 scenariuszy): 19 PASS**; SHA-256 11 oryginałów bez zmian.
+* **Cykle otwarcia/zamknięcia edytora (8):** uchwyty +0,0/cykl; pamięć prywatna H.264 **+36,3 MiB (FAIL, kryterium ≤ 20 MiB)**, HEVC −5,2 MiB; diagnostyka 30 cykli (nieoficjalna): 626–644 MiB bez trendu liniowego (L-86).
+* **Nie mierzono:** zimny dysk, nagrania > 5 min, interakcja myszą, zapis dokładny.
+
+## 12. Wyniki Task 014 (Phase 04-B; zamrożone binaria generacji task014-g1/g2-large; szczegóły w [PHASE_04_B](phases/PHASE_04_B_ACCURATE_SAVE_RELIABILITY.md))
+
+Pomiary własne, jeden komputer, materiał syntetyczny; liczby poniżej to wyniki przebiegów oficjalnych, nie obietnice wydajności.
+
+* **ENC-01 (120 s, 720p30):** `h264_nvenc` 10,7 s (11,2× czasu rzeczywistego), 80,7 MiB, PSNR 52,5 dB, SSIM 0,9989, sprzęt wykazany; `h264_mf` 10,6 s, 72,8 MiB, PSNR 49,6 dB, SSIM 0,9981, sprzęt niewykazany.
+* **EDIT-14R (okno, 30 cykli):** H.264: uchwyty +0,1/cykl, pamięć prywatna +17,9 MiB (limit 20); HEVC (FFmpeg): −0,0/cykl, −1,9 MiB; szczytowy working set okna 409 / 350 MiB.
+* **EDIT-25 (źródło 1080p 4,76 GiB):** dokładny zapis 20 s ze środka 6,8 s (×2,9 czasu rzeczywistego), szczytowy working set procesu narzędzia 32 MiB; zapis szybki 2×60 s: 5,2 s, 39 MiB; szczytowy working set 32–39 MiB przy źródle 4,76 GiB (porównania z małym źródłem nie mierzono, więc zależności od rozmiaru nie wnioskujemy).
+* **Dokładny zapis, małe klipy (720p):** ≈ 2 s dla 1…10 s materiału (stały koszt uruchomienia procesu, weryfikacji przypięć i odczytu zwrotnego dominuje); 5 min → 2 min (EDIT-16a) 11 s (×10,8).
+* Budżet pomiarów aktywnych: ≈ 49 min wg szacunku z logów (zgoda ≤ 60 min).
+
+## Task 015 — pomiary eksportu (generacja `task015-g3`, materiał syntetyczny, NVENC H.264, LGPL FFmpeg n8.1.3)
+
+Pomiar, nie obietnica; jedna maszyna, jedna scena na przypadek, brak powtórzeń statystycznych (jeden przebieg oficjalny na grupę w g3 plus g2). Surowe wyniki: `perf-results/task015/official-g3-*.json` (poza Git).
+
+| Przypadek | Wynik |
+|---|---|
+| Cały film 720p30 30 s, jakość | 17,56 MB, 5,75 s |
+| 1080p60 60 s (scena zaszumiona), limit 25 MB | 23 408 040 B (93,6 %), 1 próba, ok. 21 s |
+| to samo, limit 25 MiB | 23 408 099 B (89,3 % limitu), 1 próba |
+| to samo, limit 12 MB | brak pliku; koder zostaje przy ok. 14,7 MB (L-93) |
+| film 720p30 90 s, 25 MB | 23 748 858 B (95 %), 1 próba, ok. 11 s |
+| film 720p30 90 s, 10 MB | brak pliku; ok. 10,5 MB po 3 próbach (L-93) |
+| EXP-14 zasoby (1080p60 60 s, 25 MB) | 22,6 s; okno 19,4 MiB; proces kodujący szczyt 833 MiB, CPU 32,5 s, odczyt 1152 MiB, zapis 22 MiB; GPU Video Encode: 11 niezerowych próbek z 58 |
+| Skan przez pomocnika vs w procesie (mediana) | 529 vs 13,5 ms (30 s); 621 vs 74,5 ms (300 s); 1980 vs 1402 ms (duży plik) |
+| Szybki zapis przez pomocnika vs w procesie | 1,5 s vs 0,5 s, bajty identyczne |
+
+Wnioski ograniczone: narzut procesu pomocniczego to głównie start i ładowanie bibliotek (rzędu 0,5 s); wykorzystanie limitu 89–95 % wynika z ostrożnej rezerwy modelu i może być poprawione dopiero po kalibracji na więcej scen. Brak pomiarów na realnych nagraniach z gier.

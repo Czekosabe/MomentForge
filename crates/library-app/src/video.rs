@@ -16,7 +16,7 @@ use playback_poc::clock::HNS_PER_S;
 use playback_poc::media::Gpu;
 use playback_poc::player::Event;
 use player::{Binding, EngineState, TrackStatus};
-use player_mf::{OpenOptions, OutputChoice, Session};
+use player_mf::{Backend, OpenOptions, OutputChoice, Session};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -33,9 +33,17 @@ pub enum Cmd {
         max_out: (u32, u32),
         /// Tag.
         tag: u64,
+        /// Explicitly chosen experimental FFmpeg build (folder with the pinned DLLs). `None` = the Media Foundation path (H.264 only). There is no
+        /// fallback in either direction: a failing backend is reported as an error.
+        ffmpeg: Option<std::path::PathBuf>,
+        /// Audio start offsets (100 ns, by track order) known from the editor's container scan; the Media Foundation path does not report them.
+        audio_offsets: Vec<Option<i64>>,
     },
     /// Start or resume playing (from the beginning after the end).
     Play,
+    /// Replaces the preview plan: spans `(start, end)` in 100 ns (half-open, chronological, disjoint) that the player plays one after another,
+    /// skipping everything between them without playing it. An empty plan = play the original as it is.
+    SetPlan(Vec<(i64, i64)>),
     /// Pause.
     Pause,
     /// Stop: pause and return to the start.
@@ -146,6 +154,10 @@ pub struct Info {
     pub av_skew_p95_ms: f64,
     /// Threads that had to be detached when the previous clip was closed (a blocked native call).
     pub detached_on_close: u32,
+    /// Which decoder backend the open clip uses ("Media Foundation" / "FFmpeg (eksperymentalny)"); empty when nothing is open.
+    pub backend: String,
+    /// Jumps over rejected parts made by the selection preview since the clip was opened.
+    pub plan_jumps: u64,
 }
 
 /// Shared state.
@@ -297,29 +309,90 @@ struct State {
     master: (f32, bool),
     last_refresh: Instant,
     audible: bool,
+    /// Selection preview: spans (100 ns, half-open, chronological) played one after another; empty = the original.
+    plan: Vec<(i64, i64)>,
+    /// Time of the last jump (the position needs a moment to follow a seek; no second jump meanwhile).
+    jump_at: Option<Instant>,
+    jumps: u64,
+}
+
+/// What the selection preview does at position `pos` (100 ns). Same rule as `edit_core::edl::Document::preview_step`, on plain numbers because it
+/// runs on the player thread every few milliseconds: inside a span keep playing; between spans continue at the next span's start (the rejected
+/// part is never played); after the last span finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStep {
+    /// Keep playing (also: no plan).
+    Stay,
+    /// Seek to this position.
+    Jump(i64),
+    /// Nothing selected remains.
+    Finish,
+}
+
+/// See [`PlanStep`].
+#[must_use]
+pub fn plan_step(plan: &[(i64, i64)], pos: i64) -> PlanStep {
+    if plan.is_empty() || plan.iter().any(|&(s, e)| s <= pos && pos < e) {
+        return PlanStep::Stay;
+    }
+    match plan.iter().find(|&&(s, _)| s > pos) {
+        Some(&(s, _)) => PlanStep::Jump(s),
+        None => PlanStep::Finish,
+    }
+}
+
+/// What to open (the fields of [`Cmd::Open`], borrowed).
+struct Target<'a> {
+    path: &'a str,
+    max_out: (u32, u32),
+    tag: u64,
+    ffmpeg: Option<&'a Path>,
+    audio_offsets: &'a [Option<i64>],
 }
 
 fn open_session(
     gpu: &Gpu,
     shared: &Shared,
     st: &State,
-    path: &str,
-    max_out: (u32, u32),
-    tag: u64,
+    target: &Target<'_>,
 ) -> Result<Live, String> {
+    let Target {
+        path,
+        max_out,
+        tag,
+        ffmpeg,
+        audio_offsets,
+    } = *target;
     let t0 = Instant::now();
     // the gate: pure-std probe (hostile-input safe, bounded, time-limited) before the backend
     let meta = probe_file(Path::new(path), &ProbeLimits::default(), None)
         .map_err(|e| format!("plik nie przeszedł kontroli kontenera: {e}"))?;
     let video = meta.video.as_ref().ok_or("brak ścieżki wideo")?;
-    if let Some(msg) = unsupported_reason(Some(&video.codec), false) {
+    // H.264 only on the Media Foundation path; the experimental FFmpeg backend was chosen explicitly by the caller (no silent fallback)
+    if ffmpeg.is_none()
+        && let Some(msg) = unsupported_reason(Some(&video.codec), false)
+    {
         return Err(msg);
     }
     let src = (video.width.unwrap_or(1920), video.height.unwrap_or(1080));
     let out = fit(src, max_out);
     let duration_hint =
         i64::try_from(meta.duration_ms.unwrap_or(0)).unwrap_or(0) * (HNS_PER_S / 1000);
+    let backend = match ffmpeg {
+        Some(dir) => Backend::Ffmpeg(player_ffmpeg::FfmpegOptions {
+            dir: dir.to_path_buf(),
+            // a software decode would produce frames the GPU presenter cannot show: it is an explicit error, not a silent slow path
+            hw: player_ffmpeg::HwMode::Required,
+        }),
+        None => Backend::MediaFoundation,
+    };
+    let backend_name = if ffmpeg.is_some() {
+        "FFmpeg (eksperymentalny)"
+    } else {
+        "Media Foundation"
+    };
     let opts = OpenOptions {
+        backend,
         video_out: Some(out),
         rgba: true,
         output: if st.audible {
@@ -330,7 +403,10 @@ fn open_session(
         duration_hint,
         ..OpenOptions::default()
     };
-    let session = Session::open(path, gpu, opts)?;
+    let mut session = Session::open(path, gpu, opts)?;
+    if !audio_offsets.is_empty() {
+        session.set_audio_start_offsets(audio_offsets, false);
+    }
     session.set_master_gain(st.master.0);
     session.set_master_muted(st.master.1);
     set_info(shared, |i| {
@@ -341,6 +417,7 @@ fn open_session(
             open_ms: t0.elapsed().as_secs_f64() * 1e3,
             master_gain: st.master.0,
             master_muted: st.master.1,
+            backend: backend_name.to_string(),
             ..Info::default()
         };
     });
@@ -369,7 +446,7 @@ fn track_ui(session: &Session) -> Vec<TrackUi> {
 }
 
 /// Publishes position, transport state and the track list (cheap; called at most ~10 times a second and after commands).
-fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu) {
+fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu, jumps: u64) {
     let snap = live.session.snapshot();
     let tracks = track_ui(&live.session);
     crate::sample_vram(gpu);
@@ -395,6 +472,7 @@ fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu) {
                 })
             });
         i.av_skew_p95_ms = snap.av_skew.p95_abs_ms;
+        i.plan_jumps = jumps;
     });
 }
 
@@ -417,12 +495,36 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
             close_live(st, shared, gpu);
             return true;
         }
-        Cmd::Open { path, max_out, tag } => {
+        Cmd::Open {
+            path,
+            max_out,
+            tag,
+            ffmpeg,
+            audio_offsets,
+        } => {
             close_live(st, shared, gpu);
             set_info(shared, |i| *i = Info::default());
-            match open_session(gpu, shared, st, &path, max_out, tag) {
-                Ok(l) => {
-                    refresh_info(shared, &l, gpu);
+            st.plan.clear();
+            st.jump_at = None;
+            st.jumps = 0;
+            match open_session(
+                gpu,
+                shared,
+                st,
+                &Target {
+                    path: &path,
+                    max_out,
+                    tag,
+                    ffmpeg: ffmpeg.as_deref(),
+                    audio_offsets: &audio_offsets,
+                },
+            ) {
+                Ok(mut l) => {
+                    if ffmpeg.is_some() {
+                        // the FFmpeg source delivers no picture until it is asked to: show the first frame like the Media Foundation path does
+                        l.session.seek(0, true);
+                    }
+                    refresh_info(shared, &l, gpu, 0);
                     st.sess = Some(l);
                 }
                 Err(e) => set_info(shared, |i| i.error = Some(e)),
@@ -433,20 +535,24 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
             if let Some(l) = st.sess.as_mut() {
                 l.session.play();
                 st.playing = true;
-                refresh_info(shared, l, gpu);
+                refresh_info(shared, l, gpu, st.jumps);
             }
+        }
+        Cmd::SetPlan(plan) => {
+            st.plan = plan;
+            st.jump_at = None;
         }
         Cmd::Pause => {
             if let Some(l) = st.sess.as_mut() {
                 l.session.pause();
-                refresh_info(shared, l, gpu);
+                refresh_info(shared, l, gpu, st.jumps);
             }
             st.playing = false;
         }
         Cmd::Stop => {
             if let Some(l) = st.sess.as_mut() {
                 l.session.stop();
-                refresh_info(shared, l, gpu);
+                refresh_info(shared, l, gpu, st.jumps);
             }
             st.playing = false;
         }
@@ -454,14 +560,14 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
             if let Some(l) = st.sess.as_mut() {
                 l.session.seek(t, true);
                 l.tag = tag;
-                refresh_info(shared, l, gpu);
+                refresh_info(shared, l, gpu, st.jumps);
             }
         }
         Cmd::SetTrack { index, gain, muted } => {
             if let Some(l) = st.sess.as_mut() {
                 l.session.set_track_gain(index, gain);
                 l.session.set_track_muted(index, muted);
-                refresh_info(shared, l, gpu);
+                refresh_info(shared, l, gpu, st.jumps);
             }
         }
         Cmd::SetMaster { gain, muted } => {
@@ -469,7 +575,7 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
             if let Some(l) = st.sess.as_mut() {
                 l.session.set_master_gain(gain);
                 l.session.set_master_muted(muted);
-                refresh_info(shared, l, gpu);
+                refresh_info(shared, l, gpu, st.jumps);
             }
         }
         Cmd::Close => {
@@ -497,6 +603,9 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
         master: (1.0, false),
         last_refresh: Instant::now(),
         audible,
+        plan: Vec::new(),
+        jump_at: None,
+        jumps: 0,
     };
     loop {
         loop {
@@ -523,7 +632,7 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
                     if let Some(l) = st.sess.as_mut() {
                         // the engine may report a failing device or a track problem while paused
                         let _ = l.session.pump(Duration::from_millis(1), false);
-                        refresh_info(shared, l, &gpu);
+                        refresh_info(shared, l, &gpu, st.jumps);
                         ctx.request_repaint();
                     }
                 }
@@ -533,6 +642,29 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
         }
         let Some(l) = st.sess.as_mut() else { continue };
         let playing = l.session.is_playing();
+        // selection preview: leave the rejected parts without playing them (checked every few milliseconds on this thread, not once per UI frame)
+        if playing
+            && !st.plan.is_empty()
+            && st
+                .jump_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            match plan_step(&st.plan, l.session.position()) {
+                PlanStep::Stay => {}
+                PlanStep::Jump(to) => {
+                    l.session.seek(to, true);
+                    st.jump_at = Some(Instant::now());
+                    st.jumps += 1;
+                }
+                PlanStep::Finish => {
+                    l.session.pause();
+                    st.playing = false;
+                    refresh_info(shared, l, &gpu, st.jumps);
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
+        }
         match l
             .session
             .pump(Duration::from_millis(if playing { 4 } else { 15 }), playing)
@@ -574,7 +706,7 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
             && st.last_refresh.elapsed() >= Duration::from_millis(100)
         {
             st.last_refresh = Instant::now();
-            refresh_info(shared, l, &gpu);
+            refresh_info(shared, l, &gpu, st.jumps);
             let ended = l.session.snapshot().ended;
             if ended {
                 st.playing = false;
@@ -586,7 +718,25 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, unsupported_reason};
+    use super::{PlanStep, fit, plan_step, unsupported_reason};
+
+    #[test]
+    fn selection_preview_skips_rejected_parts_and_finishes_after_the_last_span() {
+        let plan = [(10, 20), (30, 40)];
+        assert_eq!(plan_step(&[], 5), PlanStep::Stay, "no plan = the original");
+        assert_eq!(plan_step(&plan, 0), PlanStep::Jump(10));
+        assert_eq!(plan_step(&plan, 10), PlanStep::Stay);
+        assert_eq!(plan_step(&plan, 19), PlanStep::Stay);
+        assert_eq!(
+            plan_step(&plan, 20),
+            PlanStep::Jump(30),
+            "the end is exclusive: the rejected part starts here"
+        );
+        assert_eq!(plan_step(&plan, 25), PlanStep::Jump(30));
+        assert_eq!(plan_step(&plan, 39), PlanStep::Stay);
+        assert_eq!(plan_step(&plan, 40), PlanStep::Finish);
+        assert_eq!(plan_step(&plan, 1000), PlanStep::Finish);
+    }
 
     #[test]
     fn preview_fit_keeps_aspect_even_sizes_and_never_upscales() {

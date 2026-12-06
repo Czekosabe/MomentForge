@@ -20,6 +20,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('quick', 'full', 'measure')][string]$Mode = 'quick',
+    # passed to check-docs.ps1 -CommitDelta (DOC-07): 1 only when the gate runs on the tree of a commit that is about to be made (ADR 0046)
+    [ValidateRange(0, 1)][int]$CommitDelta = 0,
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [string[]]$Skip = @(),
     [string[]]$Only = @(),
@@ -38,9 +40,24 @@ $Root = (Resolve-Path -LiteralPath $Root).Path
 Set-Location $Root
 . (Join-Path $Root 'scripts/env.ps1') 3>$null
 
+# ---- RES-01 resource precheck (Task 015, scripts/resource-guard.ps1): an expensive gate does not even start on a machine
+# without enough free memory/commit/disk. Skipped only when the caller is itself the guard (MF_RESOURCE_GUARDED=1), which
+# already checked the same criteria. Never retried automatically; nothing is killed here.
+if ($env:MF_RESOURCE_GUARDED -ne '1') {
+    $resClass = if ($Mode -eq 'quick') { 'Light' } else { 'Heavy' }
+    $resArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'resource-guard.ps1'), '-Action', 'Check', '-Class', $resClass, '-Name', "quality-$Mode")
+    if ($env:MF_RES_MIN_AVAIL_MB) { $resArgs += @('-MinAvailMB', $env:MF_RES_MIN_AVAIL_MB) }   # test hook (G8 in test-resource-guard.ps1); visible in the guard log
+    $resOut = & pwsh @resArgs
+    if ($LASTEXITCODE -ne 0) { Write-Output "[Q-21] BLOCKED 0s resource precheck - $($resOut -join ' ')"; Write-Output 'SUMMARY: PASS=0 FAIL=0 BLOCKED=1 NOT RUN=0 N/A=0 (no check was started)'; exit 2 }
+    Write-Output "[Q-21] PASS 0s resource precheck - $($resOut -join ' ')"
+}
+if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '4' }   # process-scoped limit on compile parallelism (no global Cargo configuration change)
+
 $ExpectedLogoSha256 = 'DCB6871FD047B600180B9C8E6C1EB1653DE5053C96BB46BD1A74BBBC99B3DBD9'
 $LogoRel = 'assets/branding/Logo MomentForge.png'
 $results = [System.Collections.Generic.List[object]]::new()
+# Task 014: repository content hash at the START of the run (evidence is valid only if the tree is unchanged at the end)
+$mfHashStart = if (Test-Path -LiteralPath (Join-Path $Root '.git')) { & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-publication.ps1') -Action ContentHash -Root $Root } else { '' }
 
 function Add-Check {
     param([string]$Id, [string]$Name, [bool]$InMode, [bool]$Required, [scriptblock]$Body, [string]$Cmd = '')
@@ -87,7 +104,7 @@ Add-Check 'Q-00' 'toolchain present and matches rust-toolchain.toml' $true $true
 
 # ---- Q-01 docs gate (current) -------------------------------------------------------------------------------------
 Add-Check 'Q-01' 'documentation gate (current rules)' $codeModes $true {
-    $o = & pwsh -NoProfile -File (Join-Path $Root 'scripts/check-docs.ps1') -Root $Root -Mode Current 2>&1 | Out-String
+    $o = & pwsh -NoProfile -File (Join-Path $Root 'scripts/check-docs.ps1') -Root $Root -Mode Current -CommitDelta $CommitDelta 2>&1 | Out-String
     $c = $LASTEXITCODE
     $line = ($o -split "`r?`n" | Where-Object { $_ -match 'OVERALL|FAIL|NOT RUN|BLOCKED' } | Select-Object -First 3) -join ' | '
     switch ($c) { 0 { @{ Status = 'PASS'; Detail = 'check-docs.ps1 -Mode Current exit 0' } } 1 { @{ Status = 'FAIL'; Detail = $line } } default { @{ Status = 'BLOCKED'; Detail = "exit $c : $line" } } }
@@ -311,6 +328,16 @@ $bad = @($results | Where-Object { $_.Status -in 'BLOCKED', 'NOT RUN' -and $_.Re
 $adv = @($results | Where-Object { $_.Status -in 'BLOCKED', 'NOT RUN' -and -not $_.Required }).Count
 Write-Host ("SUMMARY: PASS={0} FAIL={1} BLOCKED={2} NOT RUN={3} N/A={4} | required-not-satisfied={5} advisory-not-satisfied={6}" -f (& $count 'PASS'), $fail, (& $count 'BLOCKED'), (& $count 'NOT RUN'), (& $count 'N/A'), $bad, $adv)
 if ($Json) { $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Json -Encoding utf8 }
+# Task 014 (PUB-R01): evidence of THIS run bound to the content of the repository (read by scripts/check-publication.ps1)
+$mfEvidenceCode = if ($fail -gt 0) { 1 } elseif (@($results | Where-Object { $_.Status -ne 'N/A' }).Count -eq 0) { 2 } elseif ($bad -gt 0) { 2 } else { 0 }
+if (Test-Path -LiteralPath (Join-Path $Root '.git')) {
+    $mfHashEnd = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-publication.ps1') -Action ContentHash -Root $Root
+    $mfEvidenceDir = Join-Path $Root 'perf-results'
+    New-Item -ItemType Directory -Path $mfEvidenceDir -Force | Out-Null
+    $mfEvidenceName = "last-quality-$Mode$(if ($Strict) { '-strict' }).json"
+    [pscustomobject]@{ mode = $Mode; strict = $Strict.IsPresent; finished = (Get-Date).ToString('o'); exit_code = $mfEvidenceCode; pass = (& $count 'PASS'); fail = $fail; blocked = (& $count 'BLOCKED'); not_run = (& $count 'NOT RUN'); na = (& $count 'N/A'); content_hash_start = $mfHashStart; content_hash_end = $mfHashEnd } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $mfEvidenceDir $mfEvidenceName) -Encoding utf8
+}
 $executed = @($results | Where-Object { $_.Status -ne 'N/A' }).Count
 if ($fail -gt 0) { exit 1 }
 if ($executed -eq 0) { Write-Host 'NO CHECK WAS EXECUTED (unknown ids in -Only?) - this is NOT a pass.'; exit 2 }
