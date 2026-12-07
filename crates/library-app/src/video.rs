@@ -38,6 +38,8 @@ pub enum Cmd {
         ffmpeg: Option<std::path::PathBuf>,
         /// Audio start offsets (100 ns, by track order) known from the editor's container scan; the Media Foundation path does not report them.
         audio_offsets: Vec<Option<i64>>,
+        /// The editor proved from the packet index that every key frame is a clean start: exact seeks skip the preroll (Task 020).
+        closed_gop: bool,
     },
     /// Start or resume playing (from the beginning after the end).
     Play,
@@ -50,6 +52,14 @@ pub enum Cmd {
     Stop,
     /// Seek to `t` (100 ns units, exact frame); clamped to the verified range of the clip. `tag` is echoed in the frame that results.
     Seek {
+        /// Target.
+        t: i64,
+        /// Tag.
+        tag: u64,
+    },
+    /// FAST preview seek while the user drags (Task 020, L-142): shows the nearest random-access frame at or before `t` instead of decoding every
+    /// frame up to `t`. The frame can be earlier than `t` (see [`SeekInfo::deviation_ms`]); an exact [`Cmd::Seek`] must follow when the drag ends.
+    SeekPreview {
         /// Target.
         t: i64,
         /// Tag.
@@ -158,6 +168,23 @@ pub struct Info {
     pub backend: String,
     /// Jumps over rejected parts made by the selection preview since the clip was opened.
     pub plan_jumps: u64,
+    /// Result of the newest finished seek (what the decoder really delivered), for diagnostics and the benchmark (Task 020).
+    pub last_seek: Option<SeekInfo>,
+}
+
+/// What the newest seek delivered (a copy of the player's `SeekReport` in seconds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeekInfo {
+    /// Requested time (s).
+    pub target_s: f64,
+    /// Time of the delivered frame (s); `None` when no frame was delivered.
+    pub pts_s: Option<f64>,
+    /// Frames decoded after the access point and dropped before the delivered one.
+    pub skipped: u32,
+    /// Decode-thread time from the request to the delivery (ms); the UI-side latency adds the audio sync, the hand-over and the upload.
+    pub decode_ms: f64,
+    /// `true` for a [`Cmd::SeekPreview`] (nearest access point), `false` for an exact seek.
+    pub preview: bool,
 }
 
 /// Shared state.
@@ -300,6 +327,8 @@ fn set_info(shared: &Shared, f: impl FnOnce(&mut Info)) {
 struct Live {
     session: Session,
     tag: u64,
+    /// A seek was issued and its report has not been published yet (`true` = the seek was a preview).
+    seek_wait: Option<bool>,
 }
 
 struct State {
@@ -363,6 +392,7 @@ struct Target<'a> {
     tag: u64,
     ffmpeg: Option<&'a Path>,
     audio_offsets: &'a [Option<i64>],
+    closed_gop: bool,
 }
 
 fn open_session(
@@ -377,6 +407,7 @@ fn open_session(
         tag,
         ffmpeg,
         audio_offsets,
+        closed_gop,
     } = *target;
     let t0 = Instant::now();
     // the gate: pure-std probe (hostile-input safe, bounded, time-limited) before the backend
@@ -422,6 +453,10 @@ fn open_session(
     if !audio_offsets.is_empty() {
         session.set_audio_start_offsets(audio_offsets, false);
     }
+    // only ever ADDS a proof (the editor's index); it must not overwrite the one `Session::open` derived from the container
+    if closed_gop {
+        session.set_closed_gop(true);
+    }
     session.set_master_gain(st.master.0);
     session.set_master_muted(st.master.1);
     set_info(shared, |i| {
@@ -436,7 +471,11 @@ fn open_session(
             ..Info::default()
         };
     });
-    Ok(Live { session, tag })
+    Ok(Live {
+        session,
+        tag,
+        seek_wait: None,
+    })
 }
 
 fn track_ui(session: &Session) -> Vec<TrackUi> {
@@ -516,6 +555,7 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
             tag,
             ffmpeg,
             audio_offsets,
+            closed_gop,
         } => {
             close_live(st, shared, gpu);
             set_info(shared, |i| *i = Info::default());
@@ -532,6 +572,7 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
                     tag,
                     ffmpeg: ffmpeg.as_deref(),
                     audio_offsets: &audio_offsets,
+                    closed_gop,
                 },
             ) {
                 Ok(mut l) => {
@@ -580,6 +621,15 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
             if let Some(l) = st.sess.as_mut() {
                 l.session.seek(t, true);
                 l.tag = tag;
+                l.seek_wait = Some(false);
+                refresh_info(shared, l, gpu, st.jumps);
+            }
+        }
+        Cmd::SeekPreview { t, tag } => {
+            if let Some(l) = st.sess.as_mut() {
+                l.session.seek(t, false);
+                l.tag = tag;
+                l.seek_wait = Some(true);
                 refresh_info(shared, l, gpu, st.jumps);
             }
         }
@@ -607,6 +657,25 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
     false
 }
 
+/// Collapses ADJACENT seek commands to the newest one (Task 020, L-142): while the user drags, requests arrive faster than the decoder answers, and a
+/// seek that is immediately superseded must not even be started (it would reposition the audio engine and the decoder for nothing). Seeks separated
+/// by any other command are kept, so the order of effects (for example "seek, play") never changes.
+fn coalesce_seeks(cmds: Vec<Cmd>) -> Vec<Cmd> {
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        let is_seek = matches!(c, Cmd::Seek { .. } | Cmd::SeekPreview { .. });
+        if is_seek
+            && out
+                .last()
+                .is_some_and(|l| matches!(l, Cmd::Seek { .. } | Cmd::SeekPreview { .. }))
+        {
+            out.pop();
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) {
     let gpu = match Gpu::new(None) {
         Ok(g) => g,
@@ -628,16 +697,25 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
         jumps: 0,
     };
     loop {
+        let mut queued = Vec::new();
+        let mut gone = false;
         loop {
             match rx.try_recv() {
-                Ok(c) => {
-                    if handle(c, &gpu, shared, ctx, &mut st) {
-                        return;
-                    }
-                }
+                Ok(c) => queued.push(c),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => {
+                    gone = true;
+                    break;
+                }
             }
+        }
+        for c in coalesce_seeks(queued) {
+            if handle(c, &gpu, shared, ctx, &mut st) {
+                return;
+            }
+        }
+        if gone {
+            return;
         }
         let busy = st.sess.as_ref().is_some_and(|l| l.session.wants_pump());
         if !busy {
@@ -691,6 +769,20 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
         {
             Ok(Event::Presented { ts, .. }) => {
                 let _ = ts;
+                if let Some(preview) = l.seek_wait
+                    && let Some(rep) = l.session.seek_report()
+                {
+                    l.seek_wait = None;
+                    set_info(shared, |i| {
+                        i.last_seek = Some(SeekInfo {
+                            target_s: rep.target as f64 / HNS_PER_S as f64,
+                            pts_s: rep.frame_pts.map(|p| p as f64 / HNS_PER_S as f64),
+                            skipped: rep.frames_skipped,
+                            decode_ms: rep.elapsed_ms,
+                            preview,
+                        });
+                    });
+                }
                 match l.session.read_back(&mut st.buf) {
                     Ok((w, h)) => {
                         let frame = FrameOut {
@@ -738,7 +830,48 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::{PlanStep, fit, plan_step, play_restart, unsupported_reason};
+    use super::{Cmd, PlanStep, coalesce_seeks, fit, plan_step, play_restart, unsupported_reason};
+
+    fn kinds(v: &[Cmd]) -> String {
+        v.iter()
+            .map(|c| match c {
+                Cmd::Seek { t, .. } => format!("S{t}"),
+                Cmd::SeekPreview { t, .. } => format!("P{t}"),
+                Cmd::Play => "play".into(),
+                Cmd::Pause => "pause".into(),
+                _ => "?".into(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// L-142 (Task 020): adjacent seeks collapse to the newest one; seeks separated by another command keep their order.
+    #[test]
+    fn adjacent_seeks_collapse_and_order_is_kept() {
+        let s = |t| Cmd::Seek { t, tag: 0 };
+        let p = |t| Cmd::SeekPreview { t, tag: 0 };
+        assert_eq!(kinds(&coalesce_seeks(vec![p(1), p(2), p(3)])), "P3");
+        assert_eq!(
+            kinds(&coalesce_seeks(vec![p(1), p(2), s(3)])),
+            "S3",
+            "the exact seek after the drag wins"
+        );
+        assert_eq!(
+            kinds(&coalesce_seeks(vec![s(1), p(2)])),
+            "P2",
+            "the NEWEST request wins even when it is a preview"
+        );
+        assert_eq!(
+            kinds(&coalesce_seeks(vec![s(1), Cmd::Play, s(2)])),
+            "S1,play,S2",
+            "a command between two seeks keeps both"
+        );
+        assert_eq!(
+            kinds(&coalesce_seeks(vec![Cmd::Pause, p(1), p(2), Cmd::Play])),
+            "pause,P2,play"
+        );
+        assert_eq!(kinds(&coalesce_seeks(Vec::new())), "");
+    }
 
     /// L-137 (Task 018 S6c): Play at the end restarts; a plain resume never rewinds.
     #[test]

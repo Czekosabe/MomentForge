@@ -49,6 +49,9 @@ pub struct Ctl {
     /// Report of the newest seek (`None` until its first frame, or its end, has been delivered).
     report: Mutex<Option<SeekReport>>,
     stop: AtomicBool,
+    /// The caller PROVED that every key frame of the stream is a clean start (no leading pictures, i.e. a closed GOP in effect; Task 020, L-142): the
+    /// exact-seek preroll is then not needed. Unknown (the default) keeps the preroll, which PLY-03R showed to be needed for open-GOP streams.
+    closed_gop: AtomicBool,
     /// Exact seeks that had to step back because the backend landed after the target.
     pub seek_retries: AtomicU64,
     /// Seeks abandoned by the decode thread because a newer request arrived.
@@ -182,6 +185,8 @@ fn video_thread(
     // next key frame when the stream has a start offset), which would silently skip frames that exist. `back` is the current step back (100 ns);
     // `check_first` tells that the next frame is the first one after a (re)positioning.
     let preroll = exact_preroll_hns();
+    // `MF_SEEK_PREROLL_MS` set = an experiment: the value is used as it is, whatever the caller proved about the stream
+    let preroll_forced = std::env::var_os("MF_SEEK_PREROLL_MS").is_some();
     let (mut seek_target, mut seek_mode_now, mut back, mut check_first, mut retries) =
         (0i64, SeekMode::Fast, 0i64, false, 0u32);
     'outer: loop {
@@ -196,7 +201,12 @@ fn video_thread(
             let mode = mode_from(ctl.mode.load(Ordering::SeqCst));
             seek_target = target;
             seek_mode_now = mode;
-            back = if mode.is_exact() { preroll } else { 0 };
+            back = if !mode.is_exact() || (ctl.closed_gop.load(Ordering::SeqCst) && !preroll_forced)
+            {
+                0
+            } else {
+                preroll
+            };
             retries = 0;
             let point = (target - back).max(0);
             check_first = mode.is_exact() && point > 0;
@@ -502,6 +512,12 @@ impl VideoPlayer {
                 SeekMode::Fast
             },
         );
+    }
+
+    /// Declares that EVERY key frame of the stream was proven to be a clean start (no leading pictures; closed GOP in effect). Exact seeks then skip
+    /// the preroll step back (Task 020, L-142). Never call it on a guess: PLY-03R showed damaged pictures on open-GOP streams without the preroll.
+    pub fn set_closed_gop(&self, closed: bool) {
+        self.ctl.closed_gop.store(closed, Ordering::SeqCst);
     }
 
     /// Requests a seek with explicit semantics (see `player::seek`).

@@ -87,6 +87,9 @@ pub struct TrackMeta {
     pub average_fps: Option<f64>,
     /// Constant or variable frame rate.
     pub timing: Timing,
+    /// MP4 video only: `Some(true)` when the track has NO composition-offset table (`ctts`), i.e. decode order = presentation order, so no picture can
+    /// be decoded after a key frame and shown before it (no leading pictures; Task 020, seek preroll). `None` = not known (Matroska, other tracks).
+    pub no_reordering: Option<bool>,
 }
 
 /// All tracks of a file.
@@ -98,6 +101,13 @@ pub struct ContainerInfo {
     pub tracks: Vec<TrackMeta>,
     /// Movie duration in seconds, if known.
     pub duration_s: Option<f64>,
+}
+
+/// True when a sample table (`stbl` payload) PROVES that decode order is presentation order (no leading pictures): it lists samples (`stsz` with a non-zero
+/// count) and has no composition-offset box. A fragmented file has an empty sample table in its `moov` (offsets live in `trun`), so it proves nothing.
+fn no_reordering_of(stbl: &[u8]) -> bool {
+    let has_samples = find(stbl, b"stsz").is_some_and(|z| z.len() >= 12 && be32(&z[8..]) > 0);
+    has_samples && find(stbl, b"ctts").is_none()
 }
 
 fn be32(b: &[u8]) -> u32 {
@@ -226,6 +236,7 @@ fn parse_moov(moov: &[u8]) -> ContainerInfo {
             nominal_fps: None,
             average_fps: None,
             timing: Timing::NotVideo,
+            no_reordering: None,
         };
         if let Some(tkhd) = find(trak, b"tkhd")
             && tkhd.len() >= 24
@@ -309,6 +320,9 @@ fn parse_moov(moov: &[u8]) -> ContainerInfo {
                     t.timing = tm;
                     t.nominal_fps = nom;
                     t.average_fps = avg;
+                }
+                if t.kind == TrackKind::Video {
+                    t.no_reordering = Some(no_reordering_of(stbl));
                 }
             }
         }
@@ -543,6 +557,7 @@ fn parse_track_entry(
         nominal_fps: None,
         average_fps: None,
         timing: Timing::NotVideo,
+        no_reordering: None,
     };
     let mut bcp47 = None;
     while f.stream_position().map_err(|e| e.to_string())? < end {
@@ -993,6 +1008,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_table_without_composition_offsets_has_no_reordering() {
+        let mut stsz = vec![0u8; 12];
+        stsz[8..12].copy_from_slice(&5u32.to_be_bytes());
+        let mut plain = mk_box(b"stts", &[0u8; 8]);
+        plain.extend(mk_box(b"stsz", &stsz));
+        assert!(no_reordering_of(&plain));
+        // a sample table without samples (fragmented file: the real samples are in `moof`/`trun`) proves nothing
+        let mut empty = mk_box(b"stts", &[0u8; 8]);
+        empty.extend(mk_box(b"stsz", &[0u8; 12]));
+        assert!(
+            !no_reordering_of(&empty),
+            "an empty sample table (fragmented MP4) is not a proof"
+        );
+        assert!(
+            !no_reordering_of(&mk_box(b"stts", &[0u8; 8])),
+            "no sample sizes, no proof"
+        );
+        let mut with_ctts = plain.clone();
+        with_ctts.extend(mk_box(b"ctts", &[0u8; 8]));
+        assert!(
+            !no_reordering_of(&with_ctts),
+            "B-frame streams (ctts) keep the preroll"
+        );
+    }
+
+    #[test]
     fn mp4_ids_kinds_language_names_offsets_and_timing() {
         let mut mvhd = vec![0u8; 100];
         mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
@@ -1100,6 +1141,7 @@ mod tests {
                 nominal_fps: None,
                 average_fps: None,
                 timing: Timing::NotVideo,
+                no_reordering: None,
             })
             .collect();
         ContainerInfo {

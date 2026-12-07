@@ -1,5 +1,5 @@
 Derived from the official icon symbol "assets/branding/ikona momentforge.png" (unchanged) by scaling (bicubic, alpha kept, square) and container conversion only.
 Source SHA-256: 6C3D3FBF2EEB7FD6337CBFD931293F911D2E83C8072E6D86AD280939D530D19B
-Full logo (not a source of these files; verified unchanged): DCB6871FD047B600180B9C8E6C1EB1653DE5053C96BB46BD1A74BBBC99B3DBD9
+Full logo (verified unchanged): DCB6871FD047B600180B9C8E6C1EB1653DE5053C96BB46BD1A74BBBC99B3DBD9 - source ONLY of logo-about-384.rgba (raw RGBA 384x384, scaling only, for the About window); not a source of the icon files
 Sizes (px): 16, 24, 32, 48, 64, 128, 256  (ICO: PNG-compressed entries; window-icon-256.rgba: raw RGBA 256x256)
 Tool: scripts/make-branding-icons.ps1 (System.Drawing). No redesign, recolouring or cropping.

@@ -257,6 +257,8 @@ Zrealizowane lokalnie (do przeglądu): presety eksportu, tryby audio, kolejka, t
 - **Raporty generowane z danych strukturalnych:** tabele stanu/wyników z JSON do dokumentów, by zmniejszyć rozbieżności; kryterium: `check-docs` wykrywa różnicę wygenerowanej i zapisanej tabeli.
 - **Weryfikacja synchronizacji A/V wyniku przez korelację audio** (backlog, źródło: ffmpeg-skill); **HDR/kolor** (przed jakąkolwiek obsługą HDR: wymóg i test).
 - **Profil zapisu dokładnego „nie większy niż źródło”:** wymaga nowych kryteriów jakości (F1 pokazał, że obecne progi są niespełnialne przez profile oszczędne); L-138/D-114.
-- **Wolny seek na materiałach o wysokim bitrate (R04, L-142):** diagnoza GOP/dekodowania od klatki kluczowej.
+- **Seek na materiałach o długim GOP i wysokim bitrate (R04, L-142):** przyczyna ustalona w Task 020 (struktura GOP); dalszy zysk wymaga indeksu GOP w bibliotece (dowód „bez odstępu” także dla MP4 z B-ramkami) i/lub pamięci podręcznej klatek (odrzucona w zadaniu — wymaga osobnej decyzji).
+- **Smart rendering (eksperymentalny moduł Rust/CLI):** wzmocniony weryfikator (L-147), odmowy R1, lekka weryfikacja produktowa (skrzyżowania + próbki), obsługa HEVC jako źródła edycji, VFR, Main10/HDR, 4K i bardzo długich nagrań; nie obiecywać w UI/README do czasu zaliczenia.
+- **Inteligentne kolekcje w stylu „Obsidian Bases” (pomysł, bez kodu zewnętrznego):** zapisane zapytania nad metadanymi (gra, data, czas, rozmiar, ulubione, tagi) jako widoki tabela/siatka z własnymi kolumnami i sortowaniem; opierają się na istniejących zapisanych widokach (REQ-LIB-24…27).
 - **Lokalne `.claude/skills`** (media, wydajność, testy, UI/marka, publikacja): po zweryfikowaniu sposobu ładowania; reguły bezpieczeństwa pozostają w CLAUDE.md/AGENTS.md.
 

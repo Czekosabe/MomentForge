@@ -14,6 +14,7 @@
 
 #![deny(unsafe_code)]
 
+mod about;
 mod app;
 mod autosave;
 mod data_dirs;
@@ -96,6 +97,12 @@ pub struct Args {
     pub play_secs: f32,
     /// Seconds of the idle phase.
     pub idle_secs: f32,
+    /// Seek series benchmark (Task 020, SEEK-R02): targets in seconds, comma separated.
+    pub seek_targets: Option<String>,
+    /// `exact`, `preview` or `burst` (12 preview seeks back to back, then one exact seek).
+    pub seek_kind: String,
+    /// Repeats of the target list.
+    pub seek_reps: usize,
     /// Texture (memory) cache limit for thumbnails in MiB.
     pub thumb_mem_mib: usize,
     /// Disk cache limit for thumbnails in MiB.
@@ -184,6 +191,9 @@ fn parse_args() -> Args {
         scroll_secs: num("--scroll-secs").unwrap_or(8.0) as f32,
         play_secs: num("--play-secs").unwrap_or(8.0) as f32,
         idle_secs: num("--idle-secs").unwrap_or(10.0) as f32,
+        seek_targets: get("--seek-targets"),
+        seek_kind: get("--seek-kind").unwrap_or_else(|| "exact".into()),
+        seek_reps: num("--seek-reps").map_or(1, |v| v as usize),
         thumb_mem_mib: num("--thumb-mem-mib").map_or(32, |v| v as usize),
         thumb_disk_mib: num("--thumb-disk-mib").map_or(256, |v| v as u64),
         no_thumbs: argv.iter().any(|a| a == "--no-thumbs"),

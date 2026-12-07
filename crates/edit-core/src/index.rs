@@ -368,6 +368,13 @@ impl VideoIndex {
         &self.clean
     }
 
+    /// True when the stream has at least one key frame and EVERY key frame is a clean start (no leading pictures): a closed GOP in effect, so decoding may
+    /// begin at any key frame without a step back (Task 020, seek preroll).
+    #[must_use]
+    pub fn all_keys_clean(&self) -> bool {
+        !self.keys.is_empty() && self.keys.len() == self.clean.len()
+    }
+
     /// The last clean start at or before decode index `i`.
     #[must_use]
     pub fn clean_start_at_or_before(&self, i: usize) -> Option<usize> {
@@ -729,6 +736,24 @@ mod tests {
             v.suffix_min[k + 1] < v.pts(k),
             "leading B-frames are decoded after the key but shown before it"
         );
+    }
+
+    #[test]
+    fn all_keys_clean_is_true_only_for_closed_gops() {
+        let closed = ix(&StreamShape {
+            b_frames: 2,
+            gop: 30,
+            closed: true,
+            ..StreamShape::cfr(120)
+        });
+        assert!(closed.all_keys_clean());
+        let open = ix(&StreamShape {
+            b_frames: 2,
+            gop: 30,
+            closed: false,
+            ..StreamShape::cfr(120)
+        });
+        assert!(!open.all_keys_clean(), "an open GOP keeps the seek preroll");
     }
 
     #[test]

@@ -51,7 +51,42 @@ fn put_resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
     }
 }
 
+/// `<short commit>` (+`+zmiany lokalne` when the working tree differs from it) for the About window; never fails the build.
+fn build_id() -> String {
+    use std::process::Command;
+    let run = |args: &[&str]| -> Option<String> {
+        let o = Command::new("git").args(args).output().ok()?;
+        o.status
+            .success()
+            .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    match run(&["rev-parse", "--short=9", "HEAD"]) {
+        Some(h) if !h.is_empty() => {
+            let dirty = run(&["status", "--porcelain", "--untracked-files=no"])
+                .is_some_and(|s| !s.is_empty());
+            if dirty {
+                format!("{h}+zmiany lokalne")
+            } else {
+                h
+            }
+        }
+        _ => "brak informacji o wersji (Git niedostępny przy budowaniu)".to_string(),
+    }
+}
+
 fn main() {
+    println!("cargo:rustc-env=MF_BUILD_ID={}", build_id());
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/index");
+    // an edit of a tracked file changes neither HEAD nor the index: watch the source trees so that "zmiany lokalne" is never stale
+    for dir in [
+        "../../crates",
+        "../../poc",
+        "../../Cargo.toml",
+        "../../Cargo.lock",
+    ] {
+        println!("cargo:rerun-if-changed={dir}");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest.join("../../assets/branding/derived/MomentForge.ico");

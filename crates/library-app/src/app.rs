@@ -287,9 +287,30 @@ enum Step {
     RestoreView,
     Unsupported,
     Play,
+    /// Task 020 (SEEK-R02): a series of seeks on the first playable clip with the real window (see `--seek-targets`).
+    SeekSeries,
     OpenLoop(usize),
     ShutdownVideo,
     Idle(f32),
+}
+
+/// State of the seek-series benchmark (Task 020, SEEK-R02).
+#[derive(Debug, Default)]
+struct SeekSeries {
+    /// Targets in seconds, in the order of the run.
+    plan: Vec<f64>,
+    next: usize,
+    /// 0 waiting for the clip, 1 settling, 2 running.
+    phase: u8,
+    settle_at: f32,
+    gap_until: f32,
+    /// The seek in flight: its tag and when it was sent.
+    waiting: Option<(u64, Instant)>,
+    timeouts: u64,
+    rows: Vec<Json>,
+    lat: Vec<f64>,
+    dec: Vec<f64>,
+    dev: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -426,6 +447,14 @@ pub struct App {
     ui_tracks: Vec<(f32, bool)>,
     /// The seek bar is being dragged (it then shows the dragged position instead of the player's).
     seek_drag: bool,
+    /// The advanced filters row of the top bar is expanded (Task 020).
+    filters_open: bool,
+    /// The "O MomentForge" window.
+    about: crate::about::About,
+    /// State of the seek-series benchmark.
+    seek_series: SeekSeries,
+    /// Time of the last fast preview seek sent while the seek bar is dragged (Task 020: at most one every 120 ms).
+    seek_preview_at: Option<Instant>,
     /// Master volume (gain, muted); persists across clips.
     ui_master: (f32, bool),
     /// Phase 04-A: the multi-range editor (bottom panel) and the experimental FFmpeg playback switch.
@@ -601,6 +630,10 @@ impl App {
             review: Review::default(),
             ui_tracks: Vec::new(),
             seek_drag: false,
+            filters_open: false,
+            about: crate::about::About::default(),
+            seek_series: SeekSeries::default(),
+            seek_preview_at: None,
             ui_master: (1.0, false),
             editor: crate::editor_ui::EditorUi::new(
                 args.ffmpeg_dir.clone(),
@@ -948,6 +981,7 @@ impl App {
             tag: self.open_tag,
             ffmpeg: if use_ffmpeg { ffmpeg } else { None },
             audio_offsets: Vec::new(),
+            closed_gop: false,
         });
     }
 
@@ -1097,58 +1131,23 @@ impl App {
                 });
             changed |= ui.checkbox(&mut self.desc, "malejąco").changed();
             ui.separator();
-            let game_text = match &self.game_sel {
-                GameFilter::Any => "Wszystkie gry".to_string(),
-                GameFilter::NoGame => "Bez gry".to_string(),
-                GameFilter::Named(n) => clip_chars(n, 24),
-            };
-            egui::ComboBox::from_id_salt("game")
-                .selected_text(game_text)
-                .show_ui(ui, |ui| {
-                    changed |= ui
-                        .selectable_value(&mut self.game_sel, GameFilter::Any, "Wszystkie gry")
-                        .changed();
-                    for (g, n) in &self.games {
-                        let (val, text) = match g {
-                            Some(name) => {
-                                (GameFilter::Named(name.clone()), format!("{name} ({n})"))
-                            }
-                            None => (GameFilter::NoGame, format!("Bez gry ({n})")),
-                        };
-                        changed |= ui.selectable_value(&mut self.game_sel, val, text).changed();
-                    }
-                });
-            changed |= ui
-                .add(egui::Slider::new(&mut self.min_mib, 0..=2000).text("min MiB"))
-                .changed();
-            let presets = [
-                "Dowolna data",
-                "ostatnie 7 dni",
-                "ostatnie 30 dni",
-                "ostatni rok",
-            ];
-            let before = self.date_preset;
-            egui::ComboBox::from_id_salt("date")
-                .selected_text(presets[self.date_preset])
-                .show_ui(ui, |ui| {
-                    for (i, p) in presets.iter().enumerate() {
-                        ui.selectable_value(&mut self.date_preset, i, *p);
-                    }
-                });
-            if before != self.date_preset {
-                let days = [0i64, 7, 30, 365][self.date_preset];
-                self.date_from = (days > 0).then(|| library::paths::now_ms() - days * 86_400_000);
-                changed = true;
-            }
-            changed |= ui
-                .checkbox(&mut self.only_avail, "tylko dostępne")
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.views.fav_only, "tylko ulubione")
-                .changed();
-            ui.separator();
             ui.selectable_value(&mut self.list_mode, false, "Siatka");
             ui.selectable_value(&mut self.list_mode, true, "Lista");
+            ui.separator();
+            let active = self.filters_active();
+            let label = if active > 0 {
+                format!("Filtry ({active})")
+            } else {
+                "Filtry".to_string()
+            };
+            if ui
+                .selectable_label(self.filters_open || active > 0, label)
+                .on_hover_text("Gra, minimalny rozmiar, data, tylko dostępne, tylko ulubione")
+                .clicked()
+            {
+                self.filters_open = !self.filters_open;
+            }
+            ui.separator();
             if ui
                 .button("Odśwież")
                 .on_hover_text(
@@ -1184,7 +1183,73 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                     ui.small(format!("oczekuje na zakończenie zapisu: {}", st.pending));
                 }
             }
+            ui.separator();
+            if ui
+                .button("O programie")
+                .on_hover_text("Logo, wersja (build), repozytorium, licencje komponentów (F1)")
+                .clicked()
+            {
+                self.about.toggle();
+            }
         });
+        if self.filters_open {
+            ui.horizontal_wrapped(|ui| {
+                let game_text = match &self.game_sel {
+                    GameFilter::Any => "Wszystkie gry".to_string(),
+                    GameFilter::NoGame => "Bez gry".to_string(),
+                    GameFilter::Named(n) => clip_chars(n, 24),
+                };
+                egui::ComboBox::from_id_salt("game")
+                    .selected_text(game_text)
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(&mut self.game_sel, GameFilter::Any, "Wszystkie gry")
+                            .changed();
+                        for (g, n) in &self.games {
+                            let (val, text) = match g {
+                                Some(name) => {
+                                    (GameFilter::Named(name.clone()), format!("{name} ({n})"))
+                                }
+                                None => (GameFilter::NoGame, format!("Bez gry ({n})")),
+                            };
+                            changed |= ui.selectable_value(&mut self.game_sel, val, text).changed();
+                        }
+                    });
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.min_mib, 0..=2000).text("min MiB"))
+                    .changed();
+                let presets = [
+                    "Dowolna data",
+                    "ostatnie 7 dni",
+                    "ostatnie 30 dni",
+                    "ostatni rok",
+                ];
+                let before = self.date_preset;
+                egui::ComboBox::from_id_salt("date")
+                    .selected_text(presets[self.date_preset])
+                    .show_ui(ui, |ui| {
+                        for (i, p) in presets.iter().enumerate() {
+                            ui.selectable_value(&mut self.date_preset, i, *p);
+                        }
+                    });
+                if before != self.date_preset {
+                    let days = [0i64, 7, 30, 365][self.date_preset];
+                    self.date_from =
+                        (days > 0).then(|| library::paths::now_ms() - days * 86_400_000);
+                    changed = true;
+                }
+                changed |= ui
+                    .checkbox(&mut self.only_avail, "tylko dostępne")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.views.fav_only, "tylko ulubione")
+                    .changed();
+                if self.filters_active() > 0 && ui.button("Wyczyść filtry").clicked() {
+                    self.clear_filters();
+                    changed = true;
+                }
+            });
+        }
         if changed {
             self.apply_inputs();
         }
@@ -1214,6 +1279,25 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 ui.colored_label(crate::theme::ERROR, clip_chars(e, 100));
             }
         });
+    }
+
+    /// Number of advanced filters that differ from the defaults (the search text and the sort order are not counted: they are always visible).
+    fn filters_active(&self) -> usize {
+        usize::from(self.game_sel != GameFilter::Any)
+            + usize::from(self.min_mib > 0)
+            + usize::from(self.date_preset > 0)
+            + usize::from(self.only_avail)
+            + usize::from(self.views.fav_only)
+    }
+
+    /// Restores the advanced filters to their defaults (nothing is deleted; only the view changes).
+    fn clear_filters(&mut self) {
+        self.game_sel = GameFilter::Any;
+        self.min_mib = 0;
+        self.date_preset = 0;
+        self.date_from = None;
+        self.only_avail = false;
+        self.views.fav_only = false;
     }
 
     fn folder_panel(&mut self, ui: &mut egui::Ui) {
@@ -1344,15 +1428,34 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
             self.visible_with_data = 0;
             self.visible_wanting = 0;
             ui.add_space(40.0);
+            let mut clear = false;
             ui.vertical_centered(|ui| {
-                ui.heading("Brak klipów w tym widoku");
-                ui.label(format!("Widok: {}", self.views.describe(&self.folders)));
-                if !self.views.all && self.views.checked.is_empty() {
+                if self.folders.is_empty() {
+                    ui.heading("Biblioteka jest pusta");
+                    ui.label("Dodaj folder z nagraniami (panel „Foldery” po lewej, „Dodaj folder”). Pliki zostają tam, gdzie są — biblioteka tylko je indeksuje.");
+                } else if !self.search.trim().is_empty() || self.filters_active() > 0 {
+                    ui.heading("Brak wyników");
+                    if !self.search.trim().is_empty() {
+                        ui.label(format!("Nic nie pasuje do „{}”.", clip_chars(self.search.trim(), 40)));
+                    }
+                    ui.label("Filtry zawężają widok; nic nie zostało usunięte.");
+                    if ui.button("Wyczyść wyszukiwanie i filtry").clicked() {
+                        clear = true;
+                    }
+                } else if !self.views.all && self.views.checked.is_empty() {
+                    ui.heading("Brak zaznaczonego folderu");
                     ui.label("Zaznacz folder po lewej albo wybierz „Wszystkie foldery”.");
                 } else {
-                    ui.label("Zmień filtry lub folder; nic nie zostało usunięte.");
+                    ui.heading("Brak klipów w tym widoku");
+                    ui.label(format!("Widok: {}", self.views.describe(&self.folders)));
+                    ui.label("Zmień folder; nic nie zostało usunięte.");
                 }
             });
+            if clear {
+                self.search.clear();
+                self.clear_filters();
+                self.apply_inputs();
+            }
             return;
         }
         let (cols, item_w, item_h) = if self.list_mode {
@@ -1654,9 +1757,22 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
             if r.dragged() {
                 self.seek_drag = true;
                 self.seek_pos = pos;
+                // fast preview while dragging (nearest access point, throttled); the exact seek follows when the button is released
+                if self
+                    .seek_preview_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+                {
+                    self.seek_preview_at = Some(Instant::now());
+                    self.seek_tag += 1;
+                    self.video.send(VCmd::SeekPreview {
+                        t: (f64::from(pos) * info.duration_s * 1e7) as i64,
+                        tag: self.seek_tag,
+                    });
+                }
             }
             if r.drag_stopped() || (r.changed() && !r.dragged()) {
                 self.seek_drag = false;
+                self.seek_preview_at = None;
                 self.seek_tag += 1;
                 self.seek_t = Some((self.seek_tag, Instant::now()));
                 self.video.send(VCmd::Seek {
@@ -1993,6 +2109,17 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
             steps.push_back(Step::Idle(idle));
             steps.push_back(Step::Mem("idle_end"));
             self.bench.steps = steps;
+            return;
+        }
+        if kind == "seekseries" {
+            self.bench.steps = VecDeque::from([
+                Step::WaitFirstPage,
+                Step::Mem("seek_series_start"),
+                Step::SeekSeries,
+                Step::Mem("seek_series_end"),
+                Step::ShutdownVideo,
+                Step::Mem("after_player_gone"),
+            ]);
             return;
         }
         if kind != "full" {
@@ -2341,7 +2468,68 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                     next(&mut self.review, "05-small-window", msg);
                 }
             }
-            10 if waited > 1.0 => {
+            10 => {
+                // Task 020: the advanced filters expanded
+                self.filters_open = true;
+                self.min_mib = 1;
+                self.apply_inputs();
+                next(
+                    &mut self.review,
+                    "filters",
+                    "filters row expanded, minimum size 1 MiB".into(),
+                );
+            }
+            11 => {
+                if waited > 1.5 {
+                    let msg = format!(
+                        "active filters {}, clips in view {}",
+                        self.filters_active(),
+                        self.total
+                    );
+                    self.request_shot(ctx, &dir, "06-filters-open");
+                    next(&mut self.review, "06-filters-open", msg);
+                }
+            }
+            12 => {
+                self.search = "zzqqxx-no-such-clip".into();
+                self.apply_inputs();
+                next(
+                    &mut self.review,
+                    "search",
+                    "a text that matches nothing".into(),
+                );
+            }
+            13 => {
+                if waited > 1.5 {
+                    let msg = format!("clips in view {} (empty-result state expected)", self.total);
+                    self.request_shot(ctx, &dir, "07-no-results");
+                    next(&mut self.review, "07-no-results", msg);
+                }
+            }
+            14 => {
+                self.search.clear();
+                self.clear_filters();
+                self.filters_open = false;
+                self.apply_inputs();
+                self.about.toggle();
+                next(&mut self.review, "about", "About window opened".into());
+            }
+            15 => {
+                if waited > 1.0 {
+                    let msg = format!("build id '{}'", crate::about::BUILD_ID);
+                    self.request_shot(ctx, &dir, "08-about");
+                    next(&mut self.review, "08-about", msg);
+                }
+            }
+            16 => {
+                self.about.toggle();
+                next(
+                    &mut self.review,
+                    "about-close",
+                    "About window closed".into(),
+                );
+            }
+            17 if waited > 1.0 => {
                 let log = self.review.log.join("\n");
                 let _ = std::fs::write(dir.join("ui-review-log.txt"), log);
                 self.video.send(VCmd::Close);
@@ -2658,6 +2846,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 ]));
             }
             Step::Play => finished = self.bench_play(ctx, first, elapsed),
+            Step::SeekSeries => finished = self.bench_seek_series(ctx, first, elapsed),
             Step::OpenLoop(n) => finished = self.bench_open_loop(ctx, first, n),
             Step::ShutdownVideo => {
                 self.video.shutdown();
@@ -2907,6 +3096,181 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
         library::query::Reader::open(&path)
             .and_then(|r| r.page(&ClipQuery::default(), 0, 1000))
             .unwrap_or_default()
+    }
+
+    /// SEEK-R02 (Task 020): `--seek-targets t1,t2,...` (seconds) x `--seek-reps` on the first playable H.264 clip, in the real window. One seek at a time;
+    /// each waits for the frame of its tag to be uploaded by the UI (the latency recorded is request -> upload, NOT physical presentation). `--seek-kind`:
+    /// `exact` (the product's exact seek), `preview` (the fast drag preview), `burst` (12 preview seeks back to back, then one exact seek: the measured
+    /// latency is that of the final exact seek, and the frame must be the exact one - stale frames of the burst must never win).
+    fn bench_seek_series(
+        &mut self,
+        ctx: &egui::Context,
+        first: bool,
+        elapsed: f32,
+    ) -> Option<Json> {
+        ctx.request_repaint_after(Duration::from_millis(8));
+        if first {
+            let rows = self.bench_rows();
+            let cand = rows
+                .iter()
+                .find(|r| {
+                    r.state == ClipState::Available
+                        && r.video_codec.as_deref() == Some("h264")
+                        && r.meta_state == MetaState::Complete
+                        && std::path::Path::new(&r.path).is_file()
+                })
+                .cloned();
+            let Some(row) = cand else {
+                return Some(Json::obj([
+                    ("step", Json::str("seek_series")),
+                    ("status", Json::str("N/A: no playable H.264 clip")),
+                ]));
+            };
+            let targets: Vec<f64> = self
+                .args
+                .seek_targets
+                .clone()
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if targets.is_empty() {
+                return Some(Json::obj([
+                    ("step", Json::str("seek_series")),
+                    ("status", Json::str("FAIL: --seek-targets is empty")),
+                ]));
+            }
+            self.seek_series = SeekSeries::default();
+            for _ in 0..self.args.seek_reps.max(1) {
+                self.seek_series.plan.extend(targets.iter().copied());
+            }
+            self.select(&row);
+            self.open_selected();
+            self.bench.marks = vec![(row.file_name, 0.0)];
+            self.seek_lat.clear();
+        }
+        let info = self.video.info();
+        if let Some(e) = &info.error {
+            return Some(Json::obj([
+                ("step", Json::str("seek_series")),
+                ("status", Json::str(format!("FAIL: player error: {e}"))),
+            ]));
+        }
+        let kind = self.args.seek_kind.clone();
+        let ss = &mut self.seek_series;
+        if ss.phase == 0 {
+            // wait for the open + first frame, then settle for a moment
+            if info.open && self.open_t.is_none() && info.duration_s > 0.0 {
+                ss.phase = 1;
+                ss.settle_at = elapsed + 1.0;
+            } else if elapsed > 30.0 {
+                return Some(Json::obj([
+                    ("step", Json::str("seek_series")),
+                    (
+                        "status",
+                        Json::str("FAIL: the clip did not open within 30 s"),
+                    ),
+                ]));
+            }
+            return None;
+        }
+        if ss.phase == 1 {
+            if elapsed >= ss.settle_at {
+                ss.phase = 2;
+                self.video.send(VCmd::Pause);
+                self.rec_begin();
+            }
+            return None;
+        }
+        // phase 2: one seek at a time
+        let ss = &mut self.seek_series;
+        if let Some((tag, at)) = ss.waiting {
+            if self.seek_t.is_some_and(|(t, _)| t == tag) {
+                if at.elapsed() > Duration::from_secs(15) {
+                    ss.timeouts += 1;
+                    ss.waiting = None;
+                    self.seek_t = None;
+                }
+                return None;
+            }
+            // the frame of this tag was uploaded: record it (the latency is the one `seek_lat` took at the upload)
+            let lat = self.seek_lat.last().copied().unwrap_or(f64::NAN);
+            let target = ss.plan.get(ss.next).copied().unwrap_or(0.0);
+            let (pts, dev, dec, skipped) = match &info.last_seek {
+                Some(l) if (l.target_s - target).abs() < 0.2 => (
+                    l.pts_s,
+                    l.pts_s.map(|p| (p - target) * 1e3),
+                    l.decode_ms,
+                    l.skipped,
+                ),
+                _ => (None, None, f64::NAN, 0),
+            };
+            ss.rows.push(Json::obj([
+                ("target_s", Json::Num(target)),
+                ("kind", Json::str(kind.clone())),
+                ("ui_latency_ms", Json::Num(lat)),
+                ("decode_ms", Json::Num(dec)),
+                ("frames_skipped", Json::UInt(u64::from(skipped))),
+                ("delivered_pts_s", pts.map_or(Json::Null, Json::Num)),
+                ("deviation_ms", dev.map_or(Json::Null, Json::Num)),
+            ]));
+            ss.lat.push(lat);
+            ss.dec.push(dec);
+            if let Some(d) = dev {
+                ss.dev.push(d);
+            }
+            ss.waiting = None;
+            ss.next += 1;
+            ss.gap_until = elapsed + 0.15;
+            return None;
+        }
+        if elapsed < ss.gap_until {
+            return None;
+        }
+        let Some(&target) = ss.plan.get(ss.next) else {
+            // done
+            let rec = self.rec_end();
+            let ss = &self.seek_series;
+            return Some(Json::obj([
+                ("step", Json::str("seek_series")),
+                ("clip", Json::str(self.bench.marks[0].0.clone())),
+                ("kind", Json::str(kind)),
+                ("seeks", Json::UInt(ss.rows.len() as u64)),
+                ("timeouts", Json::UInt(ss.timeouts)),
+                ("ui_latency_ms", stats(&ss.lat)),
+                ("decode_ms", stats(&ss.dec)),
+                ("deviation_ms", stats(&ss.dev)),
+                ("ui_frames_during_series", rec),
+                ("rows", Json::Arr(ss.rows.clone())),
+                (
+                    "note",
+                    Json::str(
+                        "latency = request to the UI upload of the frame of that request (not physical presentation); decode_ms = decode-thread time from the request to the delivery",
+                    ),
+                ),
+            ]));
+        };
+        self.seek_tag += 1;
+        let tag = self.seek_tag;
+        self.seek_t = Some((tag, Instant::now()));
+        let t = (target * 1e7) as i64;
+        match kind.as_str() {
+            "preview" => self.video.send(VCmd::SeekPreview { t, tag }),
+            "burst" => {
+                for k in 0..12_i32 {
+                    let wob = (f64::from(k) - 6.0) * 0.37;
+                    self.video.send(VCmd::SeekPreview {
+                        t: ((target + wob).max(0.0) * 1e7) as i64,
+                        tag: tag.wrapping_add(10_000_000 + u64::try_from(k).unwrap_or(0)), // other tags: only the exact seek answers `tag`
+                    });
+                }
+                self.video.send(VCmd::Seek { t, tag });
+            }
+            _ => self.video.send(VCmd::Seek { t, tag }),
+        }
+        let ss = &mut self.seek_series;
+        ss.waiting = Some((tag, Instant::now()));
+        None
     }
 
     fn bench_play(&mut self, ctx: &egui::Context, first: bool, elapsed: f32) -> Option<Json> {
@@ -3252,6 +3616,10 @@ impl eframe::App for App {
         // 2. draw
         self.open_dialog(ui.ctx());
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::F1)) {
+            self.about.toggle();
+        }
+        self.about.show(ui.ctx());
         let left_r = egui::Panel::left("folders")
             .default_size(230.0)
             .show(ui, |ui| self.folder_panel(ui))

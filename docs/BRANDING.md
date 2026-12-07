@@ -82,3 +82,6 @@ Oba oryginały — `assets/branding/Logo MomentForge.png` (§1) i `assets/brandi
 
 Źródło prawdy: `crates/library-app/src/theme.rs` (stałe + testy kontrastu). Tło aplikacji `#1E1B19`, panele `#25211F`, karty `#2E2926`, pola `#171413`, widżety `#38322E` / `#463E39` / `#554A43`, obrys `#4A413C`, tekst `#EDEBE9`, tekst wtórny `#A9A29D`, **akcent `#FD941F`** (logo), wypełnienie zaznaczenia `#5A3A14`, sukces `#7BC87B`, ostrzeżenie `#F2E05A`, błąd `#F0705F`, informacja `#8CBEEB`, wskaźnik odtwarzania `#FF5A5A`, fala `#6EBE96`. Akcent oznacza zaznaczenie, fokus i główną akcję — nie jest używany do wszystkich elementów. Typografia: czcionka systemowa (bez dołączanych krojów), skala zbliżona do domyślnej egui (L-140). Kolory nie są kopiowane z żadnych zewnętrznych materiałów.
 
+## 8. Pochodna do okna „O MomentForge” (Task 020, REQ-UX-ABOUT-01)
+
+`assets/branding/derived/logo-about-384.rgba` — pełne oficjalne logo (`Logo MomentForge.png`) przeskalowane do 384×384 (surowe RGBA, alfa prosta; wyłącznie skalowanie z zachowaniem proporcji i kolorów), generowane przez `scripts/make-branding-icons.ps1`, opisane w `assets/branding/derived/SOURCE.txt`; osadzane w programie przez `include_bytes!` (bez dekodera obrazów). Oryginalne pliki w `assets/branding/` nie zostały zmienione (hasze w §1).

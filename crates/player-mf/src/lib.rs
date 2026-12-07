@@ -522,6 +522,17 @@ impl Session {
         } else {
             opts.duration_hint
         };
+        // Task 020 (L-142): an MP4 video track without composition offsets has no leading pictures, so an exact seek needs no preroll step back
+        if !opts_backend_is_ffmpeg
+            && let Ok(ci) = read_container(Path::new(path))
+            && ci
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Video)
+                .is_some_and(|t| t.no_reordering == Some(true))
+        {
+            video.set_closed_gop(true);
+        }
         let infos: Vec<TrackInfo> = audio.slots.iter().map(|s| s.info.clone()).collect();
         let playable = audio.slots.iter().any(|s| s.source.is_ok());
         let mut output_error = None;
@@ -613,6 +624,11 @@ impl Session {
                 })
                 .collect(),
         }
+    }
+
+    /// See `VideoPlayer::set_closed_gop`: the caller has PROVEN that every key frame is a clean start, so exact seeks need no preroll.
+    pub fn set_closed_gop(&self, closed: bool) {
+        self.video.set_closed_gop(closed);
     }
 
     /// Supplies the start offsets (100 ns, by track ordinal) of the audio tracks when the backend does not report them. Offsets that are already

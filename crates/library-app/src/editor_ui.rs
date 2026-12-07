@@ -369,6 +369,8 @@ struct Session {
     msg: Option<String>,
     cursor: Option<(Time, Instant)>,
     last_scrub: Instant,
+    /// The newest position of the pointer during a drag that sends FAST preview seeks (Task 020, L-142); the exact seek at the end of the drag goes there.
+    scrub_last: Option<Time>,
     /// Visible window of the timeline: (start seconds, span seconds).
     view: (f64, f64),
     /// Timeline thumbnails of this clip (Task 017-T, ADR 0049): one helper at a time, bounded caches; `None` without a configured FFmpeg folder.
@@ -724,6 +726,8 @@ impl Session {
                 ffmpeg.map(Path::to_path_buf)
             },
             audio_offsets: offsets,
+            // every key frame is a clean start (closed GOP in effect): proven from the packet index, not assumed
+            closed_gop: p.facts.video.all_keys_clean(),
         };
         let stem = clip
             .path
@@ -799,6 +803,7 @@ impl Session {
             msg: None,
             cursor: None,
             last_scrub: Instant::now(),
+            scrub_last: None,
             view: (first.as_secs_f64(), span),
             thumbs,
             thumb_cache: TileCache::new(CACHE_BUDGET_BYTES),
@@ -928,6 +933,22 @@ impl Session {
         };
         self.cursor = Some((t, Instant::now()));
         send(VCmd::Seek { t: hns(t), tag: 0 });
+    }
+
+    /// A FAST preview seek for dragging: the nearest random-access frame at or before `t` (cheap), never the exact frame. The exact seek is sent
+    /// when the drag ends (`finish_scrub`), so the final picture and position are always exact.
+    fn seek_preview(&mut self, t: Time, send: &mut dyn FnMut(VCmd)) {
+        let (lo, hi) = self.bounds();
+        let t = t.clamp(lo, hi);
+        self.cursor = Some((t, Instant::now()));
+        send(VCmd::SeekPreview { t: hns(t), tag: 0 });
+    }
+
+    /// Ends a drag that used preview seeks: one exact seek to the last pointer position (the displayed frame and the position become exact).
+    fn finish_scrub(&mut self, send: &mut dyn FnMut(VCmd)) {
+        if let Some(t) = self.scrub_last.take() {
+            self.seek(t, send);
+        }
     }
 
     fn step_frame(&mut self, info: &Info, dir: i32, send: &mut dyn FnMut(VCmd)) {
@@ -1113,7 +1134,7 @@ impl Session {
             Some(HeldChoice::Discard) => self.project.discard(&self.clip),
             None => {}
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Edytor zakresów");
             ui.add(
                 egui::Label::new(egui::RichText::new(self.clip.name.as_str()).strong()).truncate(),
@@ -1140,15 +1161,16 @@ impl Session {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.colored_label(
-                    GREY,
-                    "Skróty: Spacja odtwarzanie · ←/→ klatka · Shift+←/→ 1 s · A dodaj zakres (5 s) · I/O początek/koniec · Delete usuń zakres · Ctrl+Z/Y · Home pełny widok · kółko myszy: powiększenie",
-                );
-                self.ranges_table(ui, info, send);
-                ui.separator();
-                self.tracks_panel(ui);
-                ui.separator();
-                self.save_panel(ui, &ctx);
+                egui::CollapsingHeader::new("Skróty klawiszowe")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.colored_label(GREY, "Skróty: Spacja odtwarzanie · ←/→ klatka · Shift+←/→ 1 s · A dodaj zakres (5 s) · I/O początek/koniec · Delete usuń zakres · Ctrl+Z/Y · Home pełny widok · kółko myszy: powiększenie");
+                    });
+                section(ui, "Zakresy i długość wyniku", |ui| {
+                    self.ranges_table(ui, info, send);
+                });
+                section(ui, "Dźwięk: podgląd i wynik", |ui| self.tracks_panel(ui));
+                section(ui, "Zapis i eksport", |ui| self.save_panel(ui, &ctx));
             });
         self.dialogs(&ctx);
         if info.playing || self.save.is_some() {
@@ -1468,6 +1490,10 @@ impl Session {
             ui.input(|i| i.pointer.press_origin()),
             resp.interact_pointer_pos(),
         );
+        // L-144 (1): a remembered press must not outlive the button, otherwise a later drag without its own press event would start at an old click
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.press_pos = None;
+        }
         let (v0, vspan) = self.view;
         let x_of = |t: f64| rect.min.x + ((t - v0) / vspan) as f32 * rect.width();
         let t_of = |x: f32| v0 + f64::from((x - rect.min.x) / rect.width().max(1.0)) * vspan;
@@ -1628,9 +1654,10 @@ impl Session {
                 );
             }
             // fast preview while dragging: the playhead follows at most every 120 ms; the exact seek comes when the button is released
+            self.scrub_last = Some(cur);
             if info.open && self.last_scrub.elapsed() > Duration::from_millis(120) {
                 self.last_scrub = Instant::now();
-                self.seek(cur, send);
+                self.seek_preview(cur, send);
             }
         } else if let (Some((id, g)), Some(p)) = (self.drag, resp.interact_pointer_pos()) {
             let t = self.snap(from_secs_f64(t_of(p.x)));
@@ -1645,9 +1672,10 @@ impl Session {
             self.msg = r
                 .err()
                 .map(|e| format!("Nie można: {}", edit_error_text(&e)));
+            self.scrub_last = Some(t);
             if info.open && self.last_scrub.elapsed() > Duration::from_millis(120) {
                 self.last_scrub = Instant::now();
-                self.seek(t, send);
+                self.seek_preview(t, send);
             }
         } else if self.drag.is_none()
             && self.new_drag.is_none()
@@ -1665,10 +1693,18 @@ impl Session {
                     .find(|e| e.range.contains(t))
                     .map(|e| e.id);
             }
-            if resp.clicked() || self.last_scrub.elapsed() > Duration::from_millis(80) {
+            let t = self.snap(t);
+            if resp.clicked() {
+                // a click is a single, exact request
                 self.last_scrub = Instant::now();
-                let t = self.snap(t);
+                self.scrub_last = None;
                 self.seek(t, send);
+            } else {
+                self.scrub_last = Some(t);
+                if self.last_scrub.elapsed() > Duration::from_millis(80) {
+                    self.last_scrub = Instant::now();
+                    self.seek_preview(t, send);
+                }
             }
         }
         if resp.drag_stopped()
@@ -1680,12 +1716,16 @@ impl Session {
                         self.selected = Some(id);
                         self.result = None;
                     }
+                    self.scrub_last = None;
                     self.seek(e, send); // exact seek at the commit
                 }
                 None => {
                     self.msg = Some("Za krótkie przeciągnięcie — zakres nie został dodany.".into())
                 }
             }
+        }
+        if resp.drag_stopped() {
+            self.finish_scrub(send); // the preview seeks of the drag end in ONE exact seek (no exact seek is owed after a commit that already seeked)
         }
         if resp.drag_stopped() && self.drag.take().is_some() {
             self.ed.end_gesture(true);
@@ -2919,6 +2959,20 @@ impl Session {
             _ => {}
         }
     }
+}
+
+/// One titled block of the editor below the timeline: a heading, a thin rule and the content, so the long scroll is split into clear sections (Task 020, E2).
+fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(title)
+            .strong()
+            .size(15.0)
+            .color(crate::theme::ACCENT),
+    );
+    ui.separator();
+    body(ui);
+    ui.add_space(4.0);
 }
 
 fn join_or_none(v: &[String]) -> String {
