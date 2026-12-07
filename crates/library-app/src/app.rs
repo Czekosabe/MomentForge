@@ -1,11 +1,12 @@
 //! The library window: state, drawing, paging of query results, thumbnails and the built-in scripted benchmark (Phase 02-A).
 
+use crate::org_ui::{Act, OrgSettings, OrgUi, Preset, Source};
 use crate::thumbgen::MfThumbGenerator;
 use crate::video::{self, Cmd as VCmd, Video};
 use crate::views_ui::ViewsUi;
 use crate::{Args, MAIN_START, VRAM_DEDICATED, VRAM_SHARED};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
-use library::query::{ClipQuery, ClipRow, GameFilter, SortKey};
+use library::query::{ClipQuery, ClipRow, GameFilter, GroupBy, RuleFilter, SortKey};
 use library::service::{Cmd, LibraryService, QueryRequest, QueryResponse, QueryService, Wakeup};
 use library::thumbs::{ThumbCache, ThumbConfig, ThumbService, ThumbWant, thumb_key};
 use library::views::ViewSpec;
@@ -26,6 +27,8 @@ const MAX_PAGES: usize = 24;
 const CARD_W: f32 = 184.0;
 const CARD_H: f32 = 156.0;
 const ROW_H: f32 = 70.0;
+/// Height of a group header in the grouped list.
+const GROUP_H: f32 = 30.0;
 const TILE: (u32, u32) = (library::thumbs::THUMB_W, library::thumbs::THUMB_H);
 /// Bytes of one thumbnail as an RGBA texture.
 const TILE_BYTES: usize = (library::thumbs::THUMB_W * library::thumbs::THUMB_H * 4) as usize;
@@ -417,6 +420,12 @@ pub struct App {
     date_from: Option<i64>,
     /// Folder selection, tree and saved views (Task 017).
     pub(crate) views: ViewsUi,
+    /// Tags, notes, collections, smart collections, grouping and bulk actions (Task 023).
+    pub(crate) org: OrgUi,
+    /// A count for the rule editor is being computed.
+    org_count_pending: bool,
+    /// Time of the last look into the screenshot request folder (`--shot-dir`).
+    shot_poll: Option<Instant>,
     only_avail: bool,
     list_mode: bool,
     add_path: String,
@@ -608,6 +617,14 @@ impl App {
             date_preset: 0,
             date_from: None,
             views,
+            org: OrgUi::new(
+                std::fs::read_to_string(args.dirs.root.join("org-settings.txt"))
+                    .map(|t| OrgSettings::parse(&t))
+                    .unwrap_or_default(),
+                crate::winshell::local_utc_offset_min(),
+            ),
+            org_count_pending: false,
+            shot_poll: None,
             only_avail: false,
             list_mode: false,
             add_path: String::new(),
@@ -723,10 +740,60 @@ impl App {
             pages: vec![(anchor * PAGE, PAGE), ((anchor + 1) * PAGE, PAGE)],
             want_count: true,
             want_facets: facets,
+            want_groups: self.query.group_by.is_some(),
+            ..QueryRequest::default()
+        });
+        if facets {
+            self.request_aux(true);
+        }
+    }
+
+    /// Asks the query thread for the side lists (tags, collections) and for the tags and note of the selected clip. These answers do not
+    /// depend on the list generation, so a newer list question never discards them.
+    fn request_aux(&mut self, lists: bool) {
+        let sel = self
+            .selected
+            .as_ref()
+            .filter(|r| !r.identity.is_empty())
+            .map(|r| r.identity.clone());
+        if !lists && sel.is_none() {
+            return;
+        }
+        self.q.submit(QueryRequest {
+            aux: true,
+            query: Arc::new(ClipQuery::default()),
+            want_org: lists,
+            tags_of: sel.iter().cloned().collect(),
+            note_of: sel,
+            ..QueryRequest::default()
         });
     }
 
+    /// The rule filter the current organisation state stands for (relative dates are resolved NOW; a rule that cannot be read or points to a
+    /// deleted tag or collection shows nothing and says why: it is never ignored).
+    fn org_rule_filter(&self) -> RuleFilter {
+        if let Some(e) = &self.org.rule_error {
+            return RuleFilter::Invalid(e.clone());
+        }
+        if self.org.refs_pending() {
+            // the tag/collection lists have not arrived: a rule that mentions them must not run on a guess (NOT tag would show too much)
+            return RuleFilter::Invalid("wczytywanie tagów i kolekcji…".into());
+        }
+        if let Some(d) = self.org.dangling() {
+            return RuleFilter::Invalid(d.to_string());
+        }
+        match &self.org.rule {
+            None => RuleFilter::None,
+            Some(r) => match r.compile(&self.org.env()) {
+                Ok(c) => RuleFilter::Active(c),
+                Err(e) => RuleFilter::Invalid(e.to_string()),
+            },
+        }
+    }
+
     fn apply_inputs(&mut self) {
+        // read at every query: a long session crosses daylight-saving changes
+        self.org.utc = crate::winshell::local_utc_offset_min();
         let q = ClipQuery {
             sort: self.sort,
             descending: self.desc,
@@ -738,9 +805,17 @@ impl App {
             date_from_ms: self.date_from,
             search: self.search.trim().to_string(),
             only_available: self.only_avail,
+            rule: self.org_rule_filter(),
+            tag: self.org.tag,
+            collection: self.org.collection,
+            search_notes: self.org.search_notes,
+            group_by: self.org.group_by,
+            utc_offset_min: self.org.utc,
             ..ClipQuery::default()
         };
         if q != self.query {
+            // the list definition changed: ticked clips that are not in the new list must not be acted on by mistake
+            self.org.clear_selection();
             self.query = q;
             self.requery(true, false);
         }
@@ -750,6 +825,16 @@ impl App {
         self.responses += 1;
         if let Some(e) = &r.error {
             self.notice = Some(format!("Błąd zapytania do biblioteki: {e}"));
+            if r.aux {
+                self.org_count_pending = false;
+                if let Some(ed) = &mut self.org.editor {
+                    ed.count_pending = false;
+                }
+            }
+            return;
+        }
+        if r.aux {
+            self.on_aux(r);
             return;
         }
         if r.generation != self.gen_no {
@@ -772,12 +857,37 @@ impl App {
         if let Some(g) = r.games {
             self.games = g;
         }
+        if let Some(g) = r.groups {
+            self.org.groups = g;
+        } else if self.query.group_by.is_none() {
+            self.org.groups.clear();
+        }
         if let Some(f) = r.folders {
             self.folders = f;
             self.sync_watcher();
         }
         for (off, rows) in r.pages {
             let p = off / PAGE;
+            // the selected clip follows the index (a favourite or a game set a moment ago is shown at once)
+            let fresh = self
+                .selected
+                .as_ref()
+                .and_then(|sel| rows.iter().find(|x| x.id == sel.id))
+                .cloned();
+            if let Some(fresh) = fresh {
+                let upgraded = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| s.identity != fresh.identity);
+                if upgraded {
+                    // the identity of the clip changed (placeholder -> fingerprint): the note is looked up again under the new one
+                    self.org.on_select(&fresh);
+                    self.selected = Some(fresh);
+                    self.request_aux(false);
+                } else {
+                    self.selected = Some(fresh);
+                }
+            }
             self.pending.remove(&p);
             self.pages.insert(p, rows);
             self.touch_page(p);
@@ -804,7 +914,228 @@ impl App {
         self.game_sel = q.game.clone();
         self.search = spec.search.clone();
         self.list_mode = spec.list_mode;
+        self.org.rule = spec.rule.clone();
+        self.org.rule_error = spec.rule_error.clone();
+        self.org.tag = spec.tag;
+        self.org.collection = spec.collection;
+        self.org.search_notes = spec.search_notes;
+        self.org.group_by = spec.group_by;
+        self.org.source = match (spec.smart, spec.tag, spec.collection) {
+            (_, Some(t), None) if spec.rule.is_none() => Source::Tag(t),
+            (_, None, Some(c)) if spec.rule.is_none() => Source::Collection(c),
+            (true, _, _) => self
+                .views
+                .saved
+                .iter()
+                .find(|v| v.spec.name == spec.name)
+                .map_or(Source::Custom, |v| Source::Smart(v.id)),
+            (false, None, None) => Preset::ALL
+                .iter()
+                .find(|p| crate::org_ui::preset_rule(**p, &self.org.settings) == spec.rule)
+                .map_or(Source::Custom, |p| Source::Preset(*p)),
+            _ => Source::Custom,
+        };
         self.apply_inputs();
+    }
+
+    /// Switches what defines the list (a preset, one tag, one collection) without touching folders, search or filters.
+    fn set_source(&mut self, src: Source) {
+        self.org.rule_error = None;
+        self.org.tag = None;
+        self.org.collection = None;
+        self.org.rule = None;
+        match &src {
+            Source::Preset(p) => self.org.rule = crate::org_ui::preset_rule(*p, &self.org.settings),
+            Source::Tag(id) => self.org.tag = Some(*id),
+            Source::Collection(id) => self.org.collection = Some(*id),
+            Source::Smart(id) => {
+                if let Some(v) = self.views.saved.iter().find(|v| v.id == *id).cloned() {
+                    self.org.source = src;
+                    self.apply_spec(&v.spec);
+                    return;
+                }
+            }
+            Source::Custom => {}
+        }
+        self.org.source = src;
+        self.apply_inputs();
+    }
+
+    /// The saved-view description of the current state, with the organisation parts.
+    fn current_spec(&self, name: &str) -> ViewSpec {
+        let smart = matches!(self.org.source, Source::Smart(_));
+        ViewSpec::from_query(name, &self.query, &self.folders, self.list_mode)
+            .with_organization(
+                smart,
+                self.org.rule.clone(),
+                self.org.tag,
+                self.org.collection,
+                self.org.search_notes,
+                self.org.group_by,
+            )
+            .with_rule_error(self.org.rule_error.clone())
+    }
+
+    /// Ticks the clips whose rows are loaded (at most the bulk limit); clips of pages that were never loaded are not touched.
+    fn select_loaded(&mut self) {
+        let hidden = self.hidden_ranges();
+        let ids: Vec<i64> = (0..self.total.min(library::organize::MAX_BULK as i64))
+            .filter(|i| !hidden.iter().any(|(a, b)| (*a..*b).contains(i)))
+            .filter_map(|i| self.row(i).map(|r| r.id))
+            .collect();
+        self.org.add_range(ids);
+    }
+
+    /// List-index ranges of the clips inside collapsed groups (not drawn, so never ticked by a range or by "select all").
+    fn hidden_ranges(&self) -> Vec<(i64, i64)> {
+        let total = self.total.max(0);
+        let Some(by) = self
+            .query
+            .group_by
+            .filter(|_| self.org.groups.iter().map(|g| g.clips).sum::<i64>() == total && total > 0)
+        else {
+            return Vec::new();
+        };
+        let code = group_code(by);
+        let mut start = 0;
+        let mut out = Vec::new();
+        for g in &self.org.groups {
+            if self.org.collapsed.contains(&(code, g.key.clone())) {
+                out.push((start, start + g.clips));
+            }
+            start += g.clips;
+        }
+        out
+    }
+
+    /// List index of a clip among the loaded rows of the current list.
+    fn loaded_index_of(&self, id: i64) -> Option<i64> {
+        self.pages.iter().find_map(|(p, rows)| {
+            rows.iter()
+                .position(|r| r.id == id)
+                .map(|k| p * PAGE + k as i64)
+        })
+    }
+
+    fn on_aux(&mut self, r: QueryResponse) {
+        if let Some(t) = r.tags {
+            self.org.lists.tags = t;
+        }
+        if let Some(c) = r.collections {
+            self.org.lists.collections = c;
+            self.org.lists.loaded = true;
+            // a source that no longer exists must not leave the list silently empty or silently widened
+            let gone = match self.org.source {
+                Source::Tag(id) => !self.org.lists.tags.iter().any(|t| t.id == id),
+                Source::Collection(id) => !self.org.lists.collections.iter().any(|c| c.id == id),
+                _ => false,
+            };
+            if gone {
+                self.notice = Some(
+                    "Wybrany tag lub kolekcja została usunięta; pokazano wszystkie klipy.".into(),
+                );
+                self.set_source(Source::Preset(Preset::All));
+            } else if self.org.rule.is_some()
+                || self.org.tag.is_some()
+                || self.org.collection.is_some()
+            {
+                self.apply_inputs(); // a rule that refers to something that was deleted now shows nothing and says why
+            }
+        }
+        if let Some((identity, text)) = r.note
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|s| s.identity == identity)
+        {
+            self.org.sel_tags = r
+                .tags_of
+                .and_then(|m| m.get(&identity).cloned())
+                .unwrap_or_default();
+            self.org.note_arrived(&identity, text);
+        }
+        if let Some(n) = r.total {
+            self.org_count_pending = false;
+            if let Some(ed) = &mut self.org.editor {
+                ed.count = Some(n);
+                ed.count_pending = false;
+            }
+        }
+    }
+
+    /// Carries out what the organisation widgets asked for during the frame.
+    fn process_acts(&mut self) {
+        let acts = std::mem::take(&mut self.org.acts);
+        for a in acts {
+            match a {
+                Act::Preset(p) => self.set_source(Source::Preset(p)),
+                Act::Tag(id) => self.set_source(Source::Tag(id)),
+                Act::Collection(id) => self.set_source(Source::Collection(id)),
+                Act::Op(op) => {
+                    self.lib.send(Cmd::Org(op));
+                }
+                Act::SaveSmart(id, name, rule) => self.save_smart(id, &name, rule),
+                Act::CountRule(rule) => {
+                    if !self.org_count_pending {
+                        self.org_count_pending = true;
+                        let q = ClipQuery {
+                            rule: match rule.compile(&self.org.env()) {
+                                Ok(c) => RuleFilter::Active(c),
+                                Err(e) => RuleFilter::Invalid(e.to_string()),
+                            },
+                            ..ClipQuery::default()
+                        };
+                        self.q.submit(QueryRequest {
+                            aux: true,
+                            query: Arc::new(q),
+                            want_count: true,
+                            ..QueryRequest::default()
+                        });
+                    }
+                }
+                Act::SettingsChanged => {
+                    let _ = std::fs::write(
+                        self.args.dirs.root.join("org-settings.txt"),
+                        self.org.settings.encode(),
+                    );
+                    if let Source::Preset(p) = self.org.source
+                        && matches!(p, Preset::Large | Preset::WithinLimit)
+                    {
+                        self.set_source(Source::Preset(p));
+                    }
+                }
+                Act::DeleteSmart(id) => {
+                    self.views.delete_view(id);
+                    if self.org.source == Source::Smart(id) {
+                        self.set_source(Source::Preset(Preset::All));
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_smart(&mut self, id: Option<i64>, name: &str, rule: library::rules::Rule) {
+        // editing keeps the folders, filters and layout stored with the collection; only the name and the rule change
+        let mut spec = id
+            .and_then(|i| self.views.saved.iter().find(|v| v.id == i))
+            .map(|v| v.spec.clone())
+            .unwrap_or_default();
+        spec.name = name.to_string();
+        spec.smart = true;
+        spec.rule_error = None;
+        spec.rule = Some(rule);
+        match self.views.save_smart(id, &spec) {
+            Ok(new_id) => {
+                self.org.editor = None;
+                self.notice = Some(format!("Zapisano inteligentną kolekcję „{name}”."));
+                self.set_source(Source::Smart(new_id));
+            }
+            Err(e) => {
+                if let Some(ed) = &mut self.org.editor {
+                    ed.error = Some(e);
+                }
+            }
+        }
     }
 
     fn touch_page(&mut self, p: i64) {
@@ -886,8 +1217,10 @@ impl App {
     fn select(&mut self, row: &ClipRow) {
         self.seek_pos = 0.0;
         self.game_edit = row.game.clone().unwrap_or_default();
+        self.org.on_select(row);
         self.selected = Some(row.clone());
         self.notice = None;
+        self.request_aux(false);
     }
 
     /// Opens the selected clip in the limited player, or explains why it cannot.
@@ -1130,6 +1463,34 @@ impl App {
                     }
                 });
             changed |= ui.checkbox(&mut self.desc, "malejąco").changed();
+            ui.label("Grupuj:");
+            for (g, t, tip) in [
+                (None, "brak", "Bez grup"),
+                (Some(GroupBy::Game), "gra", "Nagłówki grup według gry"),
+                (
+                    Some(GroupBy::Month),
+                    "miesiąc",
+                    "Nagłówki grup według miesiąca (czas lokalny) daty z listy",
+                ),
+                (
+                    Some(GroupBy::Folder),
+                    "folder",
+                    "Nagłówki grup według głównego folderu klipu (klip jest w jednej grupie)",
+                ),
+            ] {
+                if ui
+                    .selectable_label(self.org.group_by == g, t)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.org.group_by = g;
+                    changed = true;
+                }
+            }
+            changed |= ui
+                .checkbox(&mut self.org.search_notes, "szukaj w notatkach")
+                .on_hover_text("Domyślnie wyszukiwanie dotyczy tylko nazw plików; zaznacz, aby przeszukiwać też notatki")
+                .changed();
             ui.separator();
             ui.selectable_value(&mut self.list_mode, false, "Siatka");
             ui.selectable_value(&mut self.list_mode, true, "Lista");
@@ -1277,6 +1638,19 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
             }
             if let Some(e) = &st.last_error {
                 ui.colored_label(crate::theme::ERROR, clip_chars(e, 100));
+            } else if let Some(m) = &st.last_info {
+                ui.colored_label(crate::theme::SUCCESS, clip_chars(m, 100));
+            }
+            if let Some(m) = &self.org.message {
+                ui.colored_label(crate::theme::WARNING, clip_chars(m, 100));
+            }
+            if self.total > 0
+                && ui
+                    .small_button("Zaznacz załadowane")
+                    .on_hover_text("Zaznacza klipy z wczytanych stron listy (do 5000), aby działać na nich zbiorczo. Ctrl+A. Esc czyści zaznaczenie.")
+                    .clicked()
+            {
+                self.select_loaded();
             }
         });
     }
@@ -1301,44 +1675,131 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
     }
 
     fn folder_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Foldery");
         let folders = self.folders.clone();
         let mut remove: Option<i64> = None;
         let mut changed = false;
         let mut apply: Option<ViewSpec> = None;
+        let cur = self.current_spec("");
+        let saved = self.views.saved.clone();
         egui::ScrollArea::vertical()
-            .max_height(ui.available_height() - 140.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                changed = self.views.folder_list(ui, &folders, |ui, f| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(GREY, f.state.label());
-                        if ui.small_button("Skanuj").clicked() {
-                            self.lib.send(Cmd::ScanFolder(f.id));
-                        }
-                        if self.confirm_remove == Some(f.id) {
-                            if ui
-                                .small_button("Potwierdź usunięcie z biblioteki")
-                                .clicked()
-                            {
-                                remove = Some(f.id);
+                egui::CollapsingHeader::new("Biblioteka")
+                    .default_open(true)
+                    .show(ui, |ui| self.org.library_section(ui));
+                egui::CollapsingHeader::new("Foldery źródłowe")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        changed = self.views.folder_list(ui, &folders, |ui, f| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(GREY, f.state.label());
+                                if ui.small_button("Skanuj").clicked() {
+                                    self.lib.send(Cmd::ScanFolder(f.id));
+                                }
+                                if self.confirm_remove == Some(f.id) {
+                                    if ui
+                                        .small_button("Potwierdź usunięcie z biblioteki")
+                                        .clicked()
+                                    {
+                                        remove = Some(f.id);
+                                    }
+                                } else if ui
+                                    .small_button("Usuń z biblioteki")
+                                    .on_hover_text(
+                                        "Usuwa tylko wpisy indeksu; pliki na dysku zostają nietknięte",
+                                    )
+                                    .clicked()
+                                {
+                                    self.confirm_remove = Some(f.id);
+                                }
+                            });
+                            if let Some(r) = &f.last_scan_result {
+                                ui.colored_label(GREY, clip_chars(r, 40));
                             }
-                        } else if ui
-                            .small_button("Usuń z biblioteki")
-                            .on_hover_text(
-                                "Usuwa tylko wpisy indeksu; pliki na dysku zostają nietknięte",
-                            )
-                            .clicked()
-                        {
-                            self.confirm_remove = Some(f.id);
-                        }
-                    });
-                    if let Some(r) = &f.last_scan_result {
-                        ui.colored_label(GREY, clip_chars(r, 40));
+                        });
+                        ui.separator();
+egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
+.default_open(false)
+.show(ui, |ui| {
+                    ui.label("Dodaj folder:");
+                    ui.checkbox(&mut self.add_recursive, "Z podfolderami");
+                    let dialog_open = self.picker.is_some();
+                    if ui
+                        .add_enabled(!dialog_open, egui::Button::new("Wybierz folder…"))
+                        .on_hover_text("Standardowe okno Windows; nic nie jest kopiowane ani zmieniane")
+                        .clicked()
+                    {
+                        self.picker = Some(crate::winshell::pick_folder(None));
                     }
-                });
-                ui.separator();
-                let cur = ViewSpec::from_query("", &self.query, &self.folders, self.list_mode);
-                apply = self.views.views_section(ui, || cur.clone());
+                    if let Some(rx) = &self.picker {
+                        match rx.try_recv() {
+                            Ok(crate::winshell::Picked::Folder(path)) => {
+                                self.picker = None;
+                                self.lib.send(Cmd::AddFolder {
+                                    path,
+                                    recursive: self.add_recursive,
+                                });
+                            }
+                            Ok(crate::winshell::Picked::Cancelled) => self.picker = None,
+                            Ok(crate::winshell::Picked::Failed(e)) => {
+                                self.picker = None;
+                                self.notice = Some(format!("Okno wyboru folderu: {e}"));
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picker = None,
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.label("…albo wpisz ścieżkę:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.add_path)
+                            .hint_text(r"D:\Klipy")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Dodaj i skanuj").clicked() && !self.add_path.trim().is_empty() {
+                        self.lib.send(Cmd::AddFolder {
+                            path: PathBuf::from(self.add_path.trim()),
+                            recursive: self.add_recursive,
+                        });
+                        self.add_path.clear();
+                    }
+                    ui.separator();
+                    ui.label("Dane aplikacji:");
+                    ui.colored_label(
+                        GREY,
+                        clip_chars(&self.args.dirs.root.display().to_string(), 44),
+                    )
+                    .on_hover_text(self.args.dirs.root.display().to_string());
+                    if ui
+                        .small_button("Wyczyść miniatury z dysku")
+                        .on_hover_text(
+                            "Usuwa tylko pamięć podręczną miniatur; biblioteka, ulubione i gry zostają. Miniatury powstaną ponownie.",
+                        )
+                        .clicked()
+                    {
+                        let (files, bytes) = self.thumbs.cache().clear();
+                        self.notice = Some(format!(
+                            "Wyczyszczono pamięć podręczną miniatur: {files} plików, {:.1} MiB.",
+                            bytes as f64 / 1_048_576.0
+                        ));
+                    }
+                    });
+});
+                egui::CollapsingHeader::new("Zapisane widoki i inteligentne kolekcje")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        apply = self.views.views_section(ui, || cur.clone());
+                        ui.separator();
+                        self.org.smart_section(ui, &saved);
+                    });
+                egui::CollapsingHeader::new("Kolekcje ręczne")
+                    .default_open(true)
+                    .show(ui, |ui| self.org.collections_section(ui));
+                egui::CollapsingHeader::new("Tagi")
+                    .default_open(true)
+                    .show(ui, |ui| self.org.tags_section(ui, &saved));
             });
         if let Some(id) = remove {
             self.lib.send(Cmd::RemoveFolder(id));
@@ -1351,71 +1812,6 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
         } else if changed {
             self.views.missing = 0;
             self.apply_inputs();
-        }
-        ui.separator();
-        ui.label("Dodaj folder:");
-        ui.checkbox(&mut self.add_recursive, "Z podfolderami");
-        let dialog_open = self.picker.is_some();
-        if ui
-            .add_enabled(!dialog_open, egui::Button::new("Wybierz folder…"))
-            .on_hover_text("Standardowe okno Windows; nic nie jest kopiowane ani zmieniane")
-            .clicked()
-        {
-            self.picker = Some(crate::winshell::pick_folder(None));
-        }
-        if let Some(rx) = &self.picker {
-            match rx.try_recv() {
-                Ok(crate::winshell::Picked::Folder(path)) => {
-                    self.picker = None;
-                    self.lib.send(Cmd::AddFolder {
-                        path,
-                        recursive: self.add_recursive,
-                    });
-                }
-                Ok(crate::winshell::Picked::Cancelled) => self.picker = None,
-                Ok(crate::winshell::Picked::Failed(e)) => {
-                    self.picker = None;
-                    self.notice = Some(format!("Okno wyboru folderu: {e}"));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(100));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picker = None,
-            }
-        }
-        ui.add_space(2.0);
-        ui.label("…albo wpisz ścieżkę:");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.add_path)
-                .hint_text(r"D:\Klipy")
-                .desired_width(f32::INFINITY),
-        );
-        if ui.button("Dodaj i skanuj").clicked() && !self.add_path.trim().is_empty() {
-            self.lib.send(Cmd::AddFolder {
-                path: PathBuf::from(self.add_path.trim()),
-                recursive: self.add_recursive,
-            });
-            self.add_path.clear();
-        }
-        ui.separator();
-        ui.label("Dane aplikacji:");
-        ui.colored_label(
-            GREY,
-            clip_chars(&self.args.dirs.root.display().to_string(), 44),
-        )
-        .on_hover_text(self.args.dirs.root.display().to_string());
-        if ui
-            .small_button("Wyczyść miniatury z dysku")
-            .on_hover_text(
-                "Usuwa tylko pamięć podręczną miniatur; biblioteka, ulubione i gry zostają. Miniatury powstaną ponownie.",
-            )
-            .clicked()
-        {
-            let (files, bytes) = self.thumbs.cache().clear();
-            self.notice = Some(format!(
-                "Wyczyszczono pamięć podręczną miniatur: {files} plików, {:.1} MiB.",
-                bytes as f64 / 1_048_576.0
-            ));
         }
     }
 
@@ -1430,7 +1826,15 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
             ui.add_space(40.0);
             let mut clear = false;
             ui.vertical_centered(|ui| {
-                if self.folders.is_empty() {
+                if let Some(e) = &self.org.rule_error {
+                    ui.heading("Reguła tej kolekcji jest nieczytelna");
+                    ui.label(clip_chars(e, 160));
+                    ui.label("Lista jest celowo pusta (reguła nie jest pomijana). Edytuj kolekcję albo wybierz inny widok; nic nie zostało usunięte.");
+                } else if let Some(d) = self.org.dangling() {
+                    ui.heading("Reguła odwołuje się do usuniętego elementu");
+                    ui.label(d.to_string());
+                    ui.label("Lista jest celowo pusta (nie pokazujemy więcej klipów, niż reguła pierwotnie dopuszczała). Wybierz „Edytuj regułę…” i popraw ją.");
+                } else if self.folders.is_empty() {
                     ui.heading("Biblioteka jest pusta");
                     ui.label("Dodaj folder z nagraniami (panel „Foldery” po lewej, „Dodaj folder”). Pliki zostają tam, gdzie są — biblioteka tylko je indeksuje.");
                 } else if !self.search.trim().is_empty() || self.filters_active() > 0 {
@@ -1445,6 +1849,15 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 } else if !self.views.all && self.views.checked.is_empty() {
                     ui.heading("Brak zaznaczonego folderu");
                     ui.label("Zaznacz folder po lewej albo wybierz „Wszystkie foldery”.");
+                } else if let Some(src) = self.org.source_name(&self.views.saved) {
+                    ui.heading("Brak klipów w tym widoku");
+                    ui.label(format!("Widok: {src}"));
+                    ui.label(match self.org.source {
+                        Source::Tag(_) => "Żaden klip nie ma tego tagu (w wybranych folderach). Dodaj tag w panelu szczegółów.",
+                        Source::Collection(_) => "Kolekcja jest pusta (w wybranych folderach). Zaznacz klipy i wybierz „Kolekcja…”.",
+                        _ => "Żaden klip nie spełnia teraz tego widoku. Widok aktualizuje się sam, gdy pojawią się pasujące klipy.",
+                    });
+                    ui.label("Nic nie zostało usunięte. Wybierz „Wszystkie klipy” w sekcji Biblioteka, aby wrócić.");
                 } else {
                     ui.heading("Brak klipów w tym widoku");
                     ui.label(format!("Widok: {}", self.views.describe(&self.folders)));
@@ -1466,13 +1879,36 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
         self.grid_cols = cols;
         self.grid_item_h = item_h;
         let total = self.total.max(0);
+        // grouping: valid only while the group counts belong to the list that is shown (their sum is the number of clips)
+        let group_by = self
+            .query
+            .group_by
+            .filter(|_| self.org.groups.iter().map(|g| g.clips).sum::<i64>() == total && total > 0);
+        let gcode = group_by.map_or(0, group_code);
+        let (slots, total_h) = if group_by.is_some() {
+            let collapsed = &self.org.collapsed;
+            let (sl, h) = crate::org_ui::layout_groups(
+                &self.org.groups,
+                |k| collapsed.contains(&(gcode, k.to_string())),
+                cols,
+                GROUP_H,
+                item_h,
+            );
+            (Some(sl), h)
+        } else {
+            (None, (total as usize).div_ceil(cols) as f32 * item_h)
+        };
         let rows = (total as usize).div_ceil(cols);
-        let total_h = rows as f32 * item_h;
+
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if let Some(y) = self.scroll_set.take() {
             area = area.vertical_scroll_offset(y);
         }
         let (pages, textures, failed) = (&self.pages, &self.textures, &self.failed);
+        let multi = &self.org.multi;
+        let groups = &self.org.groups;
+        let collapsed_set = &self.org.collapsed;
+        let mut toggled: Option<String> = None;
         let (selected_id, frame_no, list_mode) = (
             self.selected.as_ref().map(|r| r.id),
             self.frames_total,
@@ -1483,22 +1919,98 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
         let mut decodable = 0usize;
         let mut needed: BTreeSet<i64> = BTreeSet::new();
         let mut wants: Vec<(i64, String, i64, Option<i64>, PathBuf)> = Vec::new();
-        let mut clicked: Option<(i64, bool)> = None;
+        let mut clicked: Option<(i64, bool, egui::Modifiers)> = None;
         let (mut first_idx, mut last_idx) = (i64::MAX, 0i64);
         let out = area.show_viewport(ui, |ui, viewport| {
             ui.set_height(total_h);
-            let first = ((viewport.min.y / item_h).floor().max(0.0) as usize).saturating_sub(1);
-            let last = (((viewport.max.y / item_h).ceil() as usize) + 1).min(rows);
             let origin = ui.min_rect().min;
             let painter = ui.painter().clone();
-            for row in first..last {
-                for col in 0..cols {
-                    let idx = (row * cols + col) as i64;
+            // the visible rows as (top y, first list index, clips in the row); headers as (top y, group index)
+            let mut vrows: Vec<(f32, i64, usize)> = Vec::new();
+            let mut heads: Vec<(f32, usize)> = Vec::new();
+            if let Some(sl) = &slots {
+                for s in &sl[crate::org_ui::first_visible_slot(sl, viewport.min.y)..] {
+                    if s.y > viewport.max.y {
+                        break;
+                    }
+                    heads.push((s.y, s.group));
+                    let base = s.y + GROUP_H;
+                    let r0 = (((viewport.min.y - base) / item_h).floor().max(0.0) as usize)
+                        .saturating_sub(1);
+                    let r1 = ((((viewport.max.y - base) / item_h).ceil().max(0.0) as usize) + 1)
+                        .min(s.rows);
+                    for r in r0..r1 {
+                        let off = (r * cols) as i64;
+                        let n = (s.count - off).clamp(0, cols as i64) as usize;
+                        vrows.push((base + r as f32 * item_h, s.start + off, n));
+                    }
+                }
+            } else {
+                let first = ((viewport.min.y / item_h).floor().max(0.0) as usize).saturating_sub(1);
+                let last = (((viewport.max.y / item_h).ceil() as usize) + 1).min(rows);
+                for row in first..last {
+                    let off = (row * cols) as i64;
+                    vrows.push((
+                        row as f32 * item_h,
+                        off,
+                        (total - off).clamp(0, cols as i64) as usize,
+                    ));
+                }
+            }
+            for (gy, gi) in heads {
+                let Some(g) = groups.get(gi) else { continue };
+                let rect = Rect::from_min_size(
+                    origin + Vec2::new(0.0, gy),
+                    Vec2::new(avail_w - 6.0, GROUP_H - 4.0),
+                );
+                let closed = collapsed_set.contains(&(gcode, g.key.clone()));
+                let name = if g.label.is_empty() {
+                    match group_by {
+                        Some(GroupBy::Game) => "Bez gry",
+                        Some(GroupBy::Month) => "Bez daty",
+                        _ => "(bez nazwy)",
+                    }
+                } else {
+                    g.label.as_str()
+                };
+                painter.rect_filled(rect, 4.0, crate::theme::BG_WIDGET);
+                painter.text(
+                    rect.left_center() + Vec2::new(8.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{} {} ({})",
+                        if closed { "+" } else { "-" },
+                        clip_chars(name, 60),
+                        g.clips
+                    ),
+                    FontId::proportional(14.0),
+                    crate::theme::TEXT,
+                );
+                let r = ui.interact(
+                    rect,
+                    ui.make_persistent_id(("grp", gcode, &g.key)),
+                    Sense::click(),
+                );
+                if r.clicked() {
+                    toggled = Some(g.key.clone());
+                }
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!("Grupa {} ({})", clip_chars(name, 40), g.clips),
+                    )
+                });
+                r.on_hover_text("Kliknij, aby zwinąć lub rozwinąć grupę (klipy nie są usuwane)");
+            }
+            for (row_y, row_start, n_in_row) in vrows {
+                for col in 0..n_in_row {
+                    let idx = row_start + col as i64;
                     if idx >= total {
                         break;
                     }
                     let rect = Rect::from_min_size(
-                        origin + Vec2::new(col as f32 * item_w, row as f32 * item_h),
+                        origin + Vec2::new(col as f32 * item_w, row_y),
                         Vec2::new(item_w - 6.0, item_h - 6.0),
                     );
                     if !ui.is_rect_visible(rect) {
@@ -1543,7 +2055,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                         clip,
                         tex,
                         reason,
-                        selected_id == Some(clip.id),
+                        selected_id == Some(clip.id) || multi.contains(&clip.id),
                         list_mode,
                     );
                     let resp = ui.interact(
@@ -1551,8 +2063,11 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                         ui.make_persistent_id(("item", clip.id)),
                         Sense::click(),
                     );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &clip.file_name)
+                    });
                     if resp.clicked() || resp.double_clicked() {
-                        clicked = Some((idx, resp.double_clicked()));
+                        clicked = Some((idx, resp.double_clicked(), ui.input(|i| i.modifiers)));
                     }
                 }
             }
@@ -1585,6 +2100,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                     pages: missing,
                     want_count: false,
                     want_facets: false,
+                    ..QueryRequest::default()
                 });
             }
         }
@@ -1609,12 +2125,57 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 self.last_wants = sig;
             }
         }
-        if let Some((idx, dbl)) = clicked
+        if let Some(k) = toggled {
+            let key = (gcode, k);
+            if !self.org.collapsed.remove(&key) {
+                self.org.collapsed.insert(key);
+            }
+        }
+        if let Some((idx, dbl, mods)) = clicked
             && let Some(row) = self.row(idx).cloned()
         {
-            self.select(&row);
-            if dbl {
-                self.open_selected();
+            if mods.command {
+                // Ctrl+click: add or remove one clip; the clip selected before stays in the set
+                // (only when it is in the list that is shown and drawn: a clip of another list must not be acted on unseen)
+                if self.org.multi.is_empty()
+                    && let Some(cur) = self.selected.as_ref().map(|r| r.id)
+                    && let Some(ci) = self.loaded_index_of(cur)
+                    && !self
+                        .hidden_ranges()
+                        .iter()
+                        .any(|(a, b)| (*a..*b).contains(&ci))
+                {
+                    self.org.multi.insert(cur);
+                }
+                self.org.toggle(row.id);
+                self.org.anchor = Some(idx);
+                self.org.anchor_id = Some(row.id);
+                self.select(&row);
+            } else if mods.shift {
+                // Shift+click: the loaded clips between the last click and this one
+                // (the anchor counts only while the same clip is still at its index; collapsed groups are skipped)
+                let from = self
+                    .org
+                    .anchor
+                    .filter(|a| self.row(*a).map(|r| r.id) == self.org.anchor_id)
+                    .unwrap_or(idx);
+                let (lo, hi) = (from.min(idx), from.max(idx));
+                let hidden = self.hidden_ranges();
+                let ids: Vec<i64> = (lo..=hi)
+                    .filter(|i| i - lo < 5000)
+                    .filter(|i| !hidden.iter().any(|(a, b)| (*a..*b).contains(i)))
+                    .filter_map(|i| self.row(i).map(|r| r.id))
+                    .collect();
+                self.org.add_range(ids);
+                self.select(&row);
+            } else {
+                self.org.clear_selection();
+                self.org.anchor = Some(idx);
+                self.org.anchor_id = Some(row.id);
+                self.select(&row);
+                if dbl {
+                    self.open_selected();
+                }
             }
         }
     }
@@ -1735,6 +2296,9 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
         self.editor.unfinished_ui(ui);
         if let Some(clip) = self.editor.recovery_ui(ui) {
             self.editor.begin(&self.ctx, clip);
+        }
+        if let Some(row) = self.selected.clone() {
+            self.org.details(ui, &row);
         }
         if info.open && !info.backend.is_empty() {
             ui.colored_label(GREY, format!("Dekoder: {}", info.backend));
@@ -1948,19 +2512,6 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 let g =
                     (!self.game_edit.trim().is_empty()).then(|| self.game_edit.trim().to_string());
                 self.lib.send(Cmd::SetClipGame(vec![c.id], g));
-            }
-            if ui
-                .button(if c.favorite {
-                    "★ Ulubiony"
-                } else {
-                    "☆ Ulubiony"
-                })
-                .clicked()
-            {
-                self.lib.send(Cmd::SetFavorite(c.id, !c.favorite));
-                if let Some(s) = self.selected.as_mut() {
-                    s.favorite = !c.favorite;
-                }
             }
         });
     }
@@ -2260,6 +2811,36 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 done.store(true, std::sync::atomic::Ordering::Release);
             }),
         ));
+    }
+
+    /// Screenshot requests of a scenario script (`--shot-dir DIR`): `DIR/<name>.req` becomes `DIR/<name>.png` (this window only).
+    fn shot_tick(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.args.shot_dir.clone() else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_millis(250));
+        if self
+            .shot_poll
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.shot_poll = Some(Instant::now());
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("req")
+                && let Some(name) = p.file_stem().and_then(|x| x.to_str())
+            {
+                let name = name.to_string();
+                if std::fs::remove_file(&p).is_ok() {
+                    self.request_shot(ctx, &dir, &name);
+                    return;
+                }
+            }
+        }
     }
 
     /// The scripted UI review (`--ui-review DIR`): library grid, player with several tracks, muted track + seek, unsupported clip, small window.
@@ -3415,6 +3996,14 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
     }
 }
 
+fn group_code(g: GroupBy) -> u8 {
+    match g {
+        GroupBy::Game => 1,
+        GroupBy::Month => 2,
+        GroupBy::Folder => 3,
+    }
+}
+
 fn paint_item(
     painter: &egui::Painter,
     rect: Rect,
@@ -3526,14 +4115,33 @@ fn paint_item(
             },
         );
         if c.favorite {
-            painter.text(
-                rect.right_top() + Vec2::new(-6.0, 4.0),
-                Align2::RIGHT_TOP,
-                "★",
-                FontId::proportional(13.0),
+            // drawn, not typed: the system UI font has no star glyph
+            paint_star(
+                painter,
+                rect.right_top() + Vec2::new(-14.0, 13.0),
+                7.0,
                 crate::theme::ACCENT,
             );
         }
+    }
+}
+
+/// A filled five-point star made of convex triangles (the favourite mark of a card).
+fn paint_star(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let pt = |k: usize, rad: f32| {
+        let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+        center + Vec2::new(a.cos(), a.sin()) * rad
+    };
+    for k in 0..10 {
+        let (p, q) = (
+            pt(k, if k % 2 == 0 { r } else { r * 0.45 }),
+            pt(k + 1, if (k + 1) % 2 == 0 { r } else { r * 0.45 }),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![center, p, q],
+            color,
+            egui::Stroke::NONE,
+        ));
     }
 }
 
@@ -3563,6 +4171,9 @@ impl eframe::App for App {
             self.views.index_changed();
             if self.last_requery.elapsed() > Duration::from_millis(400) {
                 self.data_ver_seen = dv;
+                if crate::winshell::local_utc_offset_min() != self.org.utc {
+                    self.apply_inputs(); // the offset changed: dates and months are computed again
+                }
                 self.requery(false, true);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(400));
@@ -3572,9 +4183,19 @@ impl eframe::App for App {
             self.on_response(r);
         }
         {
-            let (query, folders, list_mode) = (&self.query, &self.folders, self.list_mode);
+            let (query, folders, list_mode, org) =
+                (&self.query, &self.folders, self.list_mode, &self.org);
             self.views.track_last((self.gen_no, list_mode), || {
                 ViewSpec::from_query("", query, folders, list_mode)
+                    .with_organization(
+                        matches!(org.source, Source::Smart(_)),
+                        org.rule.clone(),
+                        org.tag,
+                        org.collection,
+                        org.search_notes,
+                        org.group_by,
+                    )
+                    .with_rule_error(org.rule_error.clone())
             });
         }
         if let Some(d) = self.views.persist_due() {
@@ -3582,6 +4203,8 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.views.flush();
+            self.org.flush_note();
+            self.process_acts();
         }
         self.poll_thumbs();
         self.pump_video();
@@ -3615,6 +4238,9 @@ impl eframe::App for App {
             if let Some(f) = self.folders.iter().find(|f| dir.starts_with(&f.path)) {
                 self.lib.send(Cmd::ScanFolder(f.id));
             }
+        }
+        if self.org.day_changed() {
+            self.apply_inputs(); // a relative rule ("last 7 days") is compiled again when the local day changes
         }
         // 2. draw
         self.open_dialog(ui.ctx());
@@ -3681,8 +4307,39 @@ impl eframe::App for App {
                         .fill(crate::theme::BG_APP)
                         .inner_margin(egui::Margin::same(6)),
                 )
-                .show(ui, |ui| self.grid(ui));
+                .show(ui, |ui| {
+                    if let Some((ids, game)) = self.org.bulk_bar(ui) {
+                        self.lib.send(Cmd::SetClipGame(ids, Some(game)));
+                    }
+                    self.grid(ui);
+                });
         }
+        // keyboard: Esc clears the ticked clips, Ctrl+A ticks the clips whose rows are loaded (never more than the bulk limit)
+        if !ctx.egui_wants_keyboard_input() && !self.editor.is_active() {
+            if !self.org.multi.is_empty()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.org.clear_selection();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+                self.select_loaded();
+            }
+        }
+        if let Some(mut ed) = self.org.editor.take() {
+            let out = ed.show(&ctx, &self.org.lists.tags, &self.org.lists.collections);
+            if let Some((id, name, rule)) = out.save {
+                self.org.editor = Some(ed);
+                self.org.acts.push(Act::SaveSmart(id, name, rule));
+            } else if out.close {
+                self.org_count_pending = false;
+            } else {
+                if let Some(r) = out.count {
+                    self.org.acts.push(Act::CountRule(r));
+                }
+                self.org.editor = Some(ed);
+            }
+        }
+        self.process_acts();
         if self.first_page_ms.is_none()
             && self.cards_drawn > 0
             && self.shown_gen > 0
@@ -3697,6 +4354,7 @@ impl eframe::App for App {
         let cost = ms_since(t_start);
         self.bench_tick(&ctx, cost);
         self.review_tick(&ctx);
+        self.shot_tick(&ctx);
         if self.rec.on {
             self.rec.cpu.push(cost);
             self.rec.cards.push(self.cards_drawn as f64);

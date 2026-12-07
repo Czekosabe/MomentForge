@@ -5,9 +5,12 @@
 //! already left is never shown (stale-result handling).
 
 use crate::db::{FolderInfo, Library, LibraryError};
-use crate::query::{ClipQuery, ClipRow, GameCounts, Reader};
+use crate::organize::{CollectionInfo, TagInfo};
+use crate::query::{ClipQuery, ClipRow, GameCounts, GroupCount, Reader};
+use crate::rules::Rule;
 use crate::scanner::{ScanOptions, ScanProgress, ScanReport};
 use media_core::budget::CancelToken;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +48,9 @@ pub enum Cmd {
     SetClipGame(Vec<i64>, Option<String>),
     /// Mark/unmark a favourite.
     SetFavorite(i64, bool),
+    /// Tags, collections, notes and bulk favourites (Task 023); each operation is one transaction and reports in [`ServiceStatus::last_info`] /
+    /// `last_error`.
+    Org(OrgOp),
     /// Targeted update for explicit paths (the folder watcher, Task 017-U): new/changed files are probed, vanished paths are marked missing.
     IngestPaths {
         /// The library folder the paths belong to.
@@ -56,6 +62,65 @@ pub enum Cmd {
     },
     /// Stop the thread.
     Shutdown,
+}
+
+/// An organisation operation for the writer thread (Task 023). Every clip list is exactly what the user selected; nothing is widened here.
+#[derive(Debug, Clone)]
+pub enum OrgOp {
+    /// Create a tag (or reuse the one with that name) and assign it to these clips.
+    CreateTag {
+        /// Name typed by the user.
+        name: String,
+        /// Clips to tag (may be empty: only creates the tag).
+        assign_to: Vec<i64>,
+    },
+    /// Add or remove a tag for these clips.
+    AssignTag {
+        /// Clips.
+        clips: Vec<i64>,
+        /// Tag id.
+        tag: i64,
+        /// `true` = add, `false` = remove.
+        assign: bool,
+    },
+    /// Rename a tag.
+    RenameTag(i64, String),
+    /// Delete a tag (its assignments only).
+    DeleteTag(i64),
+    /// Create a manual collection and add these clips.
+    CreateCollection {
+        /// Name typed by the user.
+        name: String,
+        /// Clips to add (may be empty).
+        add: Vec<i64>,
+    },
+    /// Add clips to / remove clips from a collection (membership only).
+    CollectionMembers {
+        /// Collection id.
+        collection: i64,
+        /// Clips.
+        clips: Vec<i64>,
+        /// `true` = add, `false` = remove.
+        add: bool,
+    },
+    /// Rename a collection.
+    RenameCollection(i64, String),
+    /// Delete a collection (the list only, never a recording).
+    DeleteCollection(i64),
+    /// Set or clear a note.
+    SetNote {
+        /// Clip row id.
+        clip: i64,
+        /// Text (empty clears).
+        text: String,
+    },
+    /// Mark or unmark these clips as favourites.
+    SetFavorites {
+        /// Clips.
+        clips: Vec<i64>,
+        /// New state.
+        favorite: bool,
+    },
 }
 
 /// What a targeted update did.
@@ -84,6 +149,8 @@ pub struct ServiceStatus {
     pub last_report: Option<(i64, ScanReport)>,
     /// The last error, for the user.
     pub last_error: Option<String>,
+    /// What the last organisation operation did, for the user (Polish text; counts are the real number of changed rows).
+    pub last_info: Option<String>,
 }
 
 /// Sender of commands to the writer thread, usable from another thread.
@@ -204,6 +271,113 @@ fn set_err(status: &Mutex<ServiceStatus>, e: &LibraryError) {
     }
 }
 
+/// "1 klip", "2 klipy", "5 klipów" (accusative, for "dodano …").
+fn clips_acc(n: u64) -> String {
+    let w = if n == 1 {
+        "klip"
+    } else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) {
+        "klipy"
+    } else {
+        "klipów"
+    };
+    format!("{n} {w}")
+}
+
+/// "1 klipu", "2 klipów" (genitive, for "do …" / "z …").
+fn clips_gen(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "klipu" } else { "klipów" })
+}
+
+fn set_info(status: &Mutex<ServiceStatus>, m: String) {
+    if let Ok(mut s) = status.lock() {
+        s.last_info = Some(m);
+        s.last_error = None;
+    }
+}
+
+fn run_org(lib: &mut Library, op: &OrgOp, status: &Mutex<ServiceStatus>) {
+    let r: Result<String, LibraryError> = (|| {
+        Ok(match op {
+            OrgOp::CreateTag { name, assign_to } => {
+                let t = lib.get_or_create_tag(name)?;
+                if assign_to.is_empty() {
+                    format!("Utworzono tag „{}”", t.name)
+                } else {
+                    let n = lib.assign_tag(assign_to, t.id, true)?;
+                    format!("Tag „{}”: dodano do {}", t.name, clips_gen(n))
+                }
+            }
+            OrgOp::AssignTag { clips, tag, assign } => {
+                let n = lib.assign_tag(clips, *tag, *assign)?;
+                if *assign {
+                    format!("Dodano tag do {}", clips_gen(n))
+                } else {
+                    format!("Usunięto tag z {}", clips_gen(n))
+                }
+            }
+            OrgOp::RenameTag(id, name) => {
+                lib.rename_tag(*id, name)?;
+                "Zmieniono nazwę tagu".to_string()
+            }
+            OrgOp::DeleteTag(id) => {
+                let n = lib.delete_tag(*id)?;
+                format!("Usunięto tag (przypisania: {n}); nagrania nie zostały ruszone")
+            }
+            OrgOp::CreateCollection { name, add } => {
+                let c = lib.create_collection(name)?;
+                if add.is_empty() {
+                    format!("Utworzono kolekcję „{}”", c.name)
+                } else {
+                    let n = lib.collection_members(c.id, add, true)?;
+                    format!("Kolekcja „{}”: dodano {}", c.name, clips_acc(n))
+                }
+            }
+            OrgOp::CollectionMembers {
+                collection,
+                clips,
+                add,
+            } => {
+                let n = lib.collection_members(*collection, clips, *add)?;
+                if *add {
+                    format!("Dodano do kolekcji: {}", clips_acc(n))
+                } else {
+                    format!("Usunięto z kolekcji: {} (pliki nietknięte)", clips_acc(n))
+                }
+            }
+            OrgOp::RenameCollection(id, name) => {
+                lib.rename_collection(*id, name)?;
+                "Zmieniono nazwę kolekcji".to_string()
+            }
+            OrgOp::DeleteCollection(id) => {
+                let n = lib.delete_collection(*id)?;
+                format!("Usunięto kolekcję ({n} pozycji listy); nagrania nie zostały ruszone")
+            }
+            OrgOp::SetNote { clip, text } => {
+                lib.set_note(*clip, text)?;
+                "Zapisano notatkę".to_string()
+            }
+            OrgOp::SetFavorites { clips, favorite } => {
+                let n = lib.set_favorites(clips, *favorite)? as u64;
+                let rest = clips.len() as u64 - n;
+                let tail = if rest > 0 {
+                    format!(" (bez zmian: {rest})")
+                } else {
+                    String::new()
+                };
+                if *favorite {
+                    format!("Oznaczono jako ulubione: {}{tail}", clips_acc(n))
+                } else {
+                    format!("Zdjęto oznaczenie ulubionych: {}{tail}", clips_acc(n))
+                }
+            }
+        })
+    })();
+    match r {
+        Ok(m) => set_info(status, m),
+        Err(e) => set_err(status, &e),
+    }
+}
+
 fn scan_one(
     lib: &mut Library,
     id: i64,
@@ -301,6 +475,7 @@ fn writer_loop(
                     set_err(status, &e);
                 }
             }
+            Cmd::Org(op) => run_org(&mut lib, &op, status),
             Cmd::IngestPaths {
                 folder_id,
                 paths,
@@ -342,7 +517,7 @@ fn writer_loop(
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
 /// A request to the query thread.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QueryRequest {
     /// Generation of the UI state this request belongs to.
     pub generation: u64,
@@ -354,6 +529,19 @@ pub struct QueryRequest {
     pub want_count: bool,
     /// Also load games and folders (for the filter controls).
     pub want_facets: bool,
+    /// An auxiliary request (tags, notes, lists for the side panel, a rule's match count): it is never discarded because a newer list question
+    /// arrived and it never discards one; its answer is not tied to the generation of the list.
+    pub aux: bool,
+    /// Also list the groups (counts in list order) of a grouped query.
+    pub want_groups: bool,
+    /// Also load tags and manual collections with their counts (sidebar).
+    pub want_org: bool,
+    /// Content identities of the visible clips whose tags are wanted (ONE query for all of them; at most a few hundred).
+    pub tags_of: Vec<String>,
+    /// Identity of the clip whose note is wanted (the details panel).
+    pub note_of: Option<String>,
+    /// A rule whose references (tags, collections) must still exist.
+    pub check_rule: Option<Rule>,
 }
 
 /// The answer.
@@ -361,6 +549,8 @@ pub struct QueryRequest {
 pub struct QueryResponse {
     /// Generation of the request.
     pub generation: u64,
+    /// The answer to an auxiliary request (see [`QueryRequest::aux`]).
+    pub aux: bool,
     /// Matching rows, if requested.
     pub total: Option<i64>,
     /// Pages: `(offset, rows)`.
@@ -369,6 +559,18 @@ pub struct QueryResponse {
     pub games: Option<GameCounts>,
     /// Folders, if requested.
     pub folders: Option<Vec<FolderInfo>>,
+    /// Groups of a grouped query, if requested.
+    pub groups: Option<Vec<GroupCount>>,
+    /// Tags with counts, if requested.
+    pub tags: Option<Vec<TagInfo>>,
+    /// Manual collections with counts, if requested.
+    pub collections: Option<Vec<CollectionInfo>>,
+    /// Tags of the requested identities.
+    pub tags_of: Option<HashMap<String, Vec<TagInfo>>>,
+    /// The requested note: `(identity, text)`.
+    pub note: Option<(String, Option<String>)>,
+    /// Dangling references of the checked rule (user-facing texts).
+    pub rule_problems: Option<Vec<String>>,
     /// Time spent in the database for this request.
     pub db_ms: f64,
     /// Error text.
@@ -429,7 +631,19 @@ impl QueryService {
     pub fn submit(&self, req: QueryRequest) {
         if let Ok(mut s) = self.inner.st.lock() {
             let before = s.queue.len();
-            s.queue.retain(|r| r.generation >= req.generation);
+            if req.aux {
+                // bounded: an auxiliary request replaces the queued one of the same kind only when the queue is long
+                while s.queue.iter().filter(|r| r.aux).count() >= 16 {
+                    if let Some(pos) = s.queue.iter().position(|r| r.aux) {
+                        s.queue.remove(pos);
+                    }
+                }
+                s.queue.push_back(req);
+                drop(s);
+                self.inner.cv.notify_all();
+                return;
+            }
+            s.queue.retain(|r| r.aux || r.generation >= req.generation);
             self.inner
                 .dropped_stale
                 .fetch_add((before - s.queue.len()) as u64, Ordering::Relaxed);
@@ -471,10 +685,17 @@ fn run_request(reader: &Reader, req: &QueryRequest) -> QueryResponse {
     let t0 = Instant::now();
     let mut resp = QueryResponse {
         generation: req.generation,
+        aux: req.aux,
         total: None,
         pages: Vec::new(),
         games: None,
         folders: None,
+        groups: None,
+        tags: None,
+        collections: None,
+        tags_of: None,
+        note: None,
+        rule_problems: None,
         db_ms: 0.0,
         error: None,
     };
@@ -489,6 +710,29 @@ fn run_request(reader: &Reader, req: &QueryRequest) -> QueryResponse {
         if req.want_facets {
             resp.games = Some(reader.games()?);
             resp.folders = Some(reader.folders()?);
+        }
+        if req.want_groups {
+            resp.groups = Some(reader.group_counts(&req.query)?);
+        }
+        if req.want_org {
+            resp.tags = Some(reader.tags()?);
+            resp.collections = Some(reader.collections()?);
+        }
+        if !req.tags_of.is_empty() {
+            let ids: Vec<&str> = req.tags_of.iter().map(String::as_str).collect();
+            resp.tags_of = Some(reader.tags_of(&ids)?);
+        }
+        if let Some(i) = &req.note_of {
+            resp.note = Some((i.clone(), reader.note(i)?));
+        }
+        if let Some(rule) = &req.check_rule {
+            resp.rule_problems = Some(
+                reader
+                    .rule_problems(rule)?
+                    .into_iter()
+                    .map(|e| e.to_string())
+                    .collect(),
+            );
         }
         Ok(())
     };
@@ -528,5 +772,32 @@ fn query_loop(reader: &Reader, inner: &QInner, wake: Option<&Wakeup>) {
         if let Some(w) = wake {
             w();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clips_acc, clips_gen};
+
+    #[test]
+    fn polish_plural_forms_of_clip_counts() {
+        let acc: Vec<String> = [0, 1, 2, 4, 5, 12, 14, 22, 25, 112].map(clips_acc).into();
+        assert_eq!(
+            acc,
+            [
+                "0 klipów",
+                "1 klip",
+                "2 klipy",
+                "4 klipy",
+                "5 klipów",
+                "12 klipów",
+                "14 klipów",
+                "22 klipy",
+                "25 klipów",
+                "112 klipów"
+            ]
+        );
+        assert_eq!(clips_gen(1), "1 klipu");
+        assert_eq!(clips_gen(2), "2 klipów");
     }
 }

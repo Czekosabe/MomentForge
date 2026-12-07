@@ -4,7 +4,8 @@
 //! ```text
 //! mf-libtool bench-core  --corpus DIR --work DIR [--out FILE] [--bulk N]     LIB-01 … LIB-07, LIB-15 (real files)
 //! mf-libtool bench-scale --work DIR [--sizes 1000,50000] [--seed N] [--out FILE]   LIB-08 … LIB-10 (synthetic records in SQLite)
-//! mf-libtool gen-db      --db FILE --n N [--seed N]                          writes a synthetic library
+//! mf-libtool gen-db      --db FILE --n N [--seed N] [--org]                  writes a synthetic library (--org: also tags, collections, notes, Task 023)
+//! mf-libtool seed-smart  --db FILE --name NAME --rule TEXT                   stores a smart collection from the compact rule text (Task 023; isolated databases only)
 //! mf-libtool make-real-library --corpus DIR --links DIR --library-dir DIR --n N [--out FILE]   N hard links to real corpus files in 6 game folders, indexed by the real scanner
 //! mf-libtool hold        --db FILE --secs S                                  opens the library, runs one query, idles (memory sampling by a caller)
 //! mf-libtool probe-files --list FILE [--out FILE]                            read-only metadata of the listed files (one path per line); output labelled clip-N, no paths
@@ -1063,6 +1064,7 @@ fn bench_scale(args: &[String]) -> Res<J> {
                     pages: vec![(0, 60)],
                     want_count: true,
                     want_facets: false,
+                    ..QueryRequest::default()
                 });
                 loop {
                     if svc.poll().iter().any(|r| r.generation == gen_no) {
@@ -1097,6 +1099,7 @@ fn bench_scale(args: &[String]) -> Res<J> {
                 pages: vec![(0, 60)],
                 want_count: true,
                 want_facets: false,
+                ..QueryRequest::default()
             });
         }
         let mut seen: Vec<u64> = Vec::new();
@@ -1181,13 +1184,85 @@ fn gen_db(args: &[String]) -> Res<J> {
         r"C:\synthetic-root",
     )?;
     let fill = ms(t);
+    let mut org = Vec::new();
+    if args.iter().any(|a| a == "--org") {
+        let t = Instant::now();
+        // deterministic organisation data by list position: 8 tags (about 18 % of the clips each), 6 collections, a note on every 20th clip
+        let rd = Reader::open(&db)?;
+        let mut all = Vec::new();
+        let mut off = 0;
+        loop {
+            let page = rd.page(&ClipQuery::default(), off, 1000)?;
+            if page.is_empty() {
+                break;
+            }
+            off += page.len() as i64;
+            all.extend(page.into_iter().map(|c| c.id));
+        }
+        let tags: Vec<_> = (1..=8)
+            .map(|k| lib.get_or_create_tag(&format!("Tag {k}")))
+            .collect::<Result<_, _>>()?;
+        let cols: Vec<_> = (1..=6)
+            .map(|k| lib.create_collection(&format!("Kolekcja {k}")))
+            .collect::<Result<_, _>>()?;
+        for (k, t) in tags.iter().enumerate() {
+            let ids: Vec<i64> = all
+                .iter()
+                .enumerate()
+                .filter(|(pos, _)| (pos * 7 + k + 1) % 11 < 2)
+                .map(|(_, id)| *id)
+                .collect();
+            for chunk in ids.chunks(library::organize::MAX_BULK) {
+                lib.assign_tag(chunk, t.id, true)?;
+            }
+        }
+        for (k, c) in cols.iter().enumerate() {
+            let ids: Vec<i64> = all
+                .iter()
+                .enumerate()
+                .filter(|(pos, _)| (pos + 1) % (k + 10) == 0)
+                .map(|(_, id)| *id)
+                .collect();
+            for chunk in ids.chunks(library::organize::MAX_BULK) {
+                lib.collection_members(c.id, chunk, true)?;
+            }
+        }
+        for (pos, id) in all.iter().enumerate() {
+            if (pos + 1) % 20 == 0 {
+                lib.set_note(*id, &format!("notatka do klipu {pos}: boss"))?;
+            }
+        }
+        org.push(("org_seed_ms", n(ms(t))));
+        org.push(("tags", i(tags.len())));
+        org.push(("collections", i(cols.len())));
+    }
     lib.close()?;
-    Ok(o(vec![
+    let mut out = vec![
         ("db", s(db.display().to_string())),
         ("clips", i(count)),
         ("fill_ms", n(fill)),
         ("db_bytes", i(db_files_bytes(&db))),
-    ]))
+    ];
+    out.extend(org);
+    Ok(o(out))
+}
+
+/// Stores a smart collection (an isolated database only; used to prepare a window scenario). The rule text is the compact form of
+/// `library::rules::Rule::encode`; it is decoded and validated first, so nothing unreadable is ever stored.
+fn seed_smart(args: &[String]) -> Res<J> {
+    let db = PathBuf::from(arg(args, "--db").ok_or("--db required")?);
+    let name = arg(args, "--name").ok_or("--name required")?;
+    let text = arg(args, "--rule").ok_or("--rule required")?;
+    let rule = library::rules::Rule::decode(&text).map_err(|e| e.to_string())?;
+    let store = library::views::ViewStore::open(&db)?;
+    let spec = library::views::ViewSpec {
+        name: name.clone(),
+        smart: true,
+        rule: Some(rule),
+        ..library::views::ViewSpec::default()
+    };
+    let id = store.save(&spec)?;
+    Ok(o(vec![("id", i(id)), ("name", s(name))]))
 }
 
 /// Creates `n` hard links to the real corpus files (no data is copied) below `out`, spread over six game folders, then adds those folders to a new
@@ -1290,6 +1365,7 @@ fn hold(args: &[String]) -> Res<J> {
         pages: vec![(0, 60)],
         want_count: true,
         want_facets: true,
+        ..QueryRequest::default()
     });
     let t = Instant::now();
     while svc.poll().is_empty() && t.elapsed() < Duration::from_secs(30) {
@@ -1490,6 +1566,7 @@ fn main() {
         "bench-core" => bench_core(&args),
         "bench-scale" => bench_scale(&args),
         "gen-db" => gen_db(&args),
+        "seed-smart" => seed_smart(&args),
         "make-real-library" => make_real_library(&args),
         "hold" => hold(&args),
         _ => {

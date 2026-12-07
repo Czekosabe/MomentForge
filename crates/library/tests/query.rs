@@ -205,6 +205,7 @@ fn query_service_discards_stale_requests_and_answers_the_latest() {
         pages: vec![(0, 50)],
         want_count: true,
         want_facets: generation == 1,
+        ..QueryRequest::default()
     };
     // many requests in a burst: only newer generations survive in the queue
     for g in 1..=40 {

@@ -8,6 +8,8 @@
 
 > **Aktualizacja Task 010 (Phase 02-B, 2026-12-02, checkpoint rozwojowy opublikowany w Task 011):** REQ-LIB-12 (niedostępne dyski/foldery — dane użytkownika nie są tracone: testy PASS, [ADR 0018](adr/0018-clip-identity-user-data-and-migrations.md)) i REQ-LIB-04 (cache dyskowy 256 MiB, LRU, czyszczenie bez utraty danych użytkownika) — **zaimplementowane i zmierzone**; REQ-LIB-01 — natywne okno wyboru folderu (testy automatyczne; ręcznie niezweryfikowane); REQ-LIB-08 — wymaganie pamięciowe: **LIB-14R FAIL** (okno jako całość > 800 MiB, L-56). Raport: [Phase 02-B](phases/PHASE_02_B_LIBRARY_RELIABILITY.md).
 
+> **Aktualizacja Task 023 (2026-12-07, publikowane jako commit 20 po bramkach; [raport](phases/ADVANCED_LIBRARY_ORGANIZATION.md), D-131…D-138, ADR 0055):** zrealizowane w zakresie biblioteki (bez nowych identyfikatorów): REQ-LIB-19 (tagi, notatki, kolekcje; stan „edytowany” celowo nie jest udawany — „Nieukończone edycje” to klipy z zapisaną, nieukończoną edycją w magazynie edytora), REQ-LIB-21 (zbiorcze tagi, gra i ulubione na dokładnie zaznaczonych klipach), REQ-LIB-26 (wirtualne kolekcje = kolekcje ręczne i inteligentne), REQ-LIB-05 (grupowanie po grze, miesiącu i folderze; **grupowanie po tagu odroczone**, L-160). Dowody: ORG-* w raporcie; NOT RUN: edytor reguł w prawdziwym oknie (L-165).
+
 > **Status Phase 02-A (2026-12-02, wykonane lokalnie, niezatwierdzone):** REQ-LIB-01 (foldery, podfoldery), -03/-11 (import bez kopiowania), -04 (miniatury z budżetem na dysku), -05 (sortowanie, filtrowanie, wyszukiwanie, filtr gry i folderu; **bez grupowania po dacie i tagu**), -06 (metadane bez bitrate), -08 (wirtualizacja), -09 (biblioteka bez nagrywania), -10, -12, -13, -14 — **zaimplementowane i zmierzone** (zob. [raport](phases/PHASE_02_A_MEDIA_CORE_LIBRARY.md)); REQ-LIB-02 — **częściowo** (ręczny rescan wykrywa nowe/zmienione/brakujące; watcher i wykrywanie przeniesień **nie**); REQ-LIB-07 — **częściowo** (ulubione tak; „Pokaż w Eksploratorze” nie). Wymagania wydajnościowe: LIB-12 i LIB-14 mają FAIL w rejestrze (pamięć). Pozostałe wymagania bez zmian — status wymagań poza biblioteką nadal `NOT STARTED` poza PoC.
 
 | ID | Wymaganie | Pri | Faza |
@@ -165,9 +167,9 @@ Mapowanie wymagań → fazy → testy będzie utrzymywane w [TESTING.md](TESTING
 | REQ-LIB-16 | [E]/[D] Magazyn metadanych: kandydat SQLite z indeksami, aktualizacją inkrementalną i ograniczonymi zasobowo skanami (decyzja po PoC) | SHOULD | 02 |
 | REQ-LIB-17 | [W] Sortowanie i filtrowanie po grze, dacie i rozmiarze pliku | MUST | 02 |
 | REQ-LIB-18 | [K] Dodatkowe pola sortowania/filtrowania: nazwa, folder źródłowy, długość, rozdzielczość, FPS, kodek, kontener, liczba ścieżek audio | SHOULD | 02 |
-| REQ-LIB-19 | [K] Tagi; ulubione; klipy edytowane i nieedytowane | SHOULD | 02/04 |
+| REQ-LIB-19 | [K] Tagi; ulubione; klipy edytowane i nieedytowane | SHOULD | 02/04 — **Task 023:** tagi, notatki, ulubione i widok „Nieukończone edycje” zrealizowane (dane po tożsamości klipu, schemat v5) |
 | REQ-LIB-20 | [K] Wyszukiwanie tekstowe; łączenie wielu filtrów; sortowanie rosnące i malejące | SHOULD | 02 |
-| REQ-LIB-21 | [K] Ręczne przypisanie gry; zbiorcze przypisywanie tagów i gier | SHOULD | 02 |
+| REQ-LIB-21 | [K] Ręczne przypisanie gry; zbiorcze przypisywanie tagów i gier | SHOULD | 02 — **Task 023:** zbiorcze tagi/kolekcje/ulubione/gra na zaznaczonych klipach (≤ 5 000) |
 | REQ-LIB-22 | [K] Zapamiętywanie wybranych filtrów i sposobu sortowania | MAY | 02 |
 | REQ-LIB-23 | [W]/[K] Rozróżnienie daty utworzenia pliku, daty modyfikacji i rzeczywistej daty nagrania (jeśli dostępna) | MUST | 02 |
 | NO-LIB-01 | Nie zakładamy automatycznego rozpoznania gry dla każdego starszego pliku | — | — |

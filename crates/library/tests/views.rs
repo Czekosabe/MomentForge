@@ -386,11 +386,10 @@ fn a_view_written_by_a_newer_format_is_skipped_not_misread() {
 /// A genuine version-2 database: the file of a fresh library with the tables of the later versions removed (v3 adds `saved_views`, v4 adds
 /// `edit_projects`) and `user_version` set back to 2, holding user data that must survive.
 fn make_v2(db: &std::path::Path) {
-    let lib = Library::open(db).expect("create");
+    // a genuine version 2 file: only the first two migrations of this build are applied (no hand-made "downgrade")
+    let lib = Library::open_with(db, &library::db::MIGRATIONS[..2]).expect("create");
     lib.close().expect("close");
     let c = Connection::open(db).expect("raw");
-    c.execute_batch("DROP TABLE saved_views; DROP TABLE edit_projects; PRAGMA user_version = 2;")
-        .expect("downgrade to v2");
     c.execute(
         "INSERT INTO folders(id, uid, path, path_key, display_name, added_ms) VALUES(1, 'uid-a', 'D:\\vid\\A', 'd:\\vid\\a', 'A', 1000)",
         [],
@@ -436,11 +435,11 @@ fn a_real_v2_database_migrates_to_v3_keeping_every_row_and_leaves_a_restorable_v
     let lib = Library::open(&db).expect("migrate");
     assert_eq!(
         lib.schema_version().expect("v"),
-        4,
-        "literal: the newest schema is exactly 4 (versions 3 and 4 are applied by the same open)"
+        5,
+        "literal: the newest schema is exactly 5 (versions 3, 4 and 5 are applied by the same open)"
     );
     lib.close().expect("close");
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
 
     let c = Connection::open(&db).expect("raw");
     // data survived
@@ -502,7 +501,7 @@ fn a_real_v2_database_migrates_to_v3_keeping_every_row_and_leaves_a_restorable_v
     assert_eq!(has_table, 0, "the copy is the old schema");
     // opening again is a no-op (no second copy, same version)
     Library::open(&db).expect("reopen").close().expect("close");
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
 }
 
 /// Task 017-U: version 4 only adds `edit_projects`; a genuine version-3 database (the fresh file with that table removed and `user_version` set back
@@ -520,18 +519,22 @@ fn a_real_v3_database_migrates_to_v4_keeping_every_row_and_adding_the_stored_edi
         .expect("close");
     {
         let c = Connection::open(&db).expect("raw");
-        c.execute_batch("DROP TABLE edit_projects; PRAGMA user_version = 3;")
-            .expect("downgrade to v3");
+        // take versions 5 and 4 away again (the tables each of them added), leaving a genuine version 3
+        c.execute_batch(
+            "DROP TABLE collection_clips; DROP TABLE collections; DROP TABLE clip_tags; DROP TABLE tags;
+             DROP TABLE edit_projects; PRAGMA user_version = 3;",
+        )
+        .expect("downgrade to v3");
     }
     assert_eq!(
         user_version(&db),
         3,
         "the starting point really is version 3"
     );
-    let lib = Library::open(&db).expect("migrate v3 -> v4");
-    assert_eq!(lib.schema_version().expect("v"), 4, "literal");
+    let lib = Library::open(&db).expect("migrate v3 -> newest");
+    assert_eq!(lib.schema_version().expect("v"), 5, "literal");
     lib.close().expect("close");
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     let c = Connection::open(&db).expect("raw");
     let (clips, favs): (i64, i64) = c
         .query_row(

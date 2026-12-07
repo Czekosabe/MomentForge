@@ -45,7 +45,34 @@ fn take_pwstr(p: PWSTR) -> Option<String> {
     s
 }
 
-/// The Known Folder `LocalAppData` (`C:\Users\<user>\AppData\Local`).
+/// Offset of local time from UTC in minutes (positive east of Greenwich), as Windows reports it for the current moment (daylight saving
+/// included). `0` when Windows cannot tell: dates then follow UTC and the user sees the UTC calendar day (never a wrong crash).
+#[must_use]
+pub fn local_utc_offset_min() -> i32 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `tz` is a valid, exclusively borrowed TIME_ZONE_INFORMATION that lives for the whole call; the function only writes into it.
+    let id = unsafe { GetTimeZoneInformation(&raw mut tz) };
+    const INVALID: u32 = 0xFFFF_FFFF;
+    const DAYLIGHT: u32 = 2;
+    if id == INVALID {
+        return 0;
+    }
+    let extra = if id == DAYLIGHT {
+        tz.DaylightBias
+    } else {
+        tz.StandardBias
+    };
+    // Windows: UTC = local + Bias (minutes), so the offset east of UTC is the negated sum
+    let off = -(tz.Bias + extra);
+    if (-14 * 60..=14 * 60).contains(&off) {
+        off
+    } else {
+        0
+    }
+}
+
+/// The Known Folder `LocalAppData` (the per-user `AppData` `Local` folder, `%LOCALAPPDATA%`).
 ///
 /// # Errors
 /// The shell could not resolve the folder.

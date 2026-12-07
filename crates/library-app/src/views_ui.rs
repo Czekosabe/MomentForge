@@ -390,7 +390,6 @@ impl ViewsUi {
         current: impl Fn() -> ViewSpec,
     ) -> Option<ViewSpec> {
         let mut apply = None;
-        ui.heading("Widoki");
         if self.store.is_none() {
             ui.weak("Zapisane widoki są niedostępne (baza zajęta).");
             return None;
@@ -404,8 +403,19 @@ impl ViewsUi {
             ui.horizontal(|ui| {
                 let sel = self.selected_view == Some(v.id);
                 if ui
-                    .selectable_label(sel, crate::app::clip_chars(&v.spec.name, 24))
-                    .on_hover_text("Zastosuj ten widok (folder, filtry, sortowanie, układ)")
+                    .selectable_label(
+                        sel,
+                        format!(
+                            "{}{}",
+                            if v.spec.smart { "• " } else { "" },
+                            crate::app::clip_chars(&v.spec.name, 24)
+                        ),
+                    )
+                    .on_hover_text(if v.spec.smart {
+                        "Inteligentna kolekcja: reguła, która sama aktualizuje listę z indeksu"
+                    } else {
+                        "Zastosuj ten widok (folder, filtry, sortowanie, układ)"
+                    })
                     .clicked()
                 {
                     self.selected_view = Some(v.id);
@@ -514,6 +524,40 @@ impl ViewsUi {
             self.saved = s.list().unwrap_or_default();
         }
         apply
+    }
+
+    /// Saves a smart collection (new, or the stored one `id` with a new name and rule). Returns the id of the stored view.
+    ///
+    /// # Errors
+    /// Text for the user (name taken, store busy, …).
+    pub fn save_smart(&mut self, id: Option<i64>, spec: &ViewSpec) -> Result<i64, String> {
+        let Some(s) = &self.store else {
+            return Err("Zapisane widoki są niedostępne (baza zajęta).".into());
+        };
+        if let Some(id) = id
+            && let Some(old) = self.saved.iter().find(|v| v.id == id)
+            && old.spec.name != spec.name
+        {
+            s.rename(id, &spec.name).map_err(|e| e.to_string())?;
+        }
+        let new_id = s.save(spec).map_err(|e| e.to_string())?;
+        self.saved = s.list().unwrap_or_default();
+        self.selected_view = Some(new_id);
+        Ok(new_id)
+    }
+
+    /// Deletes a stored view or smart collection (only its configuration).
+    pub fn delete_view(&mut self, id: i64) {
+        if let Some(s) = &self.store {
+            match s.delete(id) {
+                Ok(_) => self.message = Some("Usunięto kolekcję (nagrania nietknięte).".into()),
+                Err(e) => self.message = Some(format!("Nie usunięto: {e}")),
+            }
+            self.saved = s.list().unwrap_or_default();
+        }
+        if self.selected_view == Some(id) {
+            self.selected_view = None;
+        }
     }
 
     /// Records the unsaved current state as "last used" (debounced). `sig` changes whenever the query or the layout changed;

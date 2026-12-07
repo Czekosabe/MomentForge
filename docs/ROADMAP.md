@@ -13,13 +13,15 @@
 | 00 | Project Foundation | — | **ZAMKNIĘTA 2026-11-30 (zatwierdzona przez koordynatora)** — zob. [phases/PHASE_00_FOUNDATION.md](phases/PHASE_00_FOUNDATION.md#zamknięcie-phase-00) |
 | 01 | Technical Proof of Concept | 00 + zgoda na instalację Rust (udzielona, D-010) | **W TOKU — P01-0 wykonane** (toolchain + measurement harness + quality gate v1; raport: [phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md](phases/PHASE_01_P01_0_TOOLCHAIN_AND_HARNESS.md), oczekuje na przegląd koordynatora); **P01-0R wykonane; P01-A, P01-AR i Task 005 wykonane (niezatwierdzone; [raport końcowy](phases/PHASE_01_CAPTURE_FINAL_ACCEPTANCE.md)); P01-B…P01-Z NOT STARTED** |
 | 02 | Media Core & Library | 01 | **W TOKU** — 02-A checkpoint rozwojowy opublikowany (D-053); 02-B (Task 010) opublikowana jako checkpoint rozwojowy; LIB-14R FAIL |
-| 03 | Media Player | 02 (probe/media-core), 01-G | NOT STARTED |
-| 04 | Clip Editor | 03 | NOT STARTED |
-| 05 | Export Engine | 02, 04 | NOT STARTED |
+| 03 | Media Player | 02 (probe/media-core), 01-G | **WYKONANA jako checkpoint rozwojowy** (03-A, 03-A2, 03-B; Task 011–013; dopracowanie seeku w Task 020–022) — nie ukończony produkt |
+| 04 | Clip Editor | 03 | **WYKONANA jako checkpoint rozwojowy** (04-A zapis szybki, 04-B zapis dokładny; Task 013–014; UX w Task 017–019) |
+| 05 | Export Engine | 02, 04 | **WYKONANA jako checkpoint rozwojowy** (05-A silnik eksportu, 05-B domknięcie; Task 015–016) |
 | 06 | Recording Engine | 01 (wyniki PoC), 02 | NOT STARTED |
 | 07 | Instant Replay | 06 | NOT STARTED |
 | 08 | Performance & Reliability | 02–07 | NOT STARTED |
 | 09 | Release & Integrations | 08 | NOT STARTED |
+
+*Stan bieżący (2026-12-07):* kolumna „Status” dla faz 01–02 zawiera wpisy historyczne z czasu ich realizacji. Poza numeracją faz rozwijano bibliotekę i edytor (Task 017–023: UX, praktyczna walidacja, smart rendering jako eksperyment, **organizacja biblioteki — tagi, notatki, kolekcje ręczne i inteligentne, grupowanie, operacje zbiorcze; Task 023, [raport](phases/ADVANCED_LIBRARY_ORGANIZATION.md)**). Nagrywanie (06), Instant Replay (07), Game Discovery i instalator pozostają niezaczęte i wymagają osobnych zadań.
 
 ---
 

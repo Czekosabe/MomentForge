@@ -1,6 +1,6 @@
 # Task 022 — Smart Rendering Final Evaluation, Safe Playback & Validation Efficiency
 
-> Raport fazy. Status: **wykonany lokalnie; publikacja po bramkach (D-109, ADR 0052)**. Poprzednik: [SAFE_SMART_RENDERING.md](SAFE_SMART_RENDERING.md) (Task 021).
+> Raport fazy. Status: **zamknięty i opublikowany** jako commit 19 `a3d701c` (`fix(media): harden exact seeking and smart render verification`); wyniki poniżej są historyczne (stan na dzień Task 022). Poprzednik: [SAFE_SMART_RENDERING.md](SAFE_SMART_RENDERING.md) (Task 021).
 > Smart rendering **nie jest funkcją produktu** (D-120, D-125). Nie zmieniono zapisu szybkiego ani dokładnego, nie dodano opcji w interfejsie.
 > Statusy wyłącznie PASS / FAIL / BLOCKED / NOT RUN / N/A. Wszystkie liczby pochodzą z plików wyników w `perf-results/task022/official/` (katalog ignorowany przez Git; dane prywatnych kopii nie są publikowane).
 

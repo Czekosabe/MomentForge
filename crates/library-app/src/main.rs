@@ -26,9 +26,11 @@ mod export_ui;
 mod fswatch;
 mod ioprobe;
 mod memprofile;
+mod org_ui;
 mod png_out;
 mod recovery_script;
 mod renderprobe;
+mod rule_editor;
 mod theme;
 mod thumbgen;
 mod video;
@@ -132,6 +134,8 @@ pub struct Args {
     pub selftest_shot: bool,
     /// Scripted recovery check (`make`, `check`, `discard`; Task 017-U).
     pub recovery_selftest: Option<String>,
+    /// `--shot-dir DIR` (Task 023): a scenario script asks for a screenshot of this window by creating `DIR/<name>.req`; the answer is `DIR/<name>.png`.
+    pub shot_dir: Option<PathBuf>,
     /// The synthetic clip of the recovery check.
     pub recovery_file: Option<PathBuf>,
     /// Expectation file written by `make` and read by `check`.
@@ -206,6 +210,7 @@ fn parse_args() -> Args {
         selftest_cycles: num("--selftest-cycles").map_or(0, |v| v as u32),
         selftest_shot: argv.iter().any(|a| a == "--selftest-shot"),
         recovery_selftest: get("--recovery-selftest"),
+        shot_dir: get("--shot-dir").map(PathBuf::from),
         recovery_file: get("--recovery-file").map(PathBuf::from),
         recovery_expect: get("--recovery-expect").map(PathBuf::from),
         recovery_state: get("--recovery-state"),

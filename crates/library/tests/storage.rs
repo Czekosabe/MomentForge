@@ -3,7 +3,7 @@
 mod common;
 
 use common::{TestDir, good_mp4, set_age, write_aged};
-use library::db::{MIGRATIONS, Migration, SCHEMA_V3, SCHEMA_V4};
+use library::db::{MIGRATIONS, Migration, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5};
 use library::query::{ClipQuery, GameFilter, Reader};
 use library::scanner::ScanOptions;
 use library::{Library, LibraryError};
@@ -195,8 +195,9 @@ fn migrations_upgrade_in_place_roll_back_on_failure_and_refuse_newer_files() {
         }) => {}
         other => panic!("expected SchemaTooNew, got {other:?}"),
     }
-    // the production list ends with the newest schema (Task 017-U: version 4 added the stored edits) and still contains version 3
-    assert!(MIGRATIONS.last().is_some_and(|m| m.sql == SCHEMA_V4));
+    // the production list ends with the newest schema (Task 023: version 5 added tags and collections) and still contains versions 3 and 4
+    assert!(MIGRATIONS.last().is_some_and(|m| m.sql == SCHEMA_V5));
+    assert!(MIGRATIONS.iter().any(|m| m.sql == SCHEMA_V4));
     assert!(MIGRATIONS.iter().any(|m| m.sql == SCHEMA_V3));
 }
 

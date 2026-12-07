@@ -4,6 +4,7 @@
 //! is followed by the row id in the same direction, so equal values keep a deterministic order and paging never repeats or skips a row.
 
 use crate::db::{ClipState, FolderInfo, LibraryError, Result, check_db_location, list_folders};
+use crate::rules::{Compiled, fold};
 use media_core::model::MetaState;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
@@ -123,6 +124,42 @@ pub struct DirFilter {
     pub subfolders: bool,
 }
 
+/// How the list is grouped (Task 023, REQ-LIB-05). The groups are contiguous runs of ONE ordering (the group key first, the chosen sort inside), so
+/// paging, counting and the virtual list work unchanged; a clip is in exactly one group (the folder group uses the clip's primary folder), so the
+/// number of clips is the sum of the group counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupBy {
+    /// By game (clips without game information form their own group, listed last).
+    Game,
+    /// By calendar month of the sorting date, in local time (`utc_offset_min` of the query).
+    Month,
+    /// By the clip's primary folder.
+    Folder,
+}
+
+/// The result of compiling a smart-collection rule for one query.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum RuleFilter {
+    /// No rule.
+    #[default]
+    None,
+    /// A valid, compiled rule.
+    Active(Compiled),
+    /// The rule is invalid or refers to something that no longer exists: the list is EMPTY and the message explains why (never "show everything").
+    Invalid(String),
+}
+
+/// One group of a grouped list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCount {
+    /// Stable key (`""` = the group of clips without the property).
+    pub key: String,
+    /// Text to show.
+    pub label: String,
+    /// Clips in the group.
+    pub clips: i64,
+}
+
 /// A complete description of what the list shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipQuery {
@@ -150,6 +187,18 @@ pub struct ClipQuery {
     pub search: String,
     /// Hide clips that are missing or unavailable.
     pub only_available: bool,
+    /// Smart-collection rule (combined with everything above by AND).
+    pub rule: RuleFilter,
+    /// Only clips with this tag (id).
+    pub tag: Option<i64>,
+    /// Only members of this manual collection (id).
+    pub collection: Option<i64>,
+    /// The search text also looks into the user's notes (default: file names only).
+    pub search_notes: bool,
+    /// Grouping (changes the order: group key first).
+    pub group_by: Option<GroupBy>,
+    /// Local UTC offset in minutes, used by [`GroupBy::Month`].
+    pub utc_offset_min: i32,
 }
 
 impl Default for ClipQuery {
@@ -167,6 +216,12 @@ impl Default for ClipQuery {
             date_to_ms: None,
             search: String::new(),
             only_available: false,
+            rule: RuleFilter::None,
+            tag: None,
+            collection: None,
+            search_notes: false,
+            group_by: None,
+            utc_offset_min: 0,
         }
     }
 }
@@ -245,8 +300,33 @@ impl ClipQuery {
         }
         let s = self.search.trim();
         if !s.is_empty() {
-            w.push("c.name_key LIKE ? ESCAPE '\\'".into());
-            p.push(Value::Text(format!("%{}%", like_escape(&s.to_lowercase()))));
+            let pat = Value::Text(format!("%{}%", like_escape(&fold(s))));
+            if self.search_notes {
+                w.push("(c.name_key LIKE ? ESCAPE '\\' OR COALESCE(mf_fold(u.note) LIKE ? ESCAPE '\\', 0))".into());
+                p.push(pat.clone());
+            } else {
+                w.push("c.name_key LIKE ? ESCAPE '\\'".into());
+            }
+            p.push(pat);
+        }
+        if let Some(t) = self.tag {
+            w.push(
+                "EXISTS (SELECT 1 FROM clip_tags t WHERE t.identity = c.identity AND t.tag_id = ?)"
+                    .into(),
+            );
+            p.push(Value::Integer(t));
+        }
+        if let Some(k) = self.collection {
+            w.push("EXISTS (SELECT 1 FROM collection_clips m WHERE m.identity = c.identity AND m.collection_id = ?)".into());
+            p.push(Value::Integer(k));
+        }
+        match &self.rule {
+            RuleFilter::None => {}
+            RuleFilter::Active(c) => {
+                w.push(c.sql.clone());
+                p.extend(c.params.iter().cloned());
+            }
+            RuleFilter::Invalid(_) => w.push("0".into()),
         }
         if self.only_available {
             w.push("c.availability = 1".into());
@@ -258,9 +338,63 @@ impl ClipQuery {
         }
     }
 
+    /// The query needs `user_data` (favourite filter, a rule that reads it, or a search in notes).
+    fn needs_user(&self) -> bool {
+        self.favorites_only
+            || (self.search_notes && !self.search.trim().is_empty())
+            || matches!(&self.rule, RuleFilter::Active(c) if c.uses_user)
+    }
+
+    fn user_join(&self) -> &'static str {
+        if self.needs_user() {
+            " LEFT JOIN user_data u ON u.identity = c.identity"
+        } else {
+            ""
+        }
+    }
+
+    fn group_joins(&self) -> &'static str {
+        if self.group_by == Some(GroupBy::Folder) {
+            " LEFT JOIN folders gf ON gf.id = c.folder_id"
+        } else {
+            ""
+        }
+    }
+
+    fn month_expr(&self) -> String {
+        format!(
+            "COALESCE(strftime('%Y-%m', (c.sort_date_ms + {}) / 1000, 'unixepoch'), '')",
+            i64::from(self.utc_offset_min) * 60_000
+        )
+    }
+
+    /// Group part of the ordering (empty without grouping).
+    fn group_order(&self) -> String {
+        let dir = if self.descending { "DESC" } else { "ASC" };
+        match self.group_by {
+            None => String::new(),
+            Some(GroupBy::Game) => "c.game IS NULL, c.game COLLATE NOCASE, c.game, ".into(),
+            Some(GroupBy::Month) => format!("{} {dir}, ", self.month_expr()),
+            Some(GroupBy::Folder) => "gf.display_name COLLATE NOCASE, c.folder_id, ".into(),
+        }
+    }
+
     fn order_clause(&self) -> String {
         let dir = if self.descending { "DESC" } else { "ASC" };
-        format!(" ORDER BY {} {dir}, c.id {dir}", self.sort.column())
+        format!(
+            " ORDER BY {}{} {dir}, c.id {dir}",
+            self.group_order(),
+            self.sort.column()
+        )
+    }
+
+    /// Why the list is empty although clips exist, when the cause is the rule itself.
+    #[must_use]
+    pub fn rule_problem(&self) -> Option<&str> {
+        match &self.rule {
+            RuleFilter::Invalid(m) => Some(m.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -314,11 +448,13 @@ pub struct ClipRow {
     /// Content identity of the file (`fp2-…`; a placeholder such as `wip-`/`weak-`/`legacy-` until the file could be fingerprinted). This, not
     /// [`ClipRow::uid`], is what user data and stored edits are keyed by. Empty only for a row without an identity.
     pub identity: String,
+    /// The user wrote a note for this clip (the text itself is read on demand with `Reader::note`).
+    pub has_note: bool,
 }
 
 const ROW_COLUMNS: &str = "c.id, c.uid, c.path, c.file_name, c.folder_id, c.size_bytes, c.created_ms, c.modified_ms, c.recorded_ms, c.sort_date_ms,
     c.duration_ms, c.container, c.video_codec, c.width, c.height, c.fps_milli, c.audio_tracks, c.game, c.meta_state, c.meta_error,
-    c.availability, COALESCE(u.favorite, 0), COALESCE(c.identity, '')";
+    c.availability, COALESCE(u.favorite, 0), COALESCE(c.identity, ''), (u.note IS NOT NULL AND u.note <> '')";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
     Ok(ClipRow {
@@ -345,6 +481,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
         state: ClipState::from_i64(r.get(20)?),
         favorite: r.get::<_, i64>(21)? != 0,
         identity: r.get(22)?,
+        has_note: r.get::<_, i64>(23)? != 0,
     })
 }
 
@@ -365,7 +502,25 @@ pub type GameCounts = Vec<(Option<String>, i64)>;
 /// A read-only connection to the library.
 #[derive(Debug)]
 pub struct Reader {
-    conn: Connection,
+    pub(crate) conn: Connection,
+}
+
+/// Registers the scalar functions the rule compiler relies on (`mf_fold`: Unicode case folding; deterministic, so SQLite may cache it).
+pub(crate) fn register_functions(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "mf_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get_raw(0)
+                .as_str_or_null()
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
+                .map(fold))
+        },
+    )?;
+    Ok(())
 }
 
 impl Reader {
@@ -381,6 +536,7 @@ impl Reader {
         )?;
         conn.busy_timeout(Duration::from_millis(5000))?;
         conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON; PRAGMA cache_size = -8192; PRAGMA temp_store = MEMORY;")?;
+        register_functions(&conn)?;
         Ok(Self { conn })
     }
 
@@ -390,11 +546,7 @@ impl Reader {
     /// SQLite errors.
     pub fn count(&self, q: &ClipQuery) -> Result<i64> {
         let (w, p) = q.where_clause();
-        let join = if q.favorites_only {
-            " LEFT JOIN user_data u ON u.identity = c.identity"
-        } else {
-            ""
-        };
+        let join = q.user_join();
         let sql = format!("SELECT COUNT(*) FROM clips c{join}{w}");
         Ok(self
             .conn
@@ -409,13 +561,28 @@ impl Reader {
     pub fn page(&self, q: &ClipQuery, offset: i64, limit: i64) -> Result<Vec<ClipRow>> {
         let (w, mut p) = q.where_clause();
         let sql = format!(
-            "SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN user_data u ON u.identity = c.identity{w}{} LIMIT ? OFFSET ?",
+            "SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN user_data u ON u.identity = c.identity{}{w}{} LIMIT ? OFFSET ?",
+            q.group_joins(),
             q.order_clause()
         );
         p.push(Value::Integer(limit.clamp(0, 1000)));
         p.push(Value::Integer(offset.max(0)));
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(params_from_iter(p.iter()), map_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// The query plan SQLite chooses for the count and the first page of `q` (diagnostics and the scale tests: filters by tag or collection must
+    /// SEARCH an index, never SCAN an organisation table).
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn explain(&self, q: &ClipQuery) -> Result<Vec<String>> {
+        let (w, p) = q.where_clause();
+        let join = q.user_join();
+        let sql = format!("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM clips c{join}{w}");
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(p.iter()), |r| r.get::<_, String>(3))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -430,6 +597,51 @@ impl Reader {
         let mut st = self.conn.prepare(&sql)?;
         let mut rows = st.query_map([id], map_row)?;
         rows.next().transpose().map_err(LibraryError::from)
+    }
+
+    /// The groups of a grouped query, in list order, with their clip counts (their sum is `count(q)`: a clip is in exactly one group). Empty without
+    /// grouping.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn group_counts(&self, q: &ClipQuery) -> Result<Vec<GroupCount>> {
+        let Some(by) = q.group_by else {
+            return Ok(Vec::new());
+        };
+        let (w, p) = q.where_clause();
+        let dir = if q.descending { "DESC" } else { "ASC" };
+        let (key, label, group, order) = match by {
+            GroupBy::Game => (
+                "COALESCE(c.game, '')".to_string(),
+                "COALESCE(c.game, '')".to_string(),
+                "c.game".to_string(),
+                "c.game IS NULL, c.game COLLATE NOCASE, c.game".to_string(),
+            ),
+            GroupBy::Month => {
+                let e = q.month_expr();
+                (e.clone(), e.clone(), e.clone(), format!("{e} {dir}"))
+            }
+            GroupBy::Folder => (
+                "CAST(c.folder_id AS TEXT)".to_string(),
+                "COALESCE(gf.display_name, '')".to_string(),
+                "c.folder_id".to_string(),
+                "gf.display_name COLLATE NOCASE, c.folder_id".to_string(),
+            ),
+        };
+        let sql = format!(
+            "SELECT {key}, {label}, COUNT(*) FROM clips c{}{}{w} GROUP BY {group} ORDER BY {order}",
+            q.user_join(),
+            q.group_joins()
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(p.iter()), |r| {
+            Ok(GroupCount {
+                key: r.get(0)?,
+                label: r.get(1)?,
+                clips: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Games present in the library with counts; the entry for `None` is the "no game information" category.

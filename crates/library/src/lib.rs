@@ -4,9 +4,11 @@
 
 pub mod db;
 pub mod identity;
+pub mod organize;
 pub mod paths;
 pub mod projects;
 pub mod query;
+pub mod rules;
 pub mod scanner;
 pub mod service;
 pub mod synth;

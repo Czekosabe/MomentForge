@@ -9,15 +9,18 @@
 //! The last used view is kept in the `meta` table under [`LAST_VIEW_KEY`].
 
 use crate::db::{FolderInfo, LibraryError, Result, check_db_location};
-use crate::query::{ClipQuery, DirFilter, FolderScope, GameFilter, SortKey};
+use crate::query::{ClipQuery, DirFilter, FolderScope, GameFilter, GroupBy, RuleFilter, SortKey};
+use crate::rules::{Rule, RuleEnv};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
 
 /// `meta` key of the last used (possibly unsaved) view.
 pub const LAST_VIEW_KEY: &str = "ui.last_view";
-/// Format version written by this build.
-pub const VIEW_FORMAT: u32 = 1;
+/// Newest format version this build understands. Views without Task 023 features are still written as version 1 (an older build keeps reading them);
+/// a view that uses a rule, a tag, a collection, a notes search or grouping is written as version 2, which an older build REFUSES instead of showing
+/// it without the condition it cannot understand (a result that silently grew would be wrong).
+pub const VIEW_FORMAT: u32 = 2;
 
 /// Folder selection of a view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,78 @@ pub struct ViewSpec {
     pub descending: bool,
     /// List layout instead of the grid.
     pub list_mode: bool,
+    /// Smart collection: a view that is meant to be used as a rule-based collection (it may still have an empty rule = every clip).
+    pub smart: bool,
+    /// The typed rule of a smart collection (ANDed with the folder, game, favourite and search settings above).
+    pub rule: Option<Rule>,
+    /// The stored rule could not be read (text of the problem): the view then shows NOTHING and says why, it never ignores the rule.
+    pub rule_error: Option<String>,
+    /// Only clips with this tag (id).
+    pub tag: Option<i64>,
+    /// Only members of this manual collection (id).
+    pub collection: Option<i64>,
+    /// The search text also looks into notes.
+    pub search_notes: bool,
+    /// Grouping.
+    pub group_by: Option<GroupBy>,
+}
+
+impl ViewSpec {
+    fn uses_v2(&self) -> bool {
+        self.smart
+            || self.rule.is_some()
+            || self.rule_error.is_some()
+            || self.tag.is_some()
+            || self.collection.is_some()
+            || self.search_notes
+            || self.group_by.is_some()
+    }
+
+    /// Adds the Task 023 parts to a spec made by [`ViewSpec::from_query`].
+    #[must_use]
+    pub fn with_organization(
+        mut self,
+        smart: bool,
+        rule: Option<Rule>,
+        tag: Option<i64>,
+        collection: Option<i64>,
+        search_notes: bool,
+        group_by: Option<GroupBy>,
+    ) -> Self {
+        self.smart = smart;
+        self.rule = rule;
+        self.tag = tag;
+        self.collection = collection;
+        self.search_notes = search_notes;
+        self.group_by = group_by;
+        self
+    }
+}
+
+impl ViewSpec {
+    /// Carries an unreadable rule along (it is stored as unreadable and shows nothing; it never becomes "no rule").
+    #[must_use]
+    pub fn with_rule_error(mut self, rule_error: Option<String>) -> Self {
+        self.rule_error = rule_error;
+        self
+    }
+}
+
+fn group_id(g: GroupBy) -> &'static str {
+    match g {
+        GroupBy::Game => "game",
+        GroupBy::Month => "month",
+        GroupBy::Folder => "folder",
+    }
+}
+
+fn group_from_id(s: &str) -> Option<GroupBy> {
+    Some(match s {
+        "game" => GroupBy::Game,
+        "month" => GroupBy::Month,
+        "folder" => GroupBy::Folder,
+        _ => return None,
+    })
 }
 
 impl Default for ViewSpec {
@@ -77,6 +152,13 @@ impl Default for ViewSpec {
             sort: SortKey::Date,
             descending: true,
             list_mode: false,
+            smart: false,
+            rule: None,
+            rule_error: None,
+            tag: None,
+            collection: None,
+            search_notes: false,
+            group_by: None,
         }
     }
 }
@@ -151,7 +233,7 @@ impl ViewSpec {
     /// Serialises the configuration.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut o = format!("v={VIEW_FORMAT}\n");
+        let mut o = format!("v={}\n", if self.uses_v2() { 2 } else { 1 });
         match &self.folders {
             ViewFolders::All => o.push_str("folders=all\n"),
             ViewFolders::Selected(uids) => {
@@ -180,6 +262,27 @@ impl ViewSpec {
             u8::from(self.descending),
             u8::from(self.list_mode)
         ));
+        if self.smart {
+            o.push_str("smart=1\n");
+        }
+        if let Some(r) = &self.rule {
+            o.push_str(&format!("rule={}\n", esc(&r.encode())));
+        } else if self.rule_error.is_some() {
+            // an unreadable rule stays unreadable after a restart (it must never turn into "no rule", which shows every clip)
+            o.push_str("rule=%21\n");
+        }
+        if let Some(t) = self.tag {
+            o.push_str(&format!("tag={t}\n"));
+        }
+        if let Some(c) = self.collection {
+            o.push_str(&format!("collection={c}\n"));
+        }
+        if self.search_notes {
+            o.push_str("search_notes=1\n");
+        }
+        if let Some(g) = self.group_by {
+            o.push_str(&format!("group={}\n", group_id(g)));
+        }
         o
     }
 
@@ -222,6 +325,24 @@ impl ViewSpec {
                 }
                 "desc" => s.descending = v == "1",
                 "list" => s.list_mode = v == "1",
+                "smart" => s.smart = v == "1",
+                "rule" => match Rule::decode(&unesc(v)) {
+                    Ok(r) => s.rule = Some(r),
+                    Err(e) => s.rule_error = Some(e.to_string()),
+                },
+                "tag" => match v.parse::<i64>() {
+                    Ok(t) if t > 0 => s.tag = Some(t),
+                    _ => s.rule_error = Some("niepoprawny identyfikator tagu w widoku".into()),
+                },
+                "collection" => match v.parse::<i64>() {
+                    Ok(t) if t > 0 => s.collection = Some(t),
+                    _ => s.rule_error = Some("niepoprawny identyfikator kolekcji w widoku".into()),
+                },
+                "search_notes" => s.search_notes = v == "1",
+                "group" => match group_from_id(v) {
+                    Some(g) => s.group_by = Some(g),
+                    None => s.rule_error = Some(format!("nieznane grupowanie „{v}”")),
+                },
                 _ => {} // unknown key of a newer build of the same format: ignored
             }
         }
@@ -243,6 +364,19 @@ impl ViewSpec {
     /// (the folder was removed): they are simply not part of the selection, the user data of their clips is untouched, and the UI can tell the user.
     #[must_use]
     pub fn to_query(&self, folders: &[FolderInfo]) -> (ClipQuery, usize) {
+        self.to_query_with(
+            folders,
+            &RuleEnv {
+                now_ms: crate::paths::now_ms(),
+                utc_offset_min: 0,
+            },
+        )
+    }
+
+    /// Like [`ViewSpec::to_query`] with the clock and the local UTC offset used to resolve relative and absolute dates of the rule. The rule is
+    /// compiled here, at every evaluation, so "last 7 days" is always relative to NOW.
+    #[must_use]
+    pub fn to_query_with(&self, folders: &[FolderInfo], env: &RuleEnv) -> (ClipQuery, usize) {
         let mut unavailable = 0;
         let scope = match &self.folders {
             ViewFolders::All => FolderScope::All,
@@ -277,6 +411,19 @@ impl ViewSpec {
                 ViewGame::Named(g) => GameFilter::Named(g.clone()),
             },
             search: self.search.clone(),
+            tag: self.tag,
+            collection: self.collection,
+            search_notes: self.search_notes,
+            group_by: self.group_by,
+            utc_offset_min: env.utc_offset_min,
+            rule: match (&self.rule_error, &self.rule) {
+                (Some(e), _) => RuleFilter::Invalid(e.clone()),
+                (None, None) => RuleFilter::None,
+                (None, Some(r)) => match r.compile(env) {
+                    Ok(c) => RuleFilter::Active(c),
+                    Err(e) => RuleFilter::Invalid(e.to_string()),
+                },
+            },
             ..ClipQuery::default()
         };
         (q, unavailable)
@@ -311,6 +458,7 @@ impl ViewSpec {
             sort: q.sort,
             descending: q.descending,
             list_mode,
+            ..Self::default()
         }
     }
 }
@@ -506,9 +654,46 @@ mod tests {
             sort: SortKey::Resolution,
             descending: false,
             list_mode: true,
+            ..ViewSpec::default()
         };
         let d = ViewSpec::decode("Minecraft", &v.encode()).expect("decode");
         assert_eq!(d, v);
+        assert!(
+            v.encode().starts_with(
+                "v=1
+"
+            ),
+            "a view without Task 023 features stays format 1"
+        );
+    }
+
+    #[test]
+    fn organisation_fields_round_trip_in_format_2() {
+        let v = ViewSpec {
+            name: "Smart".into(),
+            smart: true,
+            rule: Some(Rule::Any(vec![
+                Rule::Cond(crate::rules::Cond::Favorite(true)),
+                Rule::Cond(crate::rules::Cond::Tags(
+                    crate::rules::TagMode::Any,
+                    vec![2, 7],
+                )),
+            ])),
+            tag: Some(4),
+            collection: Some(9),
+            search_notes: true,
+            group_by: Some(GroupBy::Folder),
+            ..ViewSpec::default()
+        };
+        let text = v.encode();
+        assert!(text.starts_with(
+            "v=2
+"
+        ));
+        assert_eq!(ViewSpec::decode("Smart", &text).expect("decode"), v);
+        // the build before this one (format 1) must refuse this text instead of ignoring the rule
+        let old_build_limit = 1_u32;
+        assert!(VIEW_FORMAT > old_build_limit);
     }
 
     #[test]

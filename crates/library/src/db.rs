@@ -235,6 +235,42 @@ CREATE TABLE edit_projects(
 ) WITHOUT ROWID;
 ";
 
+/// Version 5 (Task 023): tags and manual collections. Both hang on the clip IDENTITY (never on a path or a row id), exactly like favourites and notes in
+/// `user_data`, so a rename, a move, a re-added folder or a missing drive keeps them. Assignments carry no foreign key to `clips` on purpose: removing a
+/// folder from the index must not remove what the user organised. Deleting a tag or a collection removes only its own membership rows (`ON DELETE
+/// CASCADE`), never a clip, a note or an edit. `name_key` is the Unicode case-folded, whitespace-normalised name (see `organize::name_key`): SQLite
+/// `NOCASE` folds only ASCII. Smart collections are saved views with a rule (no table of their own); notes live in `user_data.note`.
+pub const SCHEMA_V5: &str = "
+CREATE TABLE tags(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL UNIQUE,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE clip_tags(
+  identity TEXT NOT NULL,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  added_ms INTEGER NOT NULL,
+  PRIMARY KEY(identity, tag_id)
+) WITHOUT ROWID;
+CREATE INDEX clip_tags_tag ON clip_tags(tag_id, identity);
+
+CREATE TABLE collections(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL UNIQUE,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE TABLE collection_clips(
+  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  identity TEXT NOT NULL,
+  added_ms INTEGER NOT NULL,
+  PRIMARY KEY(collection_id, identity)
+) WITHOUT ROWID;
+CREATE INDEX collection_clips_identity ON collection_clips(identity, collection_id);
+";
+
 /// The migrations of this build, in order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -252,6 +288,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 4,
         sql: SCHEMA_V4,
+    },
+    Migration {
+        version: 5,
+        sql: SCHEMA_V5,
     },
 ];
 
@@ -899,6 +939,10 @@ pub(crate) struct ClipStmts<'t> {
     touch_user: rusqlite::Statement<'t>,
     rekey_user: rusqlite::Statement<'t>,
     rekey_user_at_path: rusqlite::Statement<'t>,
+    /// Task 023: tags and collection memberships follow the clip to its fingerprint exactly when its user data does (same proof of "same file";
+    /// tags are new in schema 5, so the pre-Task-011 `fp1` re-add-at-path case has nothing to move).
+    rekey_tags: rusqlite::Statement<'t>,
+    rekey_collections: rusqlite::Statement<'t>,
 }
 
 impl<'t> ClipStmts<'t> {
@@ -946,6 +990,9 @@ impl<'t> ClipStmts<'t> {
             rekey_user_at_path: tx.prepare(
                 "UPDATE OR IGNORE user_data SET identity = ?2 WHERE identity = ?1 AND last_path = ?3",
             )?,
+            rekey_tags: tx.prepare("UPDATE OR IGNORE clip_tags SET identity = ?2 WHERE identity = ?1")?,
+            rekey_collections: tx
+                .prepare("UPDATE OR IGNORE collection_clips SET identity = ?2 WHERE identity = ?1")?,
         })
     }
 
@@ -1022,6 +1069,8 @@ impl<'t> ClipStmts<'t> {
                 || *prev == crate::identity::wip(w.key)
                 || *prev == crate::identity::weak(w.key, w.size, w.modified_ms))
         {
+            self.rekey_tags.execute(params![prev, w.identity])?;
+            self.rekey_collections.execute(params![prev, w.identity])?;
             self.rekey_user.execute(params![prev, w.identity])?;
         }
         // a file that is new to the library (folder re-added) but whose pre-Task-011 fingerprint still owns user data at this very path

@@ -465,7 +465,11 @@ mod tests {
             .unwrap();
         }
         let lib = Library::open(&db).unwrap();
-        assert_eq!(lib.schema_version().unwrap(), 4);
+        // every later migration runs too (4 adds `edit_projects`, 5 adds tags and collections); the version is the newest one this build knows
+        assert_eq!(
+            lib.schema_version().unwrap(),
+            crate::db::MIGRATIONS.last().map_or(0, |m| m.version)
+        );
         lib.close().unwrap();
         let c = Connection::open(&db).unwrap();
         let fav: i64 = c

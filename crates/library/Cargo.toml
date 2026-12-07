@@ -18,7 +18,7 @@ path = "src/bin/mf-libtool.rs"
 [dependencies]
 media-core = { path = "../media-core", version = "0.0.0" }
 # SQLite is compiled from the bundled amalgamation (owner consent, Task 009 dialog 2): no system SQLite, no DLL to distribute.
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "functions"] }
 
 [lints]
 workspace = true
