@@ -403,6 +403,9 @@ pub enum AudioRouting {
     Off,
 }
 
+/// Decoder threads of every input of an export/exact-save FFmpeg process (L-135).
+pub const EXPORT_DECODER_THREADS: &str = "2";
+
 /// [`common_args`] with an explicit audio routing.
 pub fn common_args_routed(
     prep: &Prepared,
@@ -434,6 +437,11 @@ pub fn common_args_routed(
     for seg in &file.segments {
         inputs.push("-ss".into());
         inputs.push(seek_seconds(seek_position(prep, seg)).into());
+        // L-135 (Task 019): the decoder of EACH input defaults to one frame thread per logical CPU, each holding its own picture buffers; the encoder is the
+        // limit of an export, so two threads decode 1080p60 far faster than needed. Measured on identical source/ranges/settings (the decoded pictures and the
+        // output are bit-identical: threading changes memory and speed, never the result).
+        inputs.push("-threads".into());
+        inputs.push(EXPORT_DECODER_THREADS.into());
         inputs.push("-i".into());
         let mut p = OsString::from("file:");
         p.push(input.as_os_str());

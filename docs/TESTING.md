@@ -171,7 +171,7 @@ Zasada Task 014: **kryteria zarejestrowane przed pomiarem** (w nagłówku skrypt
 | EDIT-25 duże źródło 4,76 GiB | `make-task014-large.ps1`, `run-task014-large.ps1` | 25a–d PASS, 25e FAIL (błąd kryterium, L-90) |
 | GATE-R01 stabilność Q-10 | `run-task014-gate.ps1` | A 5/5, B 2/2 PASS (po 2 powtórzonych przebiegach B z błędem oceny, L-90) |
 | FFI-R01 ABI/ładowanie | `check-ffmpeg-native.ps1` (+ `check-ffmpeg-offsets.ps1`) | PASS, WARN ACL folderu DLL |
-| PUB-R01 kontrola publikacji | `test-publication.ps1` (17 przypadków), `check-publication.ps1` | PASS |
+| PUB-R01 kontrola publikacji | `test-publication.ps1` (38 przypadków, w tym delegowana autoryzacja D-109), `check-publication.ps1` | PASS |
 | Zamrożone generacje | `test-freeze.ps1`, `freeze-measurement.ps1 -Action Check` | PASS |
 | Testy jednostkowe | `cargo test` | `edit-core` 90, `proc-job` 4 + 7, `editor` 11 + testy ignorowane z prawdziwym FFmpeg (`exact_verify`: odrzucenie obciętego/pustego/zepsutego/innego pliku — EDIT-23b) |
 
@@ -220,3 +220,7 @@ Materiał syntetyczny, izolowane bazy, własne procesy; wyniki: [LIBRARY_EDITOR_
 - **SharedTools:** test z prawdziwym zestawem FFmpeg (`#[ignore]`, `cargo test -p editor -- --ignored shared_tools_still_refuse`).
 - **Regresje końcowe:** `scripts/task017u-recovery-checks.ps1` (EDT-PROJECT-01), `scripts/task017u-ux-final.ps1` (UX-FINAL-01), `scripts/task017u-watch-window.ps1`, `scripts/task017u-c9-evaluator.ps1`, `scripts/run-task014-safety.ps1`; diagnostyka pamięci: `scripts/task017v-mem-diag.ps1`. Oficjalne przebiegi wyłącznie z zamrożonej generacji (`freeze-measurement.ps1`; Task 017-V: `g1` przerwana, `g2` pamięć, `g3` regresje).
 - **`test-gates.ps1`:** 87 przypadków; bieżące drzewo 87/87 PASS (przebieg 1: 86/87 FAIL zachowany, L-133).
+
+## Skrypty pomiarowe Task 019 (diagnostyka i weryfikacja w oknie rzeczywistym; nie są bramkami)
+`task019-mem-export.ps1` (szczyt pamięci drzewa procesów eksportu, próbkowanie co 150 ms, wszyscy potomkowie), `task019-mem-ablation.ps1` (ablacja pojedynczego procesu ffmpeg), `task019-encode-profiles.ps1` (rozmiar/PSNR/SSIM profili kodowania; kryteria w nagłówku), `task019-open-seek.ps1` (otwarcie/pierwsza klatka/seek na R01–R05), `task019-real-ux-l136-l137.ps1` (L-136/L-137 w oknie rzeczywistym, kryteria C1–C8 w nagłówku). Wszystkie rejestrują kryteria przed uruchomieniem, nie nadpisują wyników, usuwają wyłącznie własne foldery po sprawdzeniu ścieżki.
+

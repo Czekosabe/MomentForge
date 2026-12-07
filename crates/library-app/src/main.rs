@@ -28,6 +28,7 @@ mod memprofile;
 mod png_out;
 mod recovery_script;
 mod renderprobe;
+mod theme;
 mod thumbgen;
 mod video;
 mod views_ui;
@@ -215,6 +216,19 @@ fn parse_args() -> Args {
     }
 }
 
+/// The official MomentForge icon for the window and the taskbar: the owner's icon symbol (`ikona momentforge.png`) scaled to 256x256 (straight-alpha RGBA, see `docs/BRANDING.md`
+/// and `scripts/make-branding-icons.ps1`). The same icon is embedded in the executable by `build.rs`.
+fn official_icon() -> egui::IconData {
+    const RGBA: &[u8] = include_bytes!("../../../assets/branding/derived/window-icon-256.rgba");
+    const SIDE: u32 = 256;
+    debug_assert_eq!(RGBA.len(), (SIDE * SIDE * 4) as usize);
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: SIDE,
+        height: SIDE,
+    }
+}
+
 fn main() -> eframe::Result {
     let _ = MAIN_START.set(Instant::now());
     // headless cost profile (Task 010): no window, see `memprofile`
@@ -239,7 +253,8 @@ fn main() -> eframe::Result {
     let at_start = app::MemPoint::capture("process_main_start");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MomentForge — Biblioteka i odtwarzacz (Faza 03-A)")
+            .with_title("MomentForge — Biblioteka i edytor")
+            .with_icon(official_icon())
             .with_inner_size([args.window.0, args.window.1])
             .with_min_inner_size([760.0, 420.0]),
         renderer: eframe::Renderer::Wgpu,

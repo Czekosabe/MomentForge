@@ -30,7 +30,7 @@ const TILE: (u32, u32) = (library::thumbs::THUMB_W, library::thumbs::THUMB_H);
 /// Bytes of one thumbnail as an RGBA texture.
 const TILE_BYTES: usize = (library::thumbs::THUMB_W * library::thumbs::THUMB_H * 4) as usize;
 pub(crate) const PREVIEW_MAX: (u32, u32) = (960, 540);
-const GREY: Color32 = Color32::from_gray(150);
+const GREY: Color32 = crate::theme::TEXT_DIM;
 
 // ---- helpers ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -505,6 +505,7 @@ impl App {
         at_start: MemPoint,
     ) -> Result<Self, BoxErr> {
         setup_fonts(&cc.egui_ctx);
+        crate::theme::apply(&cc.egui_ctx);
         if args.ppp > 0.0 {
             cc.egui_ctx.set_pixels_per_point(args.ppp);
         }
@@ -1210,7 +1211,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 }
             }
             if let Some(e) = &st.last_error {
-                ui.colored_label(Color32::from_rgb(230, 120, 90), clip_chars(e, 100));
+                ui.colored_label(crate::theme::ERROR, clip_chars(e, 100));
             }
         });
     }
@@ -1407,7 +1408,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                     let Some(clip) = pages.get(&page).and_then(|p| p.get((idx % PAGE) as usize))
                     else {
                         needed.insert(page);
-                        painter.rect_filled(rect, 4.0, Color32::from_gray(30));
+                        painter.rect_filled(rect, 4.0, crate::theme::BG_INPUT);
                         continue;
                     };
                     with_data += 1;
@@ -1543,12 +1544,12 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                         "wybierz klip"
                     },
                     FontId::proportional(13.0),
-                    Color32::from_gray(120),
+                    crate::theme::TEXT_DIM,
                 );
             }
         }
         if let Some(n) = &self.notice {
-            ui.colored_label(Color32::from_rgb(230, 150, 80), n);
+            ui.colored_label(crate::theme::WARNING, n);
         }
         if !info.open || self.ui_tracks.len() != info.tracks.len() {
             // a new clip: start from what the player reports (gain 1, not muted)
@@ -1561,7 +1562,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                     has && (!info.open
                         || self.selected.as_ref().map(|r| r.path.as_str())
                             != self.opened_path.as_deref()),
-                    egui::Button::new("Otwórz klip"),
+                    crate::theme::primary_button("Otwórz klip"),
                 )
                 .clicked()
             {
@@ -1626,7 +1627,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 .on_hover_text("Odtwarzanie HEVC przez osobną bibliotekę FFmpeg wskazaną przez --ffmpeg-dir. Tylko dla własnych, zaufanych plików. H.264 zawsze używa dotychczasowej ścieżki.");
         });
         if let Some(n) = &self.editor.notice {
-            ui.colored_label(Color32::from_rgb(230, 150, 80), n);
+            ui.colored_label(crate::theme::WARNING, n);
         }
         self.editor.unfinished_ui(ui);
         if let Some(clip) = self.editor.recovery_ui(ui) {
@@ -1739,7 +1740,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                         .changed();
                 });
                 if !t.problem.is_empty() {
-                    ui.colored_label(Color32::from_rgb(230, 150, 80), &t.problem);
+                    ui.colored_label(crate::theme::WARNING, &t.problem);
                 }
                 if ch {
                     self.video.send(VCmd::SetTrack {
@@ -1750,7 +1751,7 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 }
             }
             if let Some(w) = &info.audio_warning {
-                ui.colored_label(Color32::from_rgb(230, 150, 80), w);
+                ui.colored_label(crate::theme::WARNING, w);
             } else if !info.audio_output.is_empty() {
                 ui.colored_label(GREY, format!("Wyjście audio: {}", info.audio_output));
             }
@@ -3057,12 +3058,12 @@ fn paint_item(
     list: bool,
 ) {
     let bg = if selected {
-        Color32::from_rgb(40, 70, 110)
+        crate::theme::ACCENT_BG
     } else {
-        Color32::from_gray(34)
+        crate::theme::BG_CARD
     };
     painter.rect_filled(rect, 4.0, bg);
-    let (fg, dim) = (Color32::from_gray(225), GREY);
+    let (fg, dim) = (crate::theme::TEXT, GREY);
     let font = FontId::proportional(11.0);
     let trect = if list {
         Rect::from_min_size(
@@ -3083,7 +3084,7 @@ fn paint_item(
             Color32::WHITE,
         );
     } else {
-        painter.rect_filled(trect, 2.0, Color32::from_gray(52));
+        painter.rect_filled(trect, 2.0, crate::theme::BG_WIDGET);
         painter.text(
             trect.center(),
             Align2::CENTER_CENTER,
@@ -3122,7 +3123,7 @@ fn paint_item(
                 Align2::LEFT_TOP,
                 b,
                 font,
-                Color32::from_rgb(230, 150, 80),
+                crate::theme::WARNING,
             );
         }
     } else {
@@ -3152,7 +3153,7 @@ fn paint_item(
             line3,
             font,
             if status_badge(c).is_some() {
-                Color32::from_rgb(230, 150, 80)
+                crate::theme::WARNING
             } else {
                 dim
             },
@@ -3163,7 +3164,7 @@ fn paint_item(
                 Align2::RIGHT_TOP,
                 "★",
                 FontId::proportional(13.0),
-                Color32::from_rgb(240, 200, 60),
+                crate::theme::ACCENT,
             );
         }
     }
@@ -3295,7 +3296,13 @@ impl eframe::App for App {
                 }
             });
         } else {
-            egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(crate::theme::BG_APP)
+                        .inner_margin(egui::Margin::same(6)),
+                )
+                .show(ui, |ui| self.grid(ui));
         }
         if self.first_page_ms.is_none()
             && self.cards_drawn > 0

@@ -236,10 +236,7 @@ impl ViewsUi {
         let dirs = match self.tree.get(&(fid, key.to_string())) {
             Some(Node::Ready(d)) => d.clone(),
             Some(Node::Failed(e)) => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 120, 90),
-                    format!("katalogi: {e}"),
-                );
+                ui.colored_label(crate::theme::ERROR, format!("katalogi: {e}"));
                 return false;
             }
             _ => {
@@ -330,7 +327,7 @@ impl ViewsUi {
         }
         if !self.all && self.checked.is_empty() {
             ui.colored_label(
-                egui::Color32::from_rgb(230, 170, 90),
+                crate::theme::WARNING,
                 "Nie zaznaczono żadnego folderu — lista jest pusta.",
             );
         }
@@ -503,7 +500,7 @@ impl ViewsUi {
         }
         if self.missing > 0 {
             ui.colored_label(
-                egui::Color32::from_rgb(230, 170, 90),
+                crate::theme::WARNING,
                 format!(
                     "W zastosowanym widoku brakuje folderów: {} (usunięte z biblioteki).",
                     self.missing

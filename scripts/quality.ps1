@@ -55,6 +55,8 @@ if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '4' }   # process-scop
 
 $ExpectedLogoSha256 = 'DCB6871FD047B600180B9C8E6C1EB1653DE5053C96BB46BD1A74BBBC99B3DBD9'
 $LogoRel = 'assets/branding/Logo MomentForge.png'
+$ExpectedIconSha256 = '6C3D3FBF2EEB7FD6337CBFD931293F911D2E83C8072E6D86AD280939D530D19B'   # Task 019: the official application icon symbol (read only)
+$IconRel = 'assets/branding/ikona momentforge.png'
 $results = [System.Collections.Generic.List[object]]::new()
 # Task 014: repository content hash at the START of the run (evidence is valid only if the tree is unchanged at the end)
 $mfHashStart = if (Test-Path -LiteralPath (Join-Path $Root '.git')) { & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-publication.ps1') -Action ContentHash -Root $Root } else { '' }
@@ -119,11 +121,16 @@ Add-Check 'Q-02' 'documentation gate (Phase 00 baseline, historical)' $full $tru
 } 'scripts/check-docs.ps1 -Mode Historical'
 
 # ---- Q-03 logo ----------------------------------------------------------------------------------------------------
-Add-Check 'Q-03' 'official logo integrity (SHA-256)' $true $true {
+Add-Check 'Q-03' 'official logo and application icon integrity (SHA-256)' $true $true {
     $p = Join-Path $Root $LogoRel
     if (-not (Test-Path -LiteralPath $p)) { return @{ Status = 'FAIL'; Detail = 'logo missing' } }
     $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
-    if ($h -eq $ExpectedLogoSha256) { @{ Status = 'PASS'; Detail = $h.Substring(0, 16) + '...' } } else { @{ Status = 'FAIL'; Detail = "hash $h differs from the recorded one" } }
+    if ($h -ne $ExpectedLogoSha256) { return @{ Status = 'FAIL'; Detail = "logo hash $h differs from the recorded one" } }
+    $ip = Join-Path $Root $IconRel
+    if (-not (Test-Path -LiteralPath $ip)) { return @{ Status = 'FAIL'; Detail = 'application icon missing' } }
+    $ih = (Get-FileHash -LiteralPath $ip -Algorithm SHA256).Hash
+    if ($ih -ne $ExpectedIconSha256) { return @{ Status = 'FAIL'; Detail = "icon hash $ih differs from the recorded one" } }
+    @{ Status = 'PASS'; Detail = "logo $($h.Substring(0, 12))... icon $($ih.Substring(0, 12))..." }
 } 'Get-FileHash'
 
 # ---- Q-04 cargo configuration -------------------------------------------------------------------------------------

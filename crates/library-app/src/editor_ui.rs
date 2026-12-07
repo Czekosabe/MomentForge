@@ -51,10 +51,10 @@ use crate::edit_project::{HeldChoice, Recovery, SessionProject};
 use crate::video::{Cmd as VCmd, Info};
 use edit_core::project::ViewState;
 
-const GREY: Color32 = Color32::from_gray(150);
-const WARN: Color32 = Color32::from_rgb(230, 150, 80);
-const RANGE_FILL: Color32 = Color32::from_rgb(60, 120, 200);
-const RANGE_SEL: Color32 = Color32::from_rgb(90, 170, 255);
+const GREY: Color32 = crate::theme::TEXT_DIM;
+const WARN: Color32 = crate::theme::WARNING;
+const RANGE_FILL: Color32 = crate::theme::RANGE_FILL;
+const RANGE_SEL: Color32 = crate::theme::RANGE_SELECTED;
 /// Pixels around a boundary in which a press grabs it.
 const GRAB_PX: f32 = 9.0;
 /// A requested position is shown instead of the player's (which lags by up to a refresh period) for this long.
@@ -163,6 +163,33 @@ fn new_range_bounds(anchor: Time, cur: Time, gap_lo: Time, gap_hi: Time) -> Opti
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let len = hi.checked_sub(lo)?;
     (len >= min_new_range()).then_some((lo, hi))
+}
+
+/// The position of the LAST primary-button press in this frame's input events.
+#[must_use]
+fn last_primary_press(events: &[egui::Event]) -> Option<Pos2> {
+    events.iter().rev().find_map(|e| match e {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            ..
+        } => Some(*pos),
+        _ => None,
+    })
+}
+
+/// Where a drag on the timeline BEGAN (L-136, Task 018 S6). egui reports `interact_pointer_pos()` in the frame in which the drag is *recognised*, after the
+/// pointer has already travelled past the click-distance threshold: on a 5-minute clip shown across 800 px that is 2-3 s late, so a selection started there
+/// would not begin where the user pressed the button. The origin is therefore the remembered press position; the fallbacks keep the old behaviour when no
+/// press event was seen (e.g. a drag that started outside the window).
+#[must_use]
+fn drag_origin(
+    press: Option<Pos2>,
+    press_origin: Option<Pos2>,
+    interact: Option<Pos2>,
+) -> Option<Pos2> {
+    press.or(press_origin).or(interact)
 }
 
 /// Whether track `i` is silent in the PREVIEW: muted itself, or another track is soloed. Solo is a preview aid only (never saved, never part of the
@@ -319,6 +346,8 @@ struct Session {
     /// A range being drawn by dragging on an empty part of the timeline: (anchor, current, free gap start, free gap end). Nothing is added until the
     /// button is released (one undo step).
     new_drag: Option<(Time, Time, Time, Time)>,
+    /// Where the primary button last went DOWN on the screen (L-136): egui reports the pointer only after the drag threshold was passed.
+    press_pos: Option<Pos2>,
     /// Track played alone in the preview (index); not part of the document.
     solo: Option<usize>,
     base_name: String,
@@ -755,6 +784,7 @@ impl Session {
             tracks_sent: Vec::new(),
             drag: None,
             new_drag: None,
+            press_pos: None,
             solo: None,
             base_name: format!("{stem} (cięcie)"),
             confirm: None,
@@ -1321,7 +1351,7 @@ impl Session {
                 );
                 painter.image(h.id(), r, uv, Color32::WHITE);
             } else {
-                painter.rect_filled(r.shrink(1.0), 2.0, Color32::from_gray(38));
+                painter.rect_filled(r.shrink(1.0), 2.0, crate::theme::BG_CARD);
             }
         }
         while self.thumb_tex.len() > MAX_THUMB_TEXTURES {
@@ -1376,17 +1406,17 @@ impl Session {
                 Pos2::new(rect.min.x, top + lane_h * k as f32),
                 Vec2::new(rect.width(), lane_h - 2.0),
             );
-            painter.rect_filled(lane, 2.0, Color32::from_gray(24));
+            painter.rect_filled(lane, 2.0, crate::theme::BG_INPUT);
             let mid = lane.center().y;
             let half = lane.height() / 2.0 - 1.0;
             let color = if muted.get(k).copied().unwrap_or(false) {
-                Color32::from_gray(80)
+                crate::theme::TEXT_DISABLED
             } else {
-                Color32::from_rgb(110, 190, 150)
+                crate::theme::WAVE
             };
             painter.line_segment(
                 [Pos2::new(lane.min.x, mid), Pos2::new(lane.max.x, mid)],
-                Stroke::new(1.0, Color32::from_gray(50)),
+                Stroke::new(1.0, crate::theme::BORDER),
             );
             for (j, c) in cols.iter().enumerate() {
                 if let Column::Range(lo, hi) = c {
@@ -1414,7 +1444,7 @@ impl Session {
             if x >= lane.min.x && x <= lane.max.x {
                 painter.line_segment(
                     [Pos2::new(x, lane.min.y), Pos2::new(x, lane.max.y)],
-                    Stroke::new(1.0, Color32::from_rgb(255, 90, 90)),
+                    Stroke::new(1.0, crate::theme::PLAYHEAD),
                 );
             }
         }
@@ -1430,10 +1460,18 @@ impl Session {
         let (resp, painter) =
             ui.allocate_painter(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
         let rect = resp.rect;
+        if let Some(p) = ui.input(|i| last_primary_press(&i.events)) {
+            self.press_pos = Some(p);
+        }
+        let origin = drag_origin(
+            self.press_pos,
+            ui.input(|i| i.pointer.press_origin()),
+            resp.interact_pointer_pos(),
+        );
         let (v0, vspan) = self.view;
         let x_of = |t: f64| rect.min.x + ((t - v0) / vspan) as f32 * rect.width();
         let t_of = |x: f32| v0 + f64::from((x - rect.min.x) / rect.width().max(1.0)) * vspan;
-        painter.rect_filled(rect, 2.0, Color32::from_gray(28));
+        painter.rect_filled(rect, 2.0, crate::theme::BG_INPUT);
         // ruler: about one label per 110 px at a round step
         let step = [
             0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 600.0, 1800.0, 3600.0,
@@ -1508,7 +1546,7 @@ impl Session {
             let x = x_of(t.as_secs_f64());
             painter.line_segment(
                 [Pos2::new(x, band.min.y - 6.0), Pos2::new(x, band.max.y)],
-                Stroke::new(2.0, Color32::from_rgb(120, 220, 120)),
+                Stroke::new(2.0, crate::theme::SUCCESS),
             );
         }
         // playhead
@@ -1516,7 +1554,7 @@ impl Session {
         if px >= rect.min.x && px <= rect.max.x {
             painter.line_segment(
                 [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
-                Stroke::new(2.0, Color32::from_rgb(255, 90, 90)),
+                Stroke::new(2.0, crate::theme::PLAYHEAD),
             );
         }
         // zoom with the wheel around the pointer; scroll sideways = pan
@@ -1545,7 +1583,7 @@ impl Session {
             best.map(|(_, id, g)| (id, g))
         };
         if resp.drag_started()
-            && let Some(p) = resp.interact_pointer_pos()
+            && let Some(p) = origin
             && let Some(g) = near(p.x, &self.ed)
         {
             self.ed.begin_gesture();
@@ -1555,7 +1593,7 @@ impl Session {
         // a drag that starts on an EMPTY part of the band (not on a boundary, not inside a range, not on the ruler) draws a new range
         if resp.drag_started()
             && self.drag.is_none()
-            && let Some(p) = resp.interact_pointer_pos()
+            && let Some(p) = origin
             && p.y >= band.min.y
             && near(p.x, &self.ed).is_none()
         {
@@ -2001,6 +2039,12 @@ impl Session {
             )
             .on_hover_text("Ponowne kodowanie z wybranymi parametrami; przy limicie rozmiaru plik jest mierzony po zapisie i nie zostanie opublikowany, jeśli jest większy.");
         });
+        // what each kind costs, in one line (the measured facts of Task 019: a re-encode is slower and its video can be larger than the source's)
+        ui.label(egui::RichText::new(match self.kind {
+            SaveKind::Fast => "Kopiuje strumienie: bardzo szybko, jakość i rozmiar jak w źródle; granice mogą przesunąć się do klatki kluczowej.",
+            SaveKind::Exact => "Koduje ponownie: granice co do klatki, ale wolniej, a plik bywa większy niż źródło (jakość wysoka, nie identyczna).",
+            SaveKind::Export => "Koduje ponownie z wybranymi parametrami; przy limicie rozmiaru plik jest mierzony i nie zostanie opublikowany, jeśli go przekracza.",
+        }).small().color(crate::theme::TEXT_DIM));
         if self.kind == SaveKind::Export {
             self.export.ensure_probe(
                 ctx,
@@ -2073,7 +2117,7 @@ impl Session {
         if ui
             .add_enabled(
                 !self.ed.doc().is_empty(),
-                egui::Button::new("Wytnij i zapisz…"),
+                crate::theme::primary_button("Wytnij i zapisz…"),
             )
             .on_hover_text("Najpierw pokaże dokładnie, co zostanie zapisane.")
             .clicked()
@@ -2084,11 +2128,7 @@ impl Session {
             ui.colored_label(WARN, b);
         }
         if let Some((ok, lines)) = &self.result {
-            let col = if *ok {
-                Color32::from_rgb(120, 200, 120)
-            } else {
-                WARN
-            };
+            let col = if *ok { crate::theme::SUCCESS } else { WARN };
             for l in lines {
                 ui.colored_label(col, l);
             }
@@ -2616,7 +2656,7 @@ impl Session {
         for j in self.queue.jobs() {
             ui.horizontal_wrapped(|ui| {
                 let col = match &j.status {
-                    JobStatus::Done => Color32::from_rgb(120, 200, 120),
+                    JobStatus::Done => crate::theme::SUCCESS,
                     JobStatus::Failed(_) => WARN,
                     _ => GREY,
                 };
@@ -2818,14 +2858,7 @@ impl Session {
             .default_width(640.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.colored_label(
-                    if exact {
-                        Color32::from_rgb(120, 200, 120)
-                    } else {
-                        WARN
-                    },
-                    title,
-                );
+                ui.colored_label(if exact { crate::theme::SUCCESS } else { WARN }, title);
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
                     .show(ui, |ui| {
@@ -2899,6 +2932,112 @@ fn join_or_none(v: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn press_event(pos: Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// L-136 / Task 018 S6 (historical failure): a drag on an 800 px timeline of a 302.059 s clip, button pressed 4 px from the left edge. egui recognises
+    /// the drag only after the pointer has moved past the click distance, so the position it reports at that moment (`interact_pointer_pos`) is several
+    /// pixels = seconds after the press. The origin the editor uses must be the PRESS, not that position.
+    #[test]
+    fn a_new_range_starts_where_the_button_went_down_not_where_the_drag_was_recognised() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(100.0, 40.0), Vec2::new(800.0, 78.0));
+        let press = Pos2::new(rect.min.x + 4.0, 80.0);
+        let at = |dx: f32| Pos2::new(press.x + dx, press.y);
+        let frames: Vec<Vec<egui::Event>> = vec![
+            vec![egui::Event::PointerMoved(press)], // the widget must exist in the previous frame to be hit
+            vec![egui::Event::PointerMoved(press)],
+            vec![press_event(press)],
+            vec![egui::Event::PointerMoved(at(3.0))],
+            vec![egui::Event::PointerMoved(at(9.0))],
+            vec![egui::Event::PointerMoved(at(15.0))],
+            vec![egui::Event::PointerMoved(at(40.0))],
+        ];
+        let mut remembered: Option<Pos2> = None;
+        let mut recognised: Option<(Pos2, Option<Pos2>)> = None; // (position egui reports, origin the editor uses)
+        for (n, events) in frames.into_iter().enumerate() {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 300.0))),
+                time: Some(n as f64 * 0.016),
+                ..Default::default()
+            };
+            raw.events = events;
+            let mut output = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::unique("timeline"), Sense::click_and_drag());
+                if let Some(p) = ui.input(|i| last_primary_press(&i.events)) {
+                    remembered = Some(p);
+                }
+                if resp.drag_started() && recognised.is_none() {
+                    let reported = resp
+                        .interact_pointer_pos()
+                        .expect("a position while dragging");
+                    let origin = drag_origin(
+                        remembered,
+                        ui.input(|i| i.pointer.press_origin()),
+                        Some(reported),
+                    );
+                    recognised = Some((reported, origin));
+                }
+            });
+            output.textures_delta.clear(); // the test never paints
+        }
+        let (reported, origin) = recognised.expect("egui recognised the drag");
+        let secs_per_px = 302.059 / 800.0;
+        // the cause: at recognition the pointer is already past the press (>= 2 s later on this clip)
+        assert!(
+            f64::from(reported.x - press.x) * secs_per_px >= 2.0,
+            "recognition at +{} px is not late enough to reproduce S6",
+            reported.x - press.x
+        );
+        // the fix: the selection starts at the press, within a single pixel (0.38 s) of the intent
+        let origin = origin.expect("an origin");
+        assert!(
+            (origin.x - press.x).abs() < 0.5,
+            "origin {origin:?} vs press {press:?}"
+        );
+        // and the historical behaviour (the reported position) would have started the selection >= 2 s late
+        assert!(f64::from(reported.x - origin.x) * secs_per_px >= 2.0);
+    }
+
+    #[test]
+    fn the_press_is_found_in_a_single_frame_with_press_move_and_release_and_the_fallbacks_hold() {
+        let p = Pos2::new(10.0, 20.0);
+        let q = Pos2::new(60.0, 20.0);
+        let release = egui::Event::PointerButton {
+            pos: q,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let secondary = egui::Event::PointerButton {
+            pos: Pos2::new(1.0, 1.0),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // a fast press-move-release inside ONE frame still yields the press, not the release or the right button
+        let events = [
+            egui::Event::PointerMoved(p),
+            press_event(p),
+            secondary,
+            egui::Event::PointerMoved(q),
+            release,
+        ];
+        assert_eq!(last_primary_press(&events), Some(p));
+        assert_eq!(last_primary_press(&[egui::Event::PointerMoved(q)]), None);
+        // priority: the remembered press, then egui's press origin, then the reported position
+        assert_eq!(drag_origin(Some(p), Some(q), Some(q)), Some(p));
+        assert_eq!(drag_origin(None, Some(p), Some(q)), Some(p));
+        assert_eq!(drag_origin(None, None, Some(q)), Some(q));
+        assert_eq!(drag_origin(None, None, None), None);
+    }
 
     #[test]
     fn the_view_never_leaves_the_clip_and_zoom_keeps_the_anchor() {

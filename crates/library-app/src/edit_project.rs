@@ -23,8 +23,8 @@ use library::projects::{
 use crate::autosave::Autosave;
 use crate::editor_ui::ClipRef;
 
-const WARN: Color32 = Color32::from_rgb(230, 170, 60);
-const NOTE: Color32 = Color32::from_rgb(140, 190, 235);
+const WARN: Color32 = crate::theme::WARNING;
+const NOTE: Color32 = crate::theme::INFO;
 
 /// What the user chose about a held edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

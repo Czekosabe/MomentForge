@@ -251,3 +251,12 @@ Zrealizowane lokalnie (do przeglądu): presety eksportu, tryby audio, kolejka, t
 - **Pełna obsługa źródeł VFR i HEVC w eksporcie (L-110/L-115):** kryteria w KNOWN_ISSUES L-115 (≥ 5 niezależnych materiałów VFR, zgodność numerów i czasów obrazów, audio ≤ 30 ms, pełne dekodowanie = plan; HEVC: próbki NVDEC/programowe, B-klatki piramidalne, 10 bit/HDR odrzucane do czasu dowodu). Do tego czasu niezweryfikowane warianty są odrzucane przed kodowaniem.
 - **Zapis szybki z otwartym GOP (L-114):** kryterium: cięcie na klatce kluczowej odzyskiwania z pominięciem obrazów wiodących (lub przejście na zapis dokładny z jawną zgodą) tak, by obrazy zdekodowane = pakiety dla `film_opengop.mp4` bez komunikatów dekodera.
 - **Zapis z poziomu pytania o niezapisane zmiany (L-116):** dopiero razem z modelem projektów/autosave (poza zakresem).
+## Task 019 — pozycje backlogu z kryteriami akceptacji
+- **Smart rendering (kopia wnętrza + kodowanie granic):** warunki i kryteria w [SMART_RENDERING_PLAN](research/SMART_RENDERING_PLAN.md) (pomiar GOP źródeł, PoC syntetyczny, potem R01–R05; zysk ≤ 70 % rozmiaru lub ≤ 50 % czasu przy zachowaniu integralności i wszystkich ścieżek audio).
+- **Inteligentne kolekcje (inspiracja: widoki „Bases”):** zapisane widoki z filtrami AND/OR/NOT nad właściwościami (gra, data, czas, rozmiar, ulubione, tagi), grupowanie po właściwości; magazyn pozostaje SQLite. Kryterium: widok odtwarzalny z zapisu, bez pełnego skanowania przy otwarciu, wirtualizacja siatki zachowana.
+- **Raporty generowane z danych strukturalnych:** tabele stanu/wyników z JSON do dokumentów, by zmniejszyć rozbieżności; kryterium: `check-docs` wykrywa różnicę wygenerowanej i zapisanej tabeli.
+- **Weryfikacja synchronizacji A/V wyniku przez korelację audio** (backlog, źródło: ffmpeg-skill); **HDR/kolor** (przed jakąkolwiek obsługą HDR: wymóg i test).
+- **Profil zapisu dokładnego „nie większy niż źródło”:** wymaga nowych kryteriów jakości (F1 pokazał, że obecne progi są niespełnialne przez profile oszczędne); L-138/D-114.
+- **Wolny seek na materiałach o wysokim bitrate (R04, L-142):** diagnoza GOP/dekodowania od klatki kluczowej.
+- **Lokalne `.claude/skills`** (media, wydajność, testy, UI/marka, publikacja): po zweryfikowaniu sposobu ładowania; reguły bezpieczeństwa pozostają w CLAUDE.md/AGENTS.md.
+

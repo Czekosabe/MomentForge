@@ -6,7 +6,7 @@ Dotyczy każdego agenta (Claude Code, inne narzędzia AI) pracującego w tym rep
 
 | Strona | Rola |
 |---|---|
-| Właściciel projektu | Określa potrzeby, wymagania, kierunek; zatwierdza fazy, commity, instalacje, publikację |
+| Właściciel projektu | Określa potrzeby, wymagania, kierunek; zatwierdza **ogólne plany zadań**, instalacje globalne i dostęp do prywatnych danych. **Od 2026-12-07 (D-109) nie zatwierdza rutynowych operacji, nie wpisuje fraz zatwierdzających publikację ani nie potwierdza każdego commita/pusha** — decyzje techniczne deleguje koordynatorowi i agentowi wykonawczemu; agent pyta wyłącznie o istotne rozszerzenia zakresu, działania nieodwracalne, dodatkowy dostęp do prywatnych danych i rzeczywiste ograniczenia wymagające jego udziału |
 | ChatGPT | Architekt, koordynator techniczny, kontroler jakości; przygotowuje zadania na podstawie raportów |
 | Claude Code | Wykonuje zadania lokalnie: analiza, implementacja, testy, dokumentacja, raport |
 
@@ -67,7 +67,7 @@ Pełna lista i uzasadnienia: [CLAUDE.md — sekcja GitHub](CLAUDE.md#github-toż
 5. Przed pierwszą publikacją audyt całej publikowanej historii (autorzy, adresy e-mail, wiadomości i trailery, sekrety, ścieżki lokalne, nagrania, binaria, pliki tymczasowe, licencje); po publikacji bez osobnej zgody bez rebase/amend/filter-repo/force push.
 6. Prywatność środowiska: w dokumentach i historii Git bez szczegółowego stanu systemu operacyjnego (build, poprawki, daty, decyzje o aktualizacjach); modele CPU/GPU i RAM dozwolone; pełne dane lokalnie poza Git.
 7. Licencja (D-011) nierozstrzygnięta — nie wybieraj, nie deklaruj open source, nie publikuj bibliotek natywnych.
-8. Push wyłącznie po zatwierdzeniu zakresu przez właściciela; zielone bramki ≠ zgoda.
+8. Push wyłącznie dla zakresu zaakceptowanego przez koordynatora i zgodnego z zatwierdzonym planem, **po zaliczeniu wszystkich wymaganych kontroli** (integralność zakresu, pełne bramki jakości, kontrola prywatności, autor Czekosabe, brak trailerów, zakaz Actions, brak przepisywania publicznej historii); od D-109 bez ręcznego zatwierdzania przez właściciela. Zielone bramki bez akceptacji koordynatora nie wystarczają. Mechanizm dostosowany w Task 019 (L-134 rozwiązane; D-112, ADR 0052): `check-publication.ps1 -Action Authorize` (nieinteraktywna, rekord `delegated`, po zaliczeniu wszystkich kontroli) + P08 (aktualność zdalnego HEAD) + P09 (wiadomość commita); `test-publication.ps1` — 38 przypadków. Nie fałszuj rekordów zgody i nie obchodź zabezpieczeń.
 9. **Aktualność README, CHANGELOG, roadmapy i GitHub About:** przy publikacji kolejnego zatwierdzonego checkpointu sprawdź ich aktualność; opis (description) i topics aktualizuj, gdy rzeczywisty zakres projektu się zmienia (autoryzowane repozytorium, `gh repo edit`, bez zmiany innych ustawień, homepage puste do czasu własnej strony); nie deklaruj ukończenia funkcji, które pozostają w planach; bez Releases, pakietów, workflow i GitHub Pages.
 10. **Testy zachowania systemowego i opublikowane opisy (Task 017-V):** testu zawodnego mechanizmu systemowego (powiadomienia o plikach, uchwyty, wątki) nie „naprawia się” opóźnieniami — najpierw odtwórz FAIL i ustal przyczynę pomiarem, potem popraw przyczynę i użyj barier deterministycznych; wyjaśnienie przyczyny z poprzedniej sesji jest hipotezą do sprawdzenia (w Task 017-U było błędne). Liczniki zasobów całego procesu w testach jednostkowych muszą być odporne na równoległe testy bez ukrywania wycieku. Przed commitem porównaj planowany komunikat z dokumentami i nie zapisuj skrótu przyszłego commita (L-125); liczba commitów w dokumentach (DOC-07) opisuje stan po publikacji i jest kontrolowana `-CommitDelta 1` przed commitem.
 
@@ -123,7 +123,7 @@ Zadanie jest zakończone, gdy: kryteria akceptacji z zadania spełnione **i udow
 1. **Kryteria zapisuje się w nagłówku skryptu PRZED pierwszym pomiarem** i nie zmienia po zobaczeniu wyników; zmiana kryterium = nowy, osobno nazwany scenariusz. Scenariusz, który nie wykonał kroku (brak pliku wyjściowego, brak procesu), nie może przejść (`FAIL`/`BLOCKED`), a każda kontrola ma kontrolę negatywną (musi umieć zawieść).
 2. **Skrypt oceniający też jest kodem, który może się mylić.** Gdy błąd oceny wyjdzie na jaw (Task 014: L-90), zapisz go z historią (żaden wynik nie jest zmieniany ani przemilczany), popraw ocenę, powtórz i odnotuj powtórzenie. Kontrole „brak pozostałości” ograniczaj do bieżącego przebiegu (czas utworzenia ≥ start).
 3. **Budżet pomiarów** liczy się z czasów w logach i raportuje jawnie, także gdy kategoria została przekroczona (Task 014: bramki ≈ 15 z 10 min).
-4. **Przed commitem i pushem:** `scripts/check-publication.ps1` (PUB-R01, ADR 0029) dla zatwierdzonego zakresu; zgoda właściciela jest warunkowa i wiąże się ze skrótem zakresu; niczego nie wypycha.
+4. **Przed commitem i pushem:** `scripts/check-publication.ps1` (PUB-R01, ADR 0029) dla zatwierdzonego zakresu; zgoda właściciela jest warunkowa i wiąże się ze skrótem zakresu; niczego nie wypycha. **Od D-109 zgoda interaktywna właściciela (`-Action Approve`, fraza `PUBLIKUJ …`) nie jest już wymagana dla zakresów zaakceptowanych przez koordynatora — P15 przyjmuje rekord `delegated` z `-Action Authorize` (D-112, ADR 0052); wszystkie pozostałe kontrole zakresu zostają.**
 
 ### 4f. Zasoby i skrypty pomiarowe (od Task 015)
 

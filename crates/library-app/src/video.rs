@@ -341,6 +341,21 @@ pub fn plan_step(plan: &[(i64, i64)], pos: i64) -> PlanStep {
     }
 }
 
+/// Where "Play" has to START from instead of the current position (L-137, Task 018 S6c): `None` = an ordinary resume (a pause in the middle of the clip or
+/// of a selected range is never rewound). The whole clip restarts from its beginning when the position is at its end (the natural end, or a seek/pause
+/// there); the joined preview of the selected ranges restarts from the beginning of the FIRST range when nothing selected remains after the position.
+#[must_use]
+pub fn play_restart(plan: &[(i64, i64)], pos: i64, duration: i64) -> Option<i64> {
+    const TAIL: i64 = HNS_PER_S / 4; // a position within the last 250 ms counts as "at the end"
+    if plan.is_empty() {
+        (duration > 0 && pos >= duration - TAIL).then_some(0)
+    } else if plan_step(plan, pos) == PlanStep::Finish {
+        plan.iter().map(|&(s, _)| s).min()
+    } else {
+        None
+    }
+}
+
 /// What to open (the fields of [`Cmd::Open`], borrowed).
 struct Target<'a> {
     path: &'a str,
@@ -533,6 +548,11 @@ fn handle(c: Cmd, gpu: &Gpu, shared: &Shared, ctx: &egui::Context, st: &mut Stat
         }
         Cmd::Play => {
             if let Some(l) = st.sess.as_mut() {
+                if let Some(to) = play_restart(&st.plan, l.session.position(), l.session.duration())
+                {
+                    l.session.seek(to, true);
+                    st.jump_at = Some(Instant::now()); // the plan check waits a moment so the restart is not undone
+                }
                 l.session.play();
                 st.playing = true;
                 refresh_info(shared, l, gpu, st.jumps);
@@ -718,7 +738,50 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, ctx: &egui::Context, audible: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::{PlanStep, fit, plan_step, unsupported_reason};
+    use super::{PlanStep, fit, plan_step, play_restart, unsupported_reason};
+
+    /// L-137 (Task 018 S6c): Play at the end restarts; a plain resume never rewinds.
+    #[test]
+    fn play_restarts_after_the_end_and_resumes_a_pause_in_place() {
+        const S: i64 = 10_000_000; // one second in 100 ns units
+        let dur = 300 * S;
+        // the whole clip: a pause in the middle (or near the beginning) is a plain resume
+        assert_eq!(play_restart(&[], 0, dur), None);
+        assert_eq!(play_restart(&[], 120 * S, dur), None);
+        assert_eq!(
+            play_restart(&[], dur - S, dur),
+            None,
+            "1 s before the end is still a resume"
+        );
+        // at the end (natural end, or a seek there) the clip restarts from its beginning
+        assert_eq!(play_restart(&[], dur, dur), Some(0));
+        assert_eq!(play_restart(&[], dur - S / 10, dur), Some(0));
+        // an unknown duration never restarts (nothing to compare with)
+        assert_eq!(play_restart(&[], 5 * S, 0), None);
+        // the joined preview of the selected ranges [10 s, 20 s) and [30 s, 40 s)
+        let plan = [(30 * S, 40 * S), (10 * S, 20 * S)]; // order must not matter
+        assert_eq!(
+            play_restart(&plan, 15 * S, dur),
+            None,
+            "paused inside a range: resume"
+        );
+        assert_eq!(
+            play_restart(&plan, 25 * S, dur),
+            None,
+            "in the gap: the preview jumps on its own"
+        );
+        assert_eq!(
+            play_restart(&plan, 0, dur),
+            None,
+            "before the first range: the preview jumps on its own"
+        );
+        assert_eq!(
+            play_restart(&plan, 40 * S, dur),
+            Some(10 * S),
+            "after the last range: from the FIRST range"
+        );
+        assert_eq!(play_restart(&plan, dur, dur), Some(10 * S));
+    }
 
     #[test]
     fn selection_preview_skips_rejected_parts_and_finishes_after_the_last_span() {

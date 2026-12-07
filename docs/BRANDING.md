@@ -18,6 +18,18 @@ Hash jest kontrolowany przez `scripts/check-docs.ps1` (bramka G0-04). **Plik jes
 
 **Uwaga o kontraście:** biała część napisu („Moment”) jest niewidoczna na jasnym tle — logo przeznaczone jest na **ciemne tło** (zgodnie z kierunkiem ciemnego UI). Na jasnych tłach (np. README w jasnym motywie GitHub) użyć wersji dedykowanej, jeśli właściciel ją dostarczy; **nie generujemy** wariantów samodzielnie bez zgody.
 
+### 1a. Oficjalna ikona aplikacji (symbol bez napisu; Task 019, decyzja właściciela 2026-12-07)
+
+| Pole | Wartość |
+|---|---|
+| Ścieżka | `assets/branding/ikona momentforge.png` (spacje w nazwie — cytować ścieżkę) |
+| Format | PNG, RGBA 8 bit, **1254 × 1254 px**, tło przezroczyste |
+| SHA-256 | `6C3D3FBF2EEB7FD6337CBFD931293F911D2E83C8072E6D86AD280939D530D19B` |
+| Zawartość | sam symbol (młot, kowadło, znak odtwarzania, iskry) bez napisu — czytelny przy małych rozmiarach |
+| Rola | **podstawowe źródło ikony aplikacji** (okno, pasek zadań, `.exe`, przyszły zasobnik systemowy, skróty, instalator). Pełne logo (§1) zostaje do większych elementów interfejsu, sekcji „O aplikacji”, dokumentacji i materiałów promocyjnych. |
+
+Oba pliki są **tylko do odczytu** (nie modyfikować, nie przycinać, nie przekodowywać). Oba skróty są kontrolowane: `check-docs.ps1` (DOC-04), `quality.ps1` (Q-03), `make-branding-icons.ps1` (przed i po), `task018-verify-branding.ps1` (przed i po); test negatywny `test-gates.ps1` N7/N7b. Plik źródłowy ma półprzezroczystą obwódkę o czerwonawo-żółtych śladach na krawędziach alfa — jest to cecha materiału właściciela, **nie jest retuszowana**.
+
 ## 2. Paleta (wstępna — próbki z logo)
 
 | Rola | Kolor (HEX, próbka z logo) | Uwagi |
@@ -41,10 +53,32 @@ Proponowane (do potwierdzenia przy projektowaniu UI): tło główne ciemny grafi
 
 1. Używać oryginału z `assets/branding/`; nie edytować (kolory, proporcje, rozmycie, efekty).
 2. Zachować margines ochronny ≥ wysokość litery „M” napisu (propozycja) i minimalny rozmiar czytelności (do ustalenia przy projektowaniu ikon).
-3. Ikona aplikacji/favicon: wymaga osobnego, zatwierdzonego przez właściciela wariantu (np. sam symbol młota i kowadła) — **nie tworzymy go w Phase 00**.
+3. Ikona aplikacji: **od Task 019 aplikacja używa oficjalnego symbolu `ikona momentforge.png`** (§1a) jako ikony okna, paska zadań i pliku wykonywalnego (§6); w Task 018 używano pełnego logo, którego napis jest nieczytelny przy małych rozmiarach. Pełne logo służy do większych elementów, sekcji „O aplikacji”, dokumentacji i materiałów promocyjnych. Własnych wariantów ikony nie tworzymy.
 4. Nie używać logo SteelSeries ani sugerować powiązania z GG/SteelSeries; MomentForge jest niezależnym projektem.
 5. Eksporty marketingowe/instalator (Phase 09) — dopiero po zatwierdzeniu wariantów.
 
 ## 5. Otwarte
 
-Wariant logo na jasne tło; ikona aplikacji (`.ico` wielorozmiarowe); wybór kroju pisma; finalna paleta UI.
+Wariant logo na jasne tło; wybór kroju pisma; finalna paleta UI. (Uproszczony wariant ikony czytelny przy 16–24 px dostarczył właściciel — §1a.)
+
+## 6. Oficjalna ikona aplikacji (REQ-BRAND-01, Task 018; źródło zmienione w Task 019 — trwały element projektu)
+
+Właściciel zdecydował (2026-12-07), że aplikacja używa oficjalnej ikony **już teraz** i zezwolił na utworzenie **pochodnych plików ikon wyłącznie przez skalowanie i konwersję formatu**. W Task 018 źródłem było pełne logo; **od Task 019 źródłem jest `ikona momentforge.png` (§1a)**, bo napis pełnego logo jest nieczytelny przy małych rozmiarach. Pochodne pliki (ICO, RGBA, SOURCE.txt) wygenerowano ponownie z nowego PNG. To **nie** jest zgoda na przeprojektowanie marki: bez nowego logo, bez zmian kolorów, kadrowania ani uproszczeń.
+
+| Element | Rozwiązanie |
+|---|---|
+| Pochodne pliki | `assets/branding/derived/MomentForge.ico` (kontener ICO, wpisy PNG 16/24/32/48/64/128/256 px, kwadratowe, kanał alfa zachowany), `assets/branding/derived/window-icon-256.rgba` (surowy RGBA 256×256), `assets/branding/derived/SOURCE.txt` (skrót SHA-256 źródła). Generator: `scripts/make-branding-icons.ps1` (System.Drawing, interpolacja dwusześcienna; odmawia pracy, gdy skrót logo różni się od §1; sprawdza skrót przed i po). |
+| Ikona okna i paska zadań | `egui::ViewportBuilder::with_icon` w `crates/library-app/src/main.rs` (`include_bytes!` z `window-icon-256.rgba`); system używa jej jako dużej i małej ikony okna (pasek zadań, Alt-Tab, pasek tytułu). |
+| Ikona pliku `.exe` | `crates/library-app/build.rs` zapisuje minimalny plik zasobów `.res` z bajtów ICO (bez nowych pakietów i bez kompilatora zasobów) i przekazuje go konsolidatorowi; brak ICO = błąd budowania (brak cichego powrotu do ikony domyślnej). |
+| Tytuł okna | „MomentForge — Biblioteka i edytor” (bez oznaczeń faz). |
+| Kontrola | `scripts/task018-verify-branding.ps1` (BRAND-ICON-01): skrót oryginału przed i po, rozmiary i przezroczystość ICO, bajty ikony w pliku `.exe`, ikona powłoki pliku, `WM_GETICON` (duża/mała) w prawdziwym oknie oraz tytuł. |
+| Granice | Nie zmieniamy przypiętych aplikacji ani ustawień Windows; kopia ikony zapisana w skrócie przypiętym przez użytkownika może być odświeżona przez system dopiero po ponownym przypięciu (zachowanie Windows, nie modyfikowane przez projekt). Każdy nowy program okienkowy MomentForge musi używać tej samej ikony. |
+
+Oba oryginały — `assets/branding/Logo MomentForge.png` (§1) i `assets/branding/ikona momentforge.png` (§1a) — pozostają bajt w bajt identyczne (skróty zweryfikowane przed i po pracach Task 019; kontrole: DOC-04, Q-03, N7/N7b, `make-branding-icons.ps1`, `task018-verify-branding.ps1`).
+
+**Przyszłe miejsca użycia (wymóg, bez implementacji w Task 019):** ikona w zasobniku systemowym, skróty (pulpit/menu Start) i instalator używają tych samych pochodnych plików (`MomentForge.ico`); każdy nowy program okienkowy lub skrót MomentForge — tej samej ikony. Pełne logo: sekcja „O aplikacji”, README, materiały promocyjne i duże elementy interfejsu (jeszcze nie wdrożone w oknie — backlog).
+
+## 7. Wdrożony motyw interfejsu (Task 019, D-115, REQ-UX-THEME-01)
+
+Źródło prawdy: `crates/library-app/src/theme.rs` (stałe + testy kontrastu). Tło aplikacji `#1E1B19`, panele `#25211F`, karty `#2E2926`, pola `#171413`, widżety `#38322E` / `#463E39` / `#554A43`, obrys `#4A413C`, tekst `#EDEBE9`, tekst wtórny `#A9A29D`, **akcent `#FD941F`** (logo), wypełnienie zaznaczenia `#5A3A14`, sukces `#7BC87B`, ostrzeżenie `#F2E05A`, błąd `#F0705F`, informacja `#8CBEEB`, wskaźnik odtwarzania `#FF5A5A`, fala `#6EBE96`. Akcent oznacza zaznaczenie, fokus i główną akcję — nie jest używany do wszystkich elementów. Typografia: czcionka systemowa (bez dołączanych krojów), skala zbliżona do domyślnej egui (L-140). Kolory nie są kopiowane z żadnych zewnętrznych materiałów.
+

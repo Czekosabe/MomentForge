@@ -5,6 +5,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 $checker = Join-Path $PSScriptRoot 'check-publication.ps1'
+$oldPubTest = $env:MF_PUB_TEST; $env:MF_PUB_TEST = '1'   # the scratch repositories use the test-only overrides; restored at the end
 $tempRoot = [IO.Path]::GetTempPath().TrimEnd('\')
 $work = Join-Path $tempRoot ("mf-pub-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -21,6 +22,8 @@ function New-MfScratchRepo([string]$Name) {
     Invoke-MfGitHere $r @('remote', 'add', 'origin', $remoteUrl)
     Set-Content -LiteralPath (Join-Path $r '.gitignore') -Value "perf-results/`n"
     Set-Content -LiteralPath (Join-Path $r 'base.txt') -Value 'base'
+    New-Item -ItemType Directory -Path (Join-Path $r 'docs') | Out-Null
+    Set-Content -LiteralPath (Join-Path $r 'docs/DECISIONS.md') -Value "| D-109 | delegation of routine publication (scratch copy for tests) | Task | Accepted |`n"
     Invoke-MfGitHere $r @('add', '-A'); Invoke-MfGitHere $r @('commit', '-q', '-m', 'base')
     Invoke-MfGitHere $r @('update-ref', 'refs/remotes/origin/main', 'HEAD')
     $r
@@ -49,8 +52,31 @@ function Set-MfScopeReady([string]$Repo, [string]$Content = 'feature') {
     Write-MfEvidence $Repo
     Write-MfApproval $Repo 's1'
 }
-function Invoke-MfCheckPre([string]$Repo) { Invoke-MfChecker @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-Root', $Repo, '-SkipGateRuns') }
-function Invoke-MfCheckPush([string]$Repo) { Invoke-MfChecker @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PrePush', '-Root', $Repo, '-SkipGateRuns') }
+function Get-MfTrackedHead([string]$Repo) { @(& git -C $Repo rev-parse 'refs/remotes/origin/main')[0] }
+function Invoke-MfCheckPre([string]$Repo, [string]$Head = '', [string]$MsgFile = '') {
+    if (-not $Head) { $Head = Get-MfTrackedHead $Repo }
+    $a = @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-Root', $Repo, '-SkipGateRuns', '-RemoteHead', $Head); if ($MsgFile) { $a += @('-CommitMessageFile', $MsgFile) }
+    Invoke-MfChecker $a
+}
+function Invoke-MfCheckPush([string]$Repo, [string]$Head = '') {
+    if (-not $Head) { $Head = Get-MfTrackedHead $Repo }
+    Invoke-MfChecker @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PrePush', '-Root', $Repo, '-SkipGateRuns', '-RemoteHead', $Head)
+}
+# delegated authorization (D-109): scratch repos use the documented test overrides (MF_PUB_TEST=1); the real checker refuses them without it
+$goodMessage = "feat: refine media editing, application styling and development workflow`n`nScratch message for the publication tests."
+function New-MfMessageFile([string]$Name, [string]$Text) { $f = Join-Path $work "$Name.msg.txt"; Set-Content -LiteralPath $f -Value $Text -NoNewline; $f }
+function Invoke-MfAuthorize([string]$Repo, [string]$MsgFile, [string]$Decision = 'D-109', [string]$Acceptance = 'Task 019 plan, section B (coordinator)', [string]$Head = '', [switch]$NoTestEnv) {
+    if (-not $Head) { $Head = Get-MfTrackedHead $Repo }
+    $old = $env:MF_PUB_TEST; $env:MF_PUB_TEST = $(if ($NoTestEnv) { '' } else { '1' })
+    try { Invoke-MfChecker @('-Action', 'Authorize', '-Scope', 's1', '-Root', $Repo, '-SkipGateRuns', '-RemoteHead', $Head, '-DelegationDecision', $Decision, '-CoordinatorAcceptance', $Acceptance, '-CommitMessageFile', $MsgFile) }
+    finally { $env:MF_PUB_TEST = $old }
+}
+function Set-MfScopePlain([string]$Repo) {
+    Set-Content -LiteralPath (Join-Path $Repo 'feature.txt') -Value 'feature'
+    [void](Invoke-MfChecker @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt', '-Root', $Repo))
+    Write-MfEvidence $Repo
+}
+function Read-MfRecord([string]$Repo) { Get-Content -LiteralPath (Join-Path $Repo 'perf-results/publication/s1.approval.json') -Raw | ConvertFrom-Json }
 function Save-MfCommit([string]$Repo, [string]$Message, [string[]]$Files) {
     foreach ($f in $Files) { Invoke-MfGitHere $Repo @('add', '--', $f) }
     Invoke-MfGitHere $Repo @('commit', '-q', '-m', $Message)
@@ -108,6 +134,71 @@ try {
     $r = New-MfScratchRepo 'o'; Set-MfScopeReady $r; Save-MfCommit $r 'feat: add feature' @('feature.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
     Set-Content -LiteralPath (Join-Path $r 'later.txt') -Value 'changed after the gate ran'
     Add-MfPubCase 'PUB-17' 'PrePush: the tree changed after the Strict gate ran -> FAIL' 1 (Invoke-MfCheckPush $r)
+
+    # ---- delegated authorization (D-109, L-134): positive and negative controls ----
+    $m = New-MfMessageFile 'good' $goodMessage
+    $r = New-MfScratchRepo 'p'; Set-MfScopePlain $r
+    Add-MfPubCase 'PUB-18' 'Authorize (non-interactive): all checks pass -> delegated record written' 0 (Invoke-MfAuthorize $r $m)
+    $rec = Read-MfRecord $r
+    Add-MfPubCase 'PUB-19' 'the record is of kind delegated, names D-109, has no owner phrase (never presented as a manual approval)' 0 $(if ($rec.kind -eq 'delegated' -and $rec.delegation_decision -eq 'D-109' -and -not $rec.phrase -and $rec.authorized_by -match 'not a manual owner approval') { 0 } else { 1 })
+    Add-MfPubCase 'PUB-20' 'PreCommit with the delegated record and the same message file -> PASS' 0 (Invoke-MfCheckPre $r '' $m)
+    Save-MfCommit $r $goodMessage @('feature.txt'); Write-MfEvidence $r
+    Add-MfPubCase 'PUB-21' 'PrePush: one commit, exact scope, REAL message equals the authorized one -> PASS' 0 (Invoke-MfCheckPush $r)
+
+    $r = New-MfScratchRepo 'q'; Set-MfScopePlain $r; Write-MfEvidence $r -Fail 1
+    $x = Invoke-MfAuthorize $r $m
+    Add-MfPubCase 'PUB-22' 'Authorize with a failed Strict gate -> refused (exit 1) and NO record written' 1 $(if ($x -eq 1 -and -not (Test-Path -LiteralPath (Join-Path $r 'perf-results/publication/s1.approval.json'))) { 1 } else { 0 })
+
+    $r = New-MfScratchRepo 'r'; Set-MfScopePlain $r
+    Add-MfPubCase 'PUB-23' 'Authorize naming a decision that does not exist in DECISIONS.md -> FAIL' 1 (Invoke-MfAuthorize $r $m 'D-998')
+
+    $r = New-MfScratchRepo 's'; Set-MfScopePlain $r
+    Add-MfPubCase 'PUB-24' 'Authorize with an attribution trailer in the proposed message -> FAIL' 1 (Invoke-MfAuthorize $r (New-MfMessageFile 'trailer' "feat: x change here`n`nCo-Authored-By: Someone <a@b.c>"))
+
+    $r = New-MfScratchRepo 't'; Set-MfScopePlain $r
+    Add-MfPubCase 'PUB-25' 'Authorize while the local origin/main differs from the actual remote HEAD -> FAIL' 1 (Invoke-MfAuthorize $r $m 'D-109' 'Task 019 plan, section B (coordinator)' '0123456789abcdef0123456789abcdef01234567')
+
+    $r = New-MfScratchRepo 'u'; Set-MfScopePlain $r; [void](Invoke-MfAuthorize $r $m); Set-Content -LiteralPath (Join-Path $r 'feature.txt') -Value 'changed after the authorization'
+    Add-MfPubCase 'PUB-26' 'tree changed after the delegated authorization -> FAIL' 1 (Invoke-MfCheckPre $r '' $m)
+
+    $r = New-MfScratchRepo 'v'; Set-MfScopePlain $r; [void](Invoke-MfAuthorize $r $m); Save-MfCommit $r "feat: a different message than authorized" @('feature.txt'); Write-MfEvidence $r
+    Add-MfPubCase 'PUB-27' 'PrePush: the REAL commit message differs from the authorized one -> FAIL' 1 (Invoke-MfCheckPush $r)
+
+    $r = New-MfScratchRepo 'w'; Set-MfScopePlain $r; [void](Invoke-MfAuthorize $r $m)
+    $f = Join-Path $r 'perf-results/publication/s1.approval.json'; $j = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json; $j.coordinator_acceptance = ''; ($j | ConvertTo-Json) | Set-Content -LiteralPath $f -Encoding utf8
+    Add-MfPubCase 'PUB-28' 'forged delegated record without the coordinator acceptance -> FAIL' 1 (Invoke-MfCheckPre $r '' $m)
+
+    $r = New-MfScratchRepo 'x'; Set-MfScopePlain $r
+    Add-MfPubCase 'PUB-29' 'Authorize with the test-only overrides but without MF_PUB_TEST is refused (exit 2)' 2 (Invoke-MfAuthorize $r $m -NoTestEnv)
+
+    $r = New-MfScratchRepo 'y'; Set-MfScopePlain $r; Invoke-MfGitHere $r @('config', 'user.name', 'Someone Else')
+    Add-MfPubCase 'PUB-30' 'Authorize with a wrong local identity -> FAIL' 1 (Invoke-MfAuthorize $r $m)
+
+    $r = New-MfScratchRepo 'z'; Set-MfScopePlain $r; Set-Content -LiteralPath (Join-Path $r 'other.txt') -Value 'x'; Invoke-MfGitHere $r @('add', '--', 'other.txt')
+    Add-MfPubCase 'PUB-31' 'Authorize with a file outside the scope staged -> FAIL' 1 (Invoke-MfAuthorize $r $m)
+
+    $r = New-MfScratchRepo 'aa'; Set-MfScopePlain $r; [void](Invoke-MfAuthorize $r $m); Save-MfCommit $r $goodMessage @('feature.txt'); Set-Content -LiteralPath (Join-Path $r 'more.txt') -Value 'm'; Save-MfCommit $r 'fix: second commit' @('more.txt'); Write-MfEvidence $r
+    Add-MfPubCase 'PUB-32' 'PrePush: a delegated authorization covers exactly one commit; two commits -> FAIL' 1 (Invoke-MfCheckPush $r)
+
+    $r = New-MfScratchRepo 'ab'; Set-MfScopeReady $r
+    Add-MfPubCase 'PUB-33' 'owner-manual approval but the local origin/main differs from the actual remote HEAD -> FAIL' 1 (Invoke-MfCheckPre $r '0123456789abcdef0123456789abcdef01234567')
+
+    $r = New-MfScratchRepo 'ac'; Set-MfScopePlain $r; [void](Invoke-MfAuthorize $r $m); Save-MfCommit $r $goodMessage @('feature.txt'); Write-MfEvidence $r
+    Invoke-MfGitHere $r @('config', 'user.name', 'Someone Else'); Invoke-MfGitHere $r @('commit', '-q', '--amend', '--no-edit', '--reset-author')
+    Add-MfPubCase 'PUB-34' 'PrePush: delegated record, but the commit has a wrong author/committer -> FAIL' 1 (Invoke-MfCheckPush $r)
+
+    $r = New-MfScratchRepo 'ad'; Set-MfScopePlain $r
+    $env:MF_PUB_TEST = ''; $c35 = Invoke-MfChecker @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-Root', $r, '-RemoteHead', (Get-MfTrackedHead $r)); $env:MF_PUB_TEST = '1'
+    Add-MfPubCase 'PUB-35' 'Check with -Root/-RemoteHead overrides but without MF_PUB_TEST is refused (exit 2)' 2 $c35
+
+    $r = New-MfScratchRepo 'ae'; Set-MfScopePlain $r; [void](Invoke-MfAuthorize $r $m)
+    Add-MfPubCase 'PUB-36' 'PreCommit check against a delegated record without -CommitMessageFile -> FAIL' 1 (Invoke-MfCheckPre $r)
+
+    $r = New-MfScratchRepo 'af'; Set-MfScopeReady $r
+    Add-MfPubCase 'PUB-37' 'Authorize does not overwrite an owner-manual approval of the same scope -> refused (exit 1)' 1 (Invoke-MfAuthorize $r $m)
+
+    $r = New-MfScratchRepo 'ag'; Set-MfScopePlain $r; $mCrlf = New-MfMessageFile 'crlf' ("feat: crlf message   `r`n`r`n`r`nbody line  `r`n"); [void](Invoke-MfAuthorize $r $mCrlf); Save-MfCommit $r ("feat: crlf message`n`nbody line") @('feature.txt'); Write-MfEvidence $r
+    Add-MfPubCase 'PUB-38' 'PrePush: the message differs only by what git normalises (CRLF, trailing blanks, repeated blank lines) -> PASS' 0 (Invoke-MfCheckPush $r)
 }
 finally {
     $full = (Resolve-Path -LiteralPath $work).Path
@@ -116,6 +207,7 @@ finally {
         Remove-Item -LiteralPath $full -Recurse -Force
     }
 }
+$env:MF_PUB_TEST = $oldPubTest
 $bad = @($results | Where-Object { -not $_.ok }).Count
 Write-Host "PUBLICATION TESTS: $($results.Count) cases, $bad not as expected"
 exit $(if ($bad) { 1 } else { 0 })

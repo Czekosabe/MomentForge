@@ -21,8 +21,8 @@ use export_core::request::{
 };
 use export_core::units::ByteLimit;
 
-const GREY: Color32 = Color32::from_gray(150);
-const WARN: Color32 = Color32::from_rgb(230, 150, 80);
+const GREY: Color32 = crate::theme::TEXT_DIM;
+const WARN: Color32 = crate::theme::WARNING;
 
 /// Size units offered next to the number (the unit is part of the limit: 25 MB and 25 MiB differ by 4.86 %).
 const UNITS: [&str; 4] = ["MB", "MiB", "GB", "GiB"];

@@ -9,9 +9,16 @@
   Actions
     Prepare  -Scope <id> -Include <paths...>   records the EXACT scope (files changed in the working tree under the given paths) and its scope hash
                                                (SHA-256 over sorted path:git-blob-id; identical before and after the commit when the content is the same).
-    Approve  -Scope <id>                       INTERACTIVE: the owner types the phrase "PUBLIKUJ <scope> <hash12>"; writes the approval record bound to
-                                               the scope hash. Refuses without an interactive console (an agent tool call has none).
-    Check    -Scope <id> -Phase PreCommit|PrePush
+    Approve  -Scope <id>                       LEGACY, optional (owner-manual): the owner types the phrase "PUBLIKUJ <scope> <hash12>"; writes a record
+                                               (no `kind` field = owner-manual) bound to the scope hash. Refuses without an interactive console. Since D-109 (2026-12-07)
+                                               this step is NOT required for scopes accepted by the coordinator.
+    Authorize -Scope <id> -DelegationDecision D-109 -CoordinatorAcceptance "<where recorded>" -CommitMessageFile <file>
+                                               NON-INTERACTIVE delegated authorization (D-109, L-134). Runs EVERY check of PreCommit (identity, scope, remote HEAD
+                                               freshness, commit message, forbidden content, privacy, Actions ban, docs gate, full Strict evidence for exactly this
+                                               tree) and ONLY IF ALL PASS writes a record of kind 'delegated' (never 'owner-manual') bound to the scope hash, the
+                                               tree content hash, the base commit, the remote HEAD and the SHA-256 of the exact commit message. If any check fails,
+                                               nothing is written. The decision must exist in docs/DECISIONS.md.
+    Check    -Scope <id> -Phase PreCommit|PrePush [-CommitMessageFile <file>]
                                                PreCommit: working tree == scope, staged set == scope.   PrePush: commits origin/main..HEAD touch exactly
                                                the scope files with exactly the recorded content, authorship/trailers/remote/history checked.
     ContentHash                                prints the content hash of ALL non-ignored files (used by quality.ps1 to bind its evidence to a tree).
@@ -23,11 +30,16 @@
   evidence (perf-results/last-quality-full-strict.json) with PASS/FAIL counts and the SAME repository content hash; the owner's approval for THIS scope hash.
   PrePush also: HEAD descends from origin/main (no force push), no commit outside the scope.
 
-  Limit (honest): this is a guard against mistakes, not against a process that deliberately forges files it can write (the approval record is bound to
-  the scope hash and to a phrase typed in an interactive console, but a file is a file).
+  Authorization record (P15): either 'owner-manual' (phrase bound to the scope hash) or 'delegated' (D-109: decision id present in DECISIONS.md, coordinator
+  acceptance named, scope hash, base commit equal to origin/main, SHA-256 of the commit message equal to the REAL message in PrePush, exactly one commit).
+  The two kinds are distinguishable on purpose: a delegated record is never presented as a manual owner approval.
+
+  Limit (honest): this is a guard against mistakes, not against a process that deliberately forges files it can write. A delegated record is a recorded
+  self-declaration of delegated authority, bound by hashes to what is published; the safeguards that stay are the machine checks above, not a human click.
+  Overrides (-Root, -AuthorizedRemote, -OwnerName, -EvidencePath, -SkipGateRuns, -RemoteHead) exist for the scratch-repository tests only; EVERY action refuses them unless MF_PUB_TEST=1.
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare', 'Approve', 'Check', 'ContentHash')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Approve', 'Authorize', 'Check', 'ContentHash')][string]$Action,
     [string]$Scope = '',
     [string[]]$Include = @(),
     [ValidateSet('PreCommit', 'PrePush')][string]$Phase = 'PreCommit',
@@ -35,9 +47,16 @@ param(
     [string]$AuthorizedRemote = 'https://github.com/Czekosabe/MomentForge.git',
     [string]$OwnerName = 'Czekosabe',
     [string]$EvidencePath = '',
-    [switch]$SkipGateRuns
+    [switch]$SkipGateRuns,
+    [string]$DelegationDecision = '',
+    [string]$CoordinatorAcceptance = '',
+    [string]$CommitMessageFile = '',
+    [string]$RemoteHead = ''
 )
 $ErrorActionPreference = 'Stop'
+# Test-only overrides (scratch repositories): refused for EVERY action unless MF_PUB_TEST=1 (a guard against mistakes, not against someone who can set the variable)
+$overridden = @('Root', 'AuthorizedRemote', 'OwnerName', 'EvidencePath', 'SkipGateRuns', 'RemoteHead') | Where-Object { $PSBoundParameters.ContainsKey($_) }
+if ($overridden -and $env:MF_PUB_TEST -ne '1') { Write-Host "REFUSED: -$($overridden -join ', -') are test-only overrides (scratch repositories); the real check needs live values"; exit 2 }
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $Include = @($Include | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
@@ -73,6 +92,20 @@ function Get-MfChangedFiles {
 function Test-MfForbiddenPath([string]$P) {
     $P -match '^(perf-results|tools|library-data|backup)/' -or $P -match '\.(dll|exe|pdb|db|sqlite|sqlite3|mp4|mkv|mov|part|zip|7z|ico)$' -and $P -notmatch '^assets/branding/' -or
     $P -match '^\.github/' -or $P -match '(^|/)(\.travis\.yml|azure-pipelines\.yml|\.gitlab-ci\.yml|appveyor\.yml|\.circleci/|Jenkinsfile|renovate\.json|\.dependabot)' -or $P -match '(^|/)\.env'
+}
+
+# the normalisation git applies to a commit message (CRLF -> LF, trailing blanks per line removed, runs of blank lines collapsed, ends trimmed)
+function Get-MfNormalizedMessage([string]$Text) {
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($l in (($Text -replace "`r`n", "`n") -split "`n")) { $t = $l.TrimEnd(); if ($t -eq '' -and $out.Count -gt 0 -and $out[$out.Count - 1] -eq '') { continue }; $out.Add($t) }
+    ($out -join "`n").Trim()
+}
+function Get-MfRemoteHead {
+    if ($RemoteHead) { return $RemoteHead }
+    $env:GIT_TERMINAL_PROMPT = '0'   # never wait for credentials in a non-interactive run
+    $o = @(& git -C $Root ls-remote $AuthorizedRemote 'refs/heads/main' 2>&1)
+    if ($LASTEXITCODE -ne 0 -or $o.Count -eq 0) { return '' }
+    ("$($o[0])" -split '\s+')[0]
 }
 
 if ($Action -eq 'ContentHash') {
@@ -111,7 +144,19 @@ if ($Action -eq 'Approve') {
     Write-Host 'approval recorded (bound to the scope hash)'; exit 0
 }
 
-# ---- Check ----
+# ---- Check / Authorize ----
+$msgText = ''
+if ($CommitMessageFile) {
+    if (-not (Test-Path -LiteralPath $CommitMessageFile)) { Write-Host "ERROR: -CommitMessageFile not found: $CommitMessageFile"; exit 2 }
+    $msgText = Get-MfNormalizedMessage ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $CommitMessageFile).Path))
+}
+if ($Action -eq 'Authorize') {
+    $Phase = 'PreCommit'
+    if (($SkipGateRuns -or $RemoteHead) -and $env:MF_PUB_TEST -ne '1') { Write-Host 'REFUSED: -SkipGateRuns/-RemoteHead are test-only overrides; Authorize needs live checks'; exit 2 }
+    if ($DelegationDecision -notmatch '^D-\d{3}$') { Write-Host 'ERROR: -DelegationDecision <D-nnn> required (the decision that delegates publication, e.g. D-109)'; exit 2 }
+    if (-not $CoordinatorAcceptance -or $CoordinatorAcceptance.Length -lt 10) { Write-Host 'ERROR: -CoordinatorAcceptance required (where the coordinator acceptance of this scope is recorded)'; exit 2 }
+    if (-not $msgText) { Write-Host 'ERROR: -CommitMessageFile required (the exact commit message is checked now and bound by hash)'; exit 2 }
+}
 $res = New-Object System.Collections.Generic.List[object]
 function Add-MfPub([string]$Id, [bool]$Ok, [string]$Detail) { $res.Add([pscustomobject]@{ id = $Id; ok = $Ok; detail = $Detail }); Write-Host ('[{0}] {1}  {2}' -f $Id, $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Detail) }
 $files = @($sc.files)
@@ -122,6 +167,16 @@ $urls = @($remotes | ForEach-Object { ($_ -split '\s+')[1] } | Sort-Object -Uniq
 Add-MfPub 'P01 remote' ($urls.Count -eq 1 -and $urls[0] -eq $AuthorizedRemote) "remote URLs: $($urls -join ', ')"
 $branch = @(Invoke-MfPubGit @('branch', '--show-current'))[0]
 Add-MfPub 'P02 branch' ($branch -eq 'main') "branch '$branch'"
+$remoteHeadNow = Get-MfRemoteHead
+$localTrack = @(& git -C $Root rev-parse 'refs/remotes/origin/main' 2>$null)[0]
+Add-MfPub 'P08 remote main is current (local origin/main equals the actual remote HEAD)' ($remoteHeadNow -and $localTrack -and $remoteHeadNow -eq $localTrack) $(if (-not $remoteHeadNow) { 'remote HEAD could not be read (no network?): publication refused' } else { "remote $($remoteHeadNow.Substring(0,7)), local origin/main $(if ($localTrack) { $localTrack.Substring(0,7) } else { 'none' })" })
+if ($msgText) {
+    $subject = ($msgText -split "`n")[0]
+    $msgBad = @()
+    if ($subject -notmatch '^(feat|fix|docs|refactor|test|chore|perf|build|style|revert)(\([a-z0-9._-]+\))?!?: \S.{2,}$' -or $subject.Length -gt 100) { $msgBad += 'subject is not "type(scope): text" (max 100 chars)' }
+    if ($msgText -match '(?im)^\s*(co-authored-by|signed-off-by|generated with)' -or $msgText -match '(?i)claude|anthropic|🤖') { $msgBad += 'attribution trailer or tool identity' }
+    Add-MfPub 'P09 commit message (conventional subject, no attribution trailer or tool identity)' ($msgBad.Count -eq 0) $(if ($msgBad.Count) { $msgBad -join '; ' } else { "subject: $subject" })
+}
 
 # scope identity: content of the scope files equals the prepared hash (working tree, or committed blobs in PrePush)
 if ($Phase -eq 'PreCommit') {
@@ -194,17 +249,63 @@ $evOk = ($null -ne $ev) -and $ev.mode -eq 'full' -and $ev.strict -eq $true -and 
 $evDetail = if ($null -eq $ev) { "no evidence file ($([IO.Path]::GetFileName($EvidencePath)))" } else { "mode=$($ev.mode) strict=$($ev.strict) exit=$($ev.exit_code) fail=$($ev.fail) blocked=$($ev.blocked) not_run=$($ev.not_run); tree $(if ($ev.content_hash_end -eq $allHash) { 'identical' } else { 'CHANGED since the gate ran' })" }
 Add-MfPub 'P14 full -Strict quality gate PASSED on exactly this tree' $evOk $evDetail
 
-# the owner's approval for this scope hash
-$apOk = $false; $apDetail = 'no approval record'
-if (Test-Path -LiteralPath $approvalFile) {
-    $ap = Get-Content -LiteralPath $approvalFile -Raw | ConvertFrom-Json
-    $apOk = ($ap.scope_hash -eq $sc.scope_hash) -and ($ap.phrase -ceq "PUBLIKUJ $Scope $($sc.scope_hash.Substring(0, 12))")
-    $apDetail = if ($apOk) { "approved $($ap.approved) for scope hash $($sc.scope_hash.Substring(0,12))" } else { 'approval is for a different scope hash or phrase' }
+# the authorization for this scope hash: delegated (D-109) or the legacy owner-manual approval
+$apOk = $false; $apDetail = 'no authorization record'
+$decisionsText = ''
+$decPath = Join-Path $Root 'docs/DECISIONS.md'
+if (Test-Path -LiteralPath $decPath) { $decisionsText = [IO.File]::ReadAllText($decPath) }
+if ($Action -eq 'Authorize') {
+    $otherFails = @($res.ToArray() | Where-Object { -not $_.ok }).Count
+    $decDefined = $decisionsText -match ('(?m)^\|\s*' + [regex]::Escape($DelegationDecision) + '\s*\|')
+    if (-not $decDefined) { Write-Host "NOT AUTHORIZED: $DelegationDecision is not defined in docs/DECISIONS.md; no record written"; exit 1 }
+    if ($otherFails -gt 0) { Write-Host "NOT AUTHORIZED: $otherFails required check(s) failed; no record written"; exit 1 }
+    New-Item -ItemType Directory -Path $pubDir -Force | Out-Null
+    if (Test-Path -LiteralPath $approvalFile) { $old = Get-Content -LiteralPath $approvalFile -Raw | ConvertFrom-Json; if ($old.kind -ne 'delegated') { Write-Host 'NOT AUTHORIZED: an owner-manual approval exists for this scope; it is not overwritten'; exit 1 } }
+    $rec = [pscustomobject]@{
+        kind = 'delegated'; scope = $Scope; scope_hash = $sc.scope_hash; authorized = (Get-Date).ToString('o')
+        authorized_by = 'executing agent under owner delegation (not a manual owner approval)'
+        delegation_decision = $DelegationDecision; coordinator_acceptance = $CoordinatorAcceptance
+        base_commit = @(Invoke-MfPubGit @('rev-parse', 'HEAD'))[0]; remote_head = $remoteHeadNow; content_hash = $allHash
+        commit_message_sha256 = (Get-MfSha256Text $msgText); checks_passed = $res.Count
+    }
+    ($rec | ConvertTo-Json) | Set-Content -LiteralPath $approvalFile -Encoding utf8
+    $apOk = $true; $apDetail = "delegated authorization recorded ($DelegationDecision) for scope hash $($sc.scope_hash.Substring(0,12)); NOT a manual owner approval"
 }
-Add-MfPub 'P15 explicit owner approval bound to this scope hash' $apOk $apDetail
+elseif (Test-Path -LiteralPath $approvalFile) {
+    $ap = Get-Content -LiteralPath $approvalFile -Raw | ConvertFrom-Json
+    if ($ap.kind -eq 'delegated') {
+        $bad = @()
+        if ($ap.scope_hash -ne $sc.scope_hash) { $bad += 'scope hash differs' }
+        if ($ap.delegation_decision -notmatch '^D-\d{3}$' -or $decisionsText -notmatch ('(?m)^\|\s*' + [regex]::Escape([string]$ap.delegation_decision) + '\s*\|')) { $bad += 'delegation decision missing or not defined in DECISIONS.md' }
+        if (-not $ap.coordinator_acceptance -or "$($ap.coordinator_acceptance)".Length -lt 10) { $bad += 'coordinator acceptance not named' }
+        if (-not $ap.commit_message_sha256) { $bad += 'no commit message hash' }
+        if ($ap.base_commit -ne $localTrack -and $Phase -eq 'PreCommit') { $bad += "base commit $("$($ap.base_commit)".Substring(0, [Math]::Min(7, "$($ap.base_commit)".Length))) is not the current origin/main" }
+        if ($ap.content_hash -ne $allHash) { $bad += 'the tree content differs from the authorized content hash' }
+        if ($Phase -eq 'PreCommit' -and -not $msgText) { $bad += 'a PreCommit check against a delegated record needs -CommitMessageFile (the exact message)' }
+        if ($msgText -and (Get-MfSha256Text $msgText) -ne $ap.commit_message_sha256) { $bad += 'proposed commit message differs from the authorized one' }
+        if ($Phase -eq 'PrePush') {
+            $aheadList = @($ahead)
+            if ($aheadList.Count -ne 1) { $bad += "delegated authorization covers exactly one commit (found $($aheadList.Count))" }
+            else {
+                $oe = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                try { $real = Get-MfNormalizedMessage ((Invoke-MfPubGit @('show', '-s', '--format=%B', $aheadList[0])) -join "`n") } finally { [Console]::OutputEncoding = $oe }
+                if ((Get-MfSha256Text $real) -ne $ap.commit_message_sha256) { $bad += 'the REAL commit message differs from the authorized one' }
+                $parent = @(Invoke-MfPubGit @('rev-parse', "$($aheadList[0])^"))[0]
+                if ($parent -ne $ap.base_commit) { $bad += 'the commit is not based on the authorized base commit' }
+            }
+        }
+        $apOk = ($bad.Count -eq 0)
+        $apDetail = if ($apOk) { "delegated authorization ($($ap.delegation_decision)) of $($ap.authorized) for scope hash $($sc.scope_hash.Substring(0,12)); NOT a manual owner approval" } else { "delegated record invalid: $($bad -join '; ')" }
+    }
+    else {
+        $apOk = ($ap.scope_hash -eq $sc.scope_hash) -and ($ap.phrase -ceq "PUBLIKUJ $Scope $($sc.scope_hash.Substring(0, 12))")
+        $apDetail = if ($apOk) { "owner-manual approval $($ap.approved) for scope hash $($sc.scope_hash.Substring(0,12))" } else { 'owner-manual approval is for a different scope hash or phrase' }
+    }
+}
+Add-MfPub 'P15 authorization bound to this scope hash (delegated D-109 or owner-manual)' $apOk $apDetail
 
 $failedChecks = @($res.ToArray() | Where-Object { -not $_.ok }).Count
 $passedChecks = $res.Count - $failedChecks
-Write-Host "PUBLICATION CHECK ($Phase, scope '$Scope'): $passedChecks PASS, $failedChecks FAIL - this script never pushes"
+Write-Host "PUBLICATION $(if ($Action -eq 'Authorize') { 'AUTHORIZE' } else { 'CHECK' }) ($Phase, scope '$Scope'): $passedChecks PASS, $failedChecks FAIL - this script never pushes"
 if ($failedChecks -gt 0) { exit 1 }
 exit 0

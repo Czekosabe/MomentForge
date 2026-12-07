@@ -31,6 +31,8 @@ $Root = (Resolve-Path -LiteralPath $Root).Path
 
 $ExpectedLogoSha256 = 'DCB6871FD047B600180B9C8E6C1EB1653DE5053C96BB46BD1A74BBBC99B3DBD9'
 $LogoRel = 'assets/branding/Logo MomentForge.png'
+$ExpectedIconSha256 = '6C3D3FBF2EEB7FD6337CBFD931293F911D2E83C8072E6D86AD280939D530D19B'   # Task 019: the official application icon symbol (read only)
+$IconRel = 'assets/branding/ikona momentforge.png'
 $BaselineSubject = 'docs: establish MomentForge project foundation'
 
 # Required files of the frozen Phase 00 definition.
@@ -163,8 +165,20 @@ function Test-DocTree([string]$TreeRoot, [string]$Scope, [bool]$HasGit) {
         $hash = (Get-FileHash -LiteralPath $logoPath -Algorithm SHA256).Hash
         $brandPath = Join-Path $TreeRoot 'docs/BRANDING.md'
         $brandOk = (Test-Path -LiteralPath $brandPath) -and (Get-Content -LiteralPath $brandPath -Raw -Encoding utf8).Contains($ExpectedLogoSha256)
-        if ($isPng -and $hash -eq $ExpectedLogoSha256 -and $brandOk) { $out.Add((New-Result $ids.Logo 'AUTO' 'PASS' 'logo is PNG, hash matches script and docs/BRANDING.md' $hash)) }
-        else { $out.Add((New-Result $ids.Logo 'AUTO' 'FAIL' 'logo changed or hash not documented' "png=$isPng hash=$hash")) }
+        # Task 019: the official icon symbol is checked together with the logo in the current tree (it did not exist in the Phase 00 baseline)
+        $iconOk = $true; $iconNote = ''
+        if ($Scope -eq 'Current') {
+            $iconPath = Join-Path $TreeRoot $IconRel
+            if (-not (Test-Path -LiteralPath $iconPath)) { $iconOk = $false; $iconNote = ' icon missing' }
+            else {
+                $ib = [System.IO.File]::ReadAllBytes($iconPath); $ih = (Get-FileHash -LiteralPath $iconPath -Algorithm SHA256).Hash
+                $iPng = ($ib.Length -gt 8) -and (($ib[0..7] | ForEach-Object { '{0:X2}' -f $_ }) -join ' ') -eq '89 50 4E 47 0D 0A 1A 0A'
+                $iDoc = (Test-Path -LiteralPath $brandPath) -and (Get-Content -LiteralPath $brandPath -Raw -Encoding utf8).Contains($ExpectedIconSha256)
+                $iconOk = $iPng -and $ih -eq $ExpectedIconSha256 -and $iDoc; $iconNote = " icon png=$iPng hash=$ih documented=$iDoc"
+            }
+        }
+        if ($isPng -and $hash -eq $ExpectedLogoSha256 -and $brandOk -and $iconOk) { $out.Add((New-Result $ids.Logo 'AUTO' 'PASS' $(if ($Scope -eq 'Current') { 'logo and application icon are PNG, hashes match script and docs/BRANDING.md' } else { 'logo is PNG, hash matches script and docs/BRANDING.md' }) $hash)) }
+        else { $out.Add((New-Result $ids.Logo 'AUTO' 'FAIL' 'logo or icon changed or hash not documented' "png=$isPng hash=$hash$iconNote")) }
     }
 
     # --- .gitignore behaviour ---
