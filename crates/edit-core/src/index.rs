@@ -368,6 +368,12 @@ impl VideoIndex {
         &self.clean
     }
 
+    /// Removes from the clean starts every packet for which `keep(decode_index)` is false (Task 021, L-146): the sample tables prove that a flagged key
+    /// frame is not an IDR start (non-IDR I / recovery point) or has leading pictures although the timestamps look clean. Never adds a clean start.
+    pub fn retain_clean_starts(&mut self, keep: impl Fn(usize) -> bool) {
+        self.clean.retain(|&i| keep(i as usize));
+    }
+
     /// True when the stream has at least one key frame and EVERY key frame is a clean start (no leading pictures): a closed GOP in effect, so decoding may
     /// begin at any key frame without a step back (Task 020, seek preroll).
     #[must_use]
@@ -597,6 +603,35 @@ pub fn ceil_ticks(t: Time, base: TimeBase) -> Result<i64, TimeError> {
 
 #[cfg(test)]
 mod tests {
+    /// Task 021 (L-146): a key frame that the sample tables show to be unsafe stops being a clean start, and `all_keys_clean` follows; nothing is ever added.
+    #[test]
+    fn retain_clean_starts_only_removes() {
+        let base = TimeBase::new(1, 30).unwrap();
+        let pk = |pts: i64, key: bool| PacketEntry {
+            pts: Some(pts),
+            dts: Some(pts),
+            duration: 1,
+            key,
+        };
+        let mut v = VideoIndex::new(
+            base,
+            vec![pk(0, true), pk(1, false), pk(2, true), pk(3, false)],
+        )
+        .unwrap();
+        assert_eq!(v.clean_starts(), &[0, 2]);
+        assert!(v.all_keys_clean());
+        v.retain_clean_starts(|i| i != 2);
+        assert_eq!(v.clean_starts(), &[0]);
+        assert!(!v.all_keys_clean());
+        assert_eq!(v.clean_start_at_or_before(3), Some(0));
+        v.retain_clean_starts(|_| true);
+        assert_eq!(
+            v.clean_starts(),
+            &[0],
+            "retaining never brings a removed start back"
+        );
+    }
+
     use super::*;
     use crate::testkit::{StreamShape, video_packets};
 

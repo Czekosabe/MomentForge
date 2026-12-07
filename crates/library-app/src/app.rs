@@ -3619,6 +3619,14 @@ impl eframe::App for App {
         if ui.ctx().input(|i| i.key_pressed(egui::Key::F1)) {
             self.about.toggle();
         }
+        // Esc closes the window (Task 021, ABOUT-KEY-R); the key is consumed so it does not also reach the rest of the window
+        if self.about.is_open()
+            && ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.about.toggle();
+        }
         self.about.show(ui.ctx());
         let left_r = egui::Panel::left("folders")
             .default_size(230.0)

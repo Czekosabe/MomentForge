@@ -55,7 +55,20 @@ fn open_with(
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let prepared = facts::prepare(scan, &ext).map_err(|e| e.to_string())?;
+    let mut prepared = facts::prepare(scan, &ext).map_err(|e| e.to_string())?;
+    // Task 021 (L-146): a key-frame flag and clean timestamps do not make a copy start safe; the sample tables of an MP4 do. Only POSITIVE evidence
+    // restricts (a non-IDR or leading-picture sync sample is never a copy start); files the proof cannot read (Matroska, fragmented, other codecs) keep
+    // the packet-index rules unchanged. A sample count that disagrees with the scan means the two views are not the same stream: no restriction is made.
+    if let Ok(map) =
+        edit_core::gop::scan_access_points(input, &std::sync::atomic::AtomicBool::new(false))
+        && map.samples as usize == prepared.facts.video.len()
+        && !map.is_closed()
+    {
+        prepared
+            .facts
+            .video
+            .retain_clean_starts(|i| !map.is_unsafe(i));
+    }
     Ok(Opened { prepared, guard })
 }
 

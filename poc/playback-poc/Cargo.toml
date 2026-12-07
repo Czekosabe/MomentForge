@@ -19,6 +19,8 @@ path = "src/bin/mf-play.rs"
 measurement-harness = { path = "../measurement-harness", version = "0.0.0" }
 capture-poc = { path = "../capture-poc", version = "0.0.0" }
 player = { path = "../../crates/player", version = "0.0.0" }
+# Task 021: the shared access-point proof (`edit_core::gop`); pure std, no media backend
+edit-core = { path = "../../crates/edit-core", version = "0.0.0" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",

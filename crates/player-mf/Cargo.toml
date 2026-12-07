@@ -19,6 +19,7 @@ path = "src/bin/mf-playtool.rs"
 player = { path = "../player", version = "0.0.0" }
 audio-win = { path = "../audio-win", version = "0.0.0" }
 playback-poc = { path = "../../poc/playback-poc", version = "0.0.0" }
+edit-core = { path = "../edit-core", version = "0.0.0" }
 player-ffmpeg = { path = "../player-ffmpeg", version = "0.0.0" }
 measurement-harness = { path = "../../poc/measurement-harness", version = "0.0.0" }
 

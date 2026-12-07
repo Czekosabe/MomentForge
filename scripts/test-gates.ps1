@@ -8,7 +8,10 @@
   Output: a table and perf-results/gate-negative-tests.json. Exit code 0 only if every expectation was met.
 #>
 [CmdletBinding()]
-param([string]$Root = (Split-Path -Parent $PSScriptRoot), [string]$OutJson = 'perf-results/gate-negative-tests.json')
+param([string]$Root = (Split-Path -Parent $PSScriptRoot), [string]$OutJson = 'perf-results/gate-negative-tests.json',
+    # Task 021 (L-134 follow-up): the positive controls P0 and D1 run on the REAL tree, so they must use the same DOC-07 semantics as the guarded commit:
+    # 1 = the tree of a commit that is about to be made (declared count = actual + 1), 0 = after the commit. Never edit the versioned PROJECT_STATE to make it pass.
+    [ValidateRange(0, 1)][int]$CommitDelta = 0)
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path -LiteralPath $Root).Path
 Set-Location $Root
@@ -83,7 +86,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 # ---------- positive control: the pristine tree must pass the quick gate ----------
 $copy = New-Copy 'P0'
 try {
-    $r = Invoke-Quality $copy @('-Mode', 'quick')
+    $r = Invoke-Quality $copy @('-Mode', 'quick', '-CommitDelta', "$CommitDelta")
     $ok = $r.Code -eq 0
     $rows.Add([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[P0] {0,-4} positive control (pristine copy, quick gate) -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code)
@@ -174,7 +177,7 @@ function Test-Docs([string]$id, [string]$desc, [string]$root, [string[]]$dargs, 
     if (-not $ok) { Write-Host ($out -split "`r?`n" | Select-Object -Last 14 | Out-String) }
 }
 $hasBaseline = Test-Path -LiteralPath (Join-Path $Root 'docs/BASELINES.md')
-Test-Docs 'D1' 'Current mode with Rust code present passes (code under poc/ and crates/ is allowed)' $Root @('-Mode', 'Current') 0 'DOC-06'
+Test-Docs 'D1' 'Current mode with Rust code present passes (code under poc/ and crates/ is allowed)' $Root @('-Mode', 'Current', '-CommitDelta', "$CommitDelta") 0 'DOC-06'
 if ($hasBaseline) { Test-Docs 'D2' 'Historical mode still passes although code exists now (checks the baseline commit, not the tree)' $Root @('-Mode', 'Historical') 0 'G0-06   PASS' }
 $copy = New-Copy 'D3'
 try { New-Item -ItemType Directory -Force -Path (Join-Path $copy 'src') | Out-Null; Set-Content -LiteralPath (Join-Path $copy 'src/main.rs') -Value 'fn main() {}'; Test-Docs 'D3' 'Current mode rejects Rust code outside poc/' $copy @('-Mode', 'Current') 1 'DOC-06  FAIL' } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
@@ -200,6 +203,14 @@ try {
     Test-Docs 'D9' 'DOC-07: declared = actual passes after the commit (delta 0)' $copy @('-Mode', 'Current') 0 'DOC-07  PASS'
     Test-Docs 'D10' 'DOC-07: a delta other than 0/1 is refused (no loophole)' $copy @('-Mode', 'Current', '-CommitDelta', '2') 1 'CommitDelta'
 } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+
+# D11 (Task 021): the positive controls on the REAL tree must forward -CommitDelta (Task 019 and 020: P0/D1 failed before the guarded commit only because they ran with delta 0
+# while PROJECT_STATE declared actual+1). A static guard on this script itself: a future edit that drops the forwarding fails here.
+$selfText = Get-Content -LiteralPath $PSCommandPath -Raw -Encoding utf8
+$fwd = ([regex]::Matches($selfText, '''-CommitDelta'', "\$CommitDelta"')).Count
+$okD11 = $fwd -ge 2 -and $selfText.Contains('[ValidateRange(0, 1)][int]$CommitDelta')
+$rows.Add([pscustomobject]@{ id = 'D11'; defect = 'positive controls P0 and D1 forward -CommitDelta'; check = 'test-gates'; expected = '>= 2 forwardings'; observed = "$fwd forwardings"; result = $(if ($okD11) { 'PASS' } else { 'FAIL' }) })
+Write-Host ('[D11] {0,-4} positive controls P0 and D1 forward -CommitDelta ({1} forwardings)' -f $(if ($okD11) { 'PASS' } else { 'FAIL' }), $fwd)
 
 # ---------- Q-16 / measurement orchestrator (Task 004, P010R-08 closure) ----------
 . (Join-Path $Root 'scripts/measure-lib.ps1')

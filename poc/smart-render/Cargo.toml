@@ -1,0 +1,17 @@
+[package]
+name = "smart-render"
+description = "EXPERIMENTAL (Task 021, D-120): smart-render command-line module - copies whole closed GOPs, re-encodes only the edges of a range, verifies, publishes only to an explicitly named experimental folder. Not part of MomentForge; not referenced by the application."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+edit-core = { path = "../../crates/edit-core", version = "0.0.0" }
+
+[[bin]]
+name = "mf-smartrender"
+path = "src/main.rs"

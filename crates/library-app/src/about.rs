@@ -38,6 +38,12 @@ impl About {
         self.copied = false;
     }
 
+    /// True while the window is shown.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Draws the window when it is open.
     pub fn show(&mut self, ctx: &egui::Context) {
         if !self.open {
@@ -133,7 +139,18 @@ impl About {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOGO_RGBA, LOGO_SIDE};
+    use super::{About, LOGO_RGBA, LOGO_SIDE};
+
+    /// Task 021 (ABOUT-KEY-R): the open state follows `toggle`, so F1 (toggle) opens and closes, and Esc (toggle while open) closes.
+    #[test]
+    fn toggle_opens_and_closes_and_reports_the_state() {
+        let mut a = About::default();
+        assert!(!a.is_open());
+        a.toggle();
+        assert!(a.is_open());
+        a.toggle();
+        assert!(!a.is_open());
+    }
 
     /// The embedded logo has the size the texture upload assumes (a wrong file would panic at the first opening of the window).
     #[test]

@@ -538,9 +538,21 @@ fn seek_bench(path: &str, args: &[String]) -> Json {
     let fi = inspect(path).unwrap_or_else(|e| fail(&e));
     let dur = fi.duration;
     let mut vp = VideoPlayer::open(path, &g, true, true, new_clock(0)).unwrap_or_else(|e| fail(&e));
-    // the synthetic media are 60 fps and the strip counts frames at that rate; container metadata can differ (MKV reported 30 fps), so the expected
-    // frame is computed from the known 60 fps, never from the metadata
-    let period = HNS_PER_S / 60;
+    // Task 021: `--prove` applies the same policy as the product: the preroll step back is skipped only when `gop::prove_access_points` proves every sync sample
+    let proof = args.iter().any(|a| a == "--prove").then(|| {
+        edit_core::gop::prove_access_points(
+            std::path::Path::new(path),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    });
+    if proof.as_ref().is_some_and(|p| p.is_proven()) {
+        vp.set_closed_gop(true);
+    }
+    // the synthetic media are 60 fps (30 with `--fps 30`, Task 021 media) and the strip counts frames at that rate; container metadata can differ (MKV
+    // reported 30 fps), so the expected frame is computed from the stated rate, never from the metadata
+    let fps_stated = num(args, "--fps", 60.0).max(1.0);
+    let first_at_or_after = args.iter().any(|a| a == "--first-at-or-after");
+    let period = (HNS_PER_S as f64 / fps_stated).round() as i64;
     // warm-up: first frame; its timestamp vs its frame number gives the container's timestamp OFFSET (MKV copy: about +21 ms), which the
     // expected frames are computed against
     vp.seek(0, true);
@@ -598,7 +610,10 @@ fn seek_bench(path: &str, args: &[String]) -> Json {
                     lat.add(ms(t0));
                     total += 1;
                     let tf = (final_target - offset) as f64 / period as f64;
-                    let expected = if accurate {
+                    let expected = if accurate && first_at_or_after {
+                        // Task 021: the exact seek of the player delivers the first frame NOT EARLIER than the target (as `player::seek` does)
+                        tf.ceil() as i64
+                    } else if accurate {
                         (tf - 0.5).ceil() as i64
                     } else {
                         ((tf / 60.0).floor() * 60.0) as i64
@@ -609,6 +624,11 @@ fn seek_bench(path: &str, args: &[String]) -> Json {
                             off_by.add(d as f64);
                             if d != 0 {
                                 wrong += 1;
+                                if args.iter().any(|a| a == "--show-wrong") {
+                                    eprintln!(
+                                        "wrong: target frame {tf:.2} expected {expected} got {i}"
+                                    );
+                                }
                             }
                         }
                         None => wrong += 1,
@@ -641,6 +661,14 @@ fn seek_bench(path: &str, args: &[String]) -> Json {
             }),
         ),
         ("seeks", Json::UInt(total)),
+        (
+            "access_proof",
+            Json::str(
+                proof
+                    .as_ref()
+                    .map_or_else(|| "not requested".to_string(), |p| format!("{p:?}")),
+            ),
+        ),
         ("burst_requests_per_seek", Json::UInt(burst as u64 + 1)),
         ("latency_to_converted_frame_ms", lat.to_json()),
         ("wrong_frame_count", Json::UInt(wrong)),

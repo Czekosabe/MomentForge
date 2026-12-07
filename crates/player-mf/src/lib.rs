@@ -522,15 +522,17 @@ impl Session {
         } else {
             opts.duration_hint
         };
-        // Task 020 (L-142): an MP4 video track without composition offsets has no leading pictures, so an exact seek needs no preroll step back
-        if !opts_backend_is_ffmpeg
-            && let Ok(ci) = read_container(Path::new(path))
-            && ci
-                .tracks
-                .iter()
-                .find(|t| t.kind == TrackKind::Video)
-                .is_some_and(|t| t.no_reordering == Some(true))
-        {
+        // Task 021 (L-146): the 2.5 s step back before an exact seek is skipped only when EVERY sync sample of the AVC track is PROVEN to be an IDR start without
+        // leading pictures (`edit_core::gop`, read from the samples themselves — not from `ctts` or the container's key-frame flag). Anything else keeps it.
+        let access_proof = if opts_backend_is_ffmpeg {
+            edit_core::gop::AccessProof::NotProven(edit_core::gop::NotProven::NotMp4)
+        } else {
+            edit_core::gop::prove_access_points(
+                Path::new(path),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        };
+        if access_proof.is_proven() {
             video.set_closed_gop(true);
         }
         let infos: Vec<TrackInfo> = audio.slots.iter().map(|s| s.info.clone()).collect();

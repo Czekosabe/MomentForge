@@ -2130,6 +2130,7 @@ name = "playback-poc"
 version = "0.0.0"
 dependencies = [
  "capture-poc",
+ "edit-core",
  "measurement-harness",
  "player",
  "windows",
@@ -2155,6 +2156,7 @@ name = "player-mf"
 version = "0.0.0"
 dependencies = [
  "audio-win",
+ "edit-core",
  "measurement-harness",
  "playback-poc",
  "player",
@@ -2573,6 +2575,13 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "smart-render"
+version = "0.0.0"
+dependencies = [
+ "edit-core",
+]
 
 [[package]]
 name = "smithay-client-toolkit"

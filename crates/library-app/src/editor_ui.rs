@@ -726,8 +726,8 @@ impl Session {
                 ffmpeg.map(Path::to_path_buf)
             },
             audio_offsets: offsets,
-            // every key frame is a clean start (closed GOP in effect): proven from the packet index, not assumed
-            closed_gop: p.facts.video.all_keys_clean(),
+            // Task 021 (L-146): the playback session proves the closed GOP itself from the sample tables (`edit_core::gop`); the packet index is not a proof
+            closed_gop: false,
         };
         let stem = clip
             .path

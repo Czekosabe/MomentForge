@@ -64,3 +64,5 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0049](0049-timeline-assets-helper-service.md) | Miniatury i przebiegi fali osi czasu jako ograniczone usługi z jednym helperem (D-098, D-099) | **Rekomendowany** (Task 017-T) |
 | [0050](0050-autosave-and-folder-watcher.md) | Autosave opisu edycji, watcher folderów, wspólna weryfikacja zestawu FFmpeg, tożsamość klipu w edytorze (D-100…D-102, D-104, D-105) | **Rekomendowany** (Task 017-U) |
 | [0051](0051-armed-overlapped-folder-watch.md) | Watcher folderów: uzbrojenie przy starcie, wywołanie nakładkowe, ograniczona kolejka, weryfikacja FFmpeg związana z folderem (D-106, D-107) | **Rekomendowany** (Task 017-V) |
+| [0052](0052-delegated-publication-authorization.md) | Delegowana autoryzacja publikacji (D-109, D-112, L-134) | **Przyjęty** (Task 019) |
+| [0053](0053-experimental-smart-render-and-access-proof.md) | Dowód punktów dostępu z tablic próbek i eksperymentalny moduł smart-render (D-123…D-126) | **Przyjęty jako eksperyment** (Task 021) |
