@@ -262,3 +262,4 @@ Zrealizowane lokalnie (do przeglądu): presety eksportu, tryby audio, kolejka, t
 - **Inteligentne kolekcje w stylu „Obsidian Bases” (pomysł, bez kodu zewnętrznego):** zapisane zapytania nad metadanymi (gra, data, czas, rozmiar, ulubione, tagi) jako widoki tabela/siatka z własnymi kolumnami i sortowaniem; opierają się na istniejących zapisanych widokach (REQ-LIB-24…27).
 - **Lokalne `.claude/skills`** (media, wydajność, testy, UI/marka, publikacja): po zweryfikowaniu sposobu ładowania; reguły bezpieczeństwa pozostają w CLAUDE.md/AGENTS.md.
 
+**Task 022 (2026-12-07):** smart rendering — rekomendacja B (eksperyment): oszczędność rozmiaru ≈ 41 % na długich zakresach, ale całość 1,5–1,9× zapisu dokładnego; kandydat do osobnego zadania: tańsza walidacja w Rust (L-155). Bez zmian zachowane wymagania: inteligentne kolekcje, tagi, notatki, grupowanie, zaawansowane filtrowanie.

@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 edit-core = { path = "../../crates/edit-core", version = "0.0.0" }
+proc-job = { path = "../../crates/proc-job", version = "0.0.0" }
+# pinned FFmpeg helper set (HELPER_PINS, verified and held while the module runs)
+editor = { path = "../../crates/editor", version = "0.0.0" }
 
 [[bin]]
 name = "mf-smartrender"

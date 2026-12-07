@@ -151,6 +151,39 @@ pub struct AccessMap {
     pub sync: u32,
     /// Sync samples (1-based sample numbers, ascending) that are NOT safe starts, with the reason.
     pub faults: Vec<(u32, SyncFault)>,
+    /// Non-IDR sync samples whose recovery point SEI asks for `recovery_frame_cnt > 0` frames before the picture is complete (gradual decoding refresh,
+    /// "intra refresh"): (1-based sample number, recovery_frame_cnt). Task 022 (L-150): a decoder started there outputs unfinished pictures.
+    pub gradual: Vec<(u32, u32)>,
+}
+
+/// How an EXACT (frame-accurate) seek may be served for a stream (Task 022, L-150). Decided from the samples, never from a name or a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactSeekClass {
+    /// Nothing special is known: the player's usual positioning (with its preroll, or none when the access points are proven).
+    Standard,
+    /// Gradual-refresh stream whose first sample is an IDR: Media Foundation does not honour the recovery point (it delivers unfinished pictures after
+    /// a seek), so an exact seek is served ONLY by decoding sequentially from the start of the stream, and only within a bounded distance.
+    SequentialFromStart,
+    /// Gradual-refresh stream that does not start with an IDR: there is no safe anchor; exact seeks are refused (nothing wrong is shown as exact).
+    Unavailable,
+}
+
+impl AccessMap {
+    /// The exact-seek class of the stream (see [`ExactSeekClass`]).
+    #[must_use]
+    pub fn exact_seek_class(&self) -> ExactSeekClass {
+        if self.gradual.is_empty() {
+            ExactSeekClass::Standard
+        } else if self
+            .faults
+            .first()
+            .is_some_and(|&(n, f)| n == 1 && f == SyncFault::NonIdr)
+        {
+            ExactSeekClass::Unavailable
+        } else {
+            ExactSeekClass::SequentialFromStart
+        }
+    }
 }
 
 impl AccessMap {
@@ -177,7 +210,17 @@ pub fn scan_access_points(path: &Path, cancel: &AtomicBool) -> Result<AccessMap,
 /// Proves (or declines to prove) that every sync sample of the first video track of the MP4 at `path` is an IDR start without leading pictures.
 /// Runs on the calling thread; call it off the UI thread. `cancel` is polled between reads.
 pub fn prove_access_points(path: &Path, cancel: &AtomicBool) -> AccessProof {
-    match scan(path, cancel) {
+    access_report(path, cancel).0
+}
+
+/// The proof of [`prove_access_points`] and the exact-seek class of the same scan (one read of the sample tables). A stream that cannot be read or is not
+/// an MP4/AVC stream is `Standard` (nothing is claimed, the player's usual behaviour stays).
+pub fn access_report(path: &Path, cancel: &AtomicBool) -> (AccessProof, ExactSeekClass) {
+    let scanned = scan(path, cancel);
+    let class = scanned
+        .as_ref()
+        .map_or(ExactSeekClass::Standard, AccessMap::exact_seek_class);
+    let proof = match scanned {
         Ok(m) => match m.faults.first() {
             None => AccessProof::ClosedIdr {
                 samples: m.samples,
@@ -191,7 +234,8 @@ pub fn prove_access_points(path: &Path, cancel: &AtomicBool) -> AccessProof {
             }
         },
         Err(e) => AccessProof::NotProven(e),
-    }
+    };
+    (proof, class)
 }
 
 fn io<T>(r: std::io::Result<T>) -> Result<T, NotProven> {
@@ -473,6 +517,7 @@ fn scan(path: &Path, cancel: &AtomicBool) -> Result<AccessMap, NotProven> {
     }
 
     let mut faults = Vec::new();
+    let mut gradual = Vec::new();
     for (k, &num) in sync.iter().enumerate() {
         if k % 64 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(NotProven::Cancelled);
@@ -490,26 +535,37 @@ fn scan(path: &Path, cancel: &AtomicBool) -> Result<AccessMap, NotProven> {
                 "sample {num} lies outside the file"
             )));
         }
-        if first_vcl_type(&mut f, off, size as usize, lsize)? != 5 {
+        let (nal, recovery) = first_vcl_type(&mut f, off, size as usize, lsize)?;
+        if nal != 5 {
             faults.push((num as u32, SyncFault::NonIdr));
+            if let Some(cnt) = recovery.filter(|&c| c > 0) {
+                gradual.push((num as u32, cnt));
+            }
         }
     }
     Ok(AccessMap {
         samples: n as u32,
         sync: nsync as u32,
         faults,
+        gradual,
     })
 }
 
-/// NAL unit type of the first slice (VCL) unit of the sample at `off`, skipping parameter sets, SEI, AUD and similar non-VCL units.
-fn first_vcl_type(f: &mut File, off: u64, size: usize, lsize: usize) -> Result<u8, NotProven> {
+/// NAL unit type of the first slice (VCL) unit of the sample at `off` (skipping parameter sets, SEI, AUD and similar non-VCL units) and the
+/// `recovery_frame_cnt` of a recovery point SEI that precedes it, if any.
+fn first_vcl_type(
+    f: &mut File,
+    off: u64,
+    size: usize,
+    lsize: usize,
+) -> Result<(u8, Option<u32>), NotProven> {
     for window in [FIRST_WINDOW, SECOND_WINDOW] {
         let want = size.min(window);
         let mut buf = vec![0u8; want];
         io(f.seek(SeekFrom::Start(off)))?;
         io(f.read_exact(&mut buf))?;
         match scan_nals(&buf, size, lsize) {
-            Scan::Found(t) => return Ok(t),
+            Scan::Found(t, r) => return Ok((t, r)),
             Scan::Bad => return Err(NotProven::Malformed("NAL units of a sync sample")),
             Scan::NeedMore if want >= size => {
                 return Err(NotProven::Malformed("sample ends before a slice"));
@@ -523,13 +579,68 @@ fn first_vcl_type(f: &mut File, off: u64, size: usize, lsize: usize) -> Result<u
 }
 
 enum Scan {
-    Found(u8),
+    Found(u8, Option<u32>),
     NeedMore,
     Bad,
 }
 
+/// `recovery_frame_cnt` of the first recovery point message (payload type 6) of an SEI NAL unit payload (the bytes after the NAL header), if any.
+/// Emulation-prevention bytes are removed first; a malformed message ends the search (`None`, never a guess).
+fn sei_recovery_frame_cnt(nal_payload: &[u8]) -> Option<u32> {
+    let mut rbsp = Vec::with_capacity(nal_payload.len().min(64));
+    let mut zeros = 0u32;
+    for &b in nal_payload.iter().take(256) {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    let mut p = 0usize;
+    while p + 2 <= rbsp.len() {
+        let mut t = 0usize;
+        while *rbsp.get(p)? == 0xFF {
+            t += 255;
+            p += 1;
+        }
+        t += usize::from(*rbsp.get(p)?);
+        p += 1;
+        let mut sz = 0usize;
+        while *rbsp.get(p)? == 0xFF {
+            sz += 255;
+            p += 1;
+        }
+        sz += usize::from(*rbsp.get(p)?);
+        p += 1;
+        if t == 6 {
+            // recovery_frame_cnt is ue(v): leading zero bits, a one, then as many bits
+            let mut bit = 0usize;
+            let get = |i: usize| rbsp.get(p + i / 8).map(|b| (b >> (7 - i % 8)) & 1);
+            let mut lz = 0usize;
+            while get(bit)? == 0 {
+                lz += 1;
+                bit += 1;
+                if lz > 16 {
+                    return None;
+                }
+            }
+            bit += 1;
+            let mut v = 0u32;
+            for _ in 0..lz {
+                v = (v << 1) | u32::from(get(bit)?);
+                bit += 1;
+            }
+            return Some((1u32 << lz) - 1 + v);
+        }
+        p += sz;
+    }
+    None
+}
+
 fn scan_nals(buf: &[u8], size: usize, lsize: usize) -> Scan {
     let mut pos = 0usize;
+    let mut recovery = None;
     loop {
         if pos + lsize + 1 > buf.len() {
             return Scan::NeedMore;
@@ -542,8 +653,14 @@ fn scan_nals(buf: &[u8], size: usize, lsize: usize) -> Scan {
             return Scan::Bad;
         }
         match hdr & 0x1F {
-            1..=5 => return Scan::Found(hdr & 0x1F),
-            6..=15 | 19 => pos += lsize + len,
+            1..=5 => return Scan::Found(hdr & 0x1F, recovery),
+            6..=15 | 19 => {
+                if hdr & 0x1F == 6 && recovery.is_none() {
+                    let end = (pos + lsize + len).min(buf.len());
+                    recovery = sei_recovery_frame_cnt(&buf[pos + lsize + 1..end]);
+                }
+                pos += lsize + len;
+            }
             _ => return Scan::Bad,
         }
     }
@@ -724,6 +841,89 @@ mod tests {
             prove_bytes("nonidr", &spec),
             AccessProof::NotProven(NotProven::NonIdrSync { sample: 3 })
         );
+    }
+
+    /// SEI with a recovery point message (payload type 6) followed by a non-IDR slice: `recovery_frame_cnt` = 59 (ue(v) = 00000 111100), exact match 1.
+    fn gradual_59() -> Vec<u8> {
+        let mut v = vec![0, 0, 0, 6, 0x06, 0x06, 0x02, 0x07, 0x90, 0x80];
+        v.extend_from_slice(&NON_IDR_I);
+        v
+    }
+    /// Same message with `recovery_frame_cnt` = 0 (ue(v) = 1): the picture itself is a clean random-access point.
+    fn recovery_0() -> Vec<u8> {
+        let mut v = vec![0, 0, 0, 5, 0x06, 0x06, 0x01, 0xC0, 0x80];
+        v.extend_from_slice(&NON_IDR_I);
+        v
+    }
+    fn class_bytes(tag: &str, spec: &Spec) -> (AccessProof, ExactSeekClass) {
+        let dir = std::env::temp_dir().join(format!("mf-gop-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.mp4");
+        std::fs::File::create(&p)
+            .unwrap()
+            .write_all(&build(spec))
+            .unwrap();
+        let r = access_report(&p, &AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    /// L-150 (Task 022): a recovery point with `recovery_frame_cnt` > 0 (intra refresh) is recognised from the SEI and classified; the stream is still NOT
+    /// proven, and an IDR first sample gives the sequential-from-start class.
+    #[test]
+    fn a_gradual_refresh_recovery_point_is_recognised() {
+        let spec = Spec::plain(
+            vec![IDR.to_vec(), P.to_vec(), gradual_59(), P.to_vec()],
+            vec![1, 3],
+        );
+        let (proof, class) = class_bytes("gradual", &spec);
+        assert_eq!(
+            proof,
+            AccessProof::NotProven(NotProven::NonIdrSync { sample: 3 })
+        );
+        assert_eq!(class, ExactSeekClass::SequentialFromStart);
+    }
+
+    /// A recovery point with `recovery_frame_cnt` = 0 and a plain non-IDR I picture are not gradual refresh: the usual positioning stays (no regression
+    /// for the streams that PLY-03R measured).
+    #[test]
+    fn a_zero_count_recovery_point_and_a_plain_non_idr_i_are_not_gradual() {
+        let a = Spec::plain(
+            vec![IDR.to_vec(), P.to_vec(), recovery_0(), P.to_vec()],
+            vec![1, 3],
+        );
+        assert_eq!(class_bytes("rec0", &a).1, ExactSeekClass::Standard);
+        let b = Spec::plain(
+            vec![IDR.to_vec(), P.to_vec(), NON_IDR_I.to_vec(), P.to_vec()],
+            vec![1, 3],
+        );
+        assert_eq!(class_bytes("plainI", &b).1, ExactSeekClass::Standard);
+    }
+
+    /// Gradual refresh from the very first sample: there is no IDR anchor, exact seeks are unavailable.
+    #[test]
+    fn gradual_refresh_without_a_leading_idr_has_no_anchor() {
+        let spec = Spec::plain(
+            vec![gradual_59(), P.to_vec(), gradual_59(), P.to_vec()],
+            vec![1, 3],
+        );
+        assert_eq!(
+            class_bytes("noanchor", &spec).1,
+            ExactSeekClass::Unavailable
+        );
+    }
+
+    #[test]
+    fn sei_recovery_parser_reads_counts_and_ignores_other_messages() {
+        // user_data_unregistered (type 5, size 2) before the recovery point message
+        assert_eq!(
+            sei_recovery_frame_cnt(&[0x05, 0x02, 0xAA, 0xBB, 0x06, 0x02, 0x07, 0x90, 0x80]),
+            Some(59)
+        );
+        assert_eq!(sei_recovery_frame_cnt(&[0x06, 0x01, 0xC0, 0x80]), Some(0));
+        assert_eq!(sei_recovery_frame_cnt(&[0x05, 0x01, 0xAA, 0x80]), None);
+        assert_eq!(sei_recovery_frame_cnt(&[]), None);
+        assert_eq!(sei_recovery_frame_cnt(&[0x06]), None);
     }
 
     #[test]

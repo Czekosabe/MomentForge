@@ -524,10 +524,13 @@ impl Session {
         };
         // Task 021 (L-146): the 2.5 s step back before an exact seek is skipped only when EVERY sync sample of the AVC track is PROVEN to be an IDR start without
         // leading pictures (`edit_core::gop`, read from the samples themselves — not from `ctts` or the container's key-frame flag). Anything else keeps it.
-        let access_proof = if opts_backend_is_ffmpeg {
-            edit_core::gop::AccessProof::NotProven(edit_core::gop::NotProven::NotMp4)
+        let (access_proof, exact_class) = if opts_backend_is_ffmpeg {
+            (
+                edit_core::gop::AccessProof::NotProven(edit_core::gop::NotProven::NotMp4),
+                edit_core::gop::ExactSeekClass::Standard,
+            )
         } else {
-            edit_core::gop::prove_access_points(
+            edit_core::gop::access_report(
                 Path::new(path),
                 &std::sync::atomic::AtomicBool::new(false),
             )
@@ -535,6 +538,8 @@ impl Session {
         if access_proof.is_proven() {
             video.set_closed_gop(true);
         }
+        // Task 022 (L-150): Media Foundation does not honour recovery points (gradual refresh) after a seek; such streams get bounded sequential exact seeks
+        video.set_exact_class(exact_class);
         let infos: Vec<TrackInfo> = audio.slots.iter().map(|s| s.info.clone()).collect();
         let playable = audio.slots.iter().any(|s| s.source.is_ok());
         let mut output_error = None;
@@ -631,6 +636,11 @@ impl Session {
     /// See `VideoPlayer::set_closed_gop`: the caller has PROVEN that every key frame is a clean start, so exact seeks need no preroll.
     pub fn set_closed_gop(&self, closed: bool) {
         self.video.set_closed_gop(closed);
+    }
+
+    /// Task 022 (L-150): see `VideoPlayer::set_exact_class`.
+    pub fn set_exact_class(&self, class: edit_core::gop::ExactSeekClass) {
+        self.video.set_exact_class(class);
     }
 
     /// Supplies the start offsets (100 ns, by track ordinal) of the audio tracks when the backend does not report them. Offsets that are already

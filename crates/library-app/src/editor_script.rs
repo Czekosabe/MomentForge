@@ -26,6 +26,9 @@ enum Step {
     Edit,
     Seek,
     WaitSeek,
+    /// Task 022: a series of exact seeks in the editor window (`MF_EDITOR_SEEKS=s1,s2,...`), instead of the editing script.
+    SeekSeries,
+    WaitSeekSeries,
     Play,
     Shot,
     SaveJoined,
@@ -63,6 +66,21 @@ impl Frames {
     }
 }
 
+/// `MF_EDITOR_SEEKS=s1,s2,...` -> (valid targets in seconds, whether any entry was invalid or the variable yielded nothing).
+fn parse_seek_env() -> (Vec<f64>, bool) {
+    let Ok(v) = std::env::var("MF_EDITOR_SEEKS") else {
+        return (Vec::new(), false);
+    };
+    let tokens: Vec<&str> = v.split(',').map(str::trim).collect();
+    let ok: Vec<f64> = tokens
+        .iter()
+        .filter_map(|x| x.parse::<f64>().ok())
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .collect();
+    let invalid = ok.len() != tokens.len() || ok.is_empty();
+    (ok, invalid)
+}
+
 /// The script's state.
 pub struct Script {
     file: PathBuf,
@@ -89,6 +107,12 @@ pub struct Script {
     shot_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Seconds: range 1 `(a0, b0)` and range 2 `(a1, b1)`; the start of range 2 is then dragged 1 s earlier.
     r: (u32, u32, u32, u32),
+    /// Task 022: targets (seconds) of the seek series, the next one to send, the measured rows.
+    seek_targets: Vec<f64>,
+    seek_idx: usize,
+    seek_rows: Vec<Json>,
+    /// `MF_EDITOR_SEEKS` was set but had an entry that is not a non-negative number (the run must say so, not quietly measure less).
+    seek_env_invalid: bool,
 }
 
 impl Script {
@@ -136,6 +160,10 @@ impl Script {
             shot,
             cycle: 0,
             clip: None,
+            seek_targets: parse_seek_env().0,
+            seek_idx: 0,
+            seek_rows: Vec::new(),
+            seek_env_invalid: parse_seek_env().1,
         }
     }
 
@@ -222,7 +250,19 @@ impl Script {
                     ));
                     self.check("open", true, format!("{} in {ms:.0} ms", info.backend));
                     self.mem.push(MemPoint::capture("selftest_editor_open"));
-                    self.go(Step::Edit);
+                    if self.seek_env_invalid {
+                        self.check(
+                            "SEEK-EDITOR-R series",
+                            false,
+                            "MF_EDITOR_SEEKS has an entry that is not a non-negative number",
+                        );
+                        return self.finish(app, ctx);
+                    }
+                    if self.seek_targets.is_empty() {
+                        self.go(Step::Edit);
+                    } else {
+                        self.go(Step::SeekSeries);
+                    }
                 } else if app.editor.notice.is_some() || (!app.editor.is_active()) {
                     let n = app
                         .editor
@@ -314,6 +354,64 @@ impl Script {
                         app.video.send(c)
                     });
                 self.go(Step::WaitSeek);
+            }
+            Step::SeekSeries => match self.seek_targets.get(self.seek_idx).copied() {
+                Some(t) => {
+                    self.seek_target_s = t;
+                    self.seek_sent = Some(Instant::now());
+                    app.editor
+                        .script_seek(Time::from_hns((t * 1e7).round() as i64), &mut |c| {
+                            app.video.send(c)
+                        });
+                    self.go(Step::WaitSeekSeries);
+                }
+                None => {
+                    let n = self.seek_rows.len();
+                    let flag = |r: &Json, key: &str| matches!(r, Json::Obj(o) if o.iter().any(|(k, v)| k == key && matches!(v, Json::Bool(true))));
+                    let refused = self.seek_rows.iter().filter(|r| flag(r, "refused")).count();
+                    let timed_out = self
+                        .seek_rows
+                        .iter()
+                        .filter(|r| flag(r, "timed_out"))
+                        .count();
+                    self.check(
+                            "SEEK-EDITOR-R series",
+                            n == self.seek_targets.len() && n > 0 && timed_out == 0,
+                            format!("{n} seeks measured in the editor window, {refused} refused as not exact, {timed_out} timed out"),
+                        );
+                    self.phases.push((
+                        "editor_seek_series".into(),
+                        Json::Arr(std::mem::take(&mut self.seek_rows)),
+                    ));
+                    self.finish(app, ctx);
+                }
+            },
+            Step::WaitSeekSeries => {
+                // only the report of THIS seek counts: an older refusal or an old position must not end the wait
+                let refused = info
+                    .seek_refused_target_s
+                    .is_some_and(|t| (t - self.seek_target_s).abs() < 1e-3);
+                let arrived = !refused
+                    && info
+                        .last_seek
+                        .as_ref()
+                        .is_some_and(|s| (s.target_s - self.seek_target_s).abs() < 1e-3)
+                    && (info.pos_s - self.seek_target_s).abs() < 0.12;
+                if arrived || refused || self.timed_out(20) {
+                    let ms = self
+                        .seek_sent
+                        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                    self.seek_rows.push(Json::obj([
+                        ("target_s", Json::Num(self.seek_target_s)),
+                        ("ms_until_position_published", Json::Num(ms)),
+                        ("position_s", Json::Num(info.pos_s)),
+                        ("arrived", Json::Bool(arrived)),
+                        ("refused", Json::Bool(refused)),
+                        ("timed_out", Json::Bool(!arrived && !refused)),
+                    ]));
+                    self.seek_idx += 1;
+                    self.go(Step::SeekSeries);
+                }
             }
             Step::WaitSeek => {
                 if (info.pos_s - self.seek_target_s).abs() < 0.12 {

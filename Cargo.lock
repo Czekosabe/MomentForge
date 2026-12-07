@@ -2581,6 +2581,8 @@ name = "smart-render"
 version = "0.0.0"
 dependencies = [
  "edit-core",
+ "editor",
+ "proc-job",
 ]
 
 [[package]]

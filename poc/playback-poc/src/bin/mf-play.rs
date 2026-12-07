@@ -539,14 +539,19 @@ fn seek_bench(path: &str, args: &[String]) -> Json {
     let dur = fi.duration;
     let mut vp = VideoPlayer::open(path, &g, true, true, new_clock(0)).unwrap_or_else(|e| fail(&e));
     // Task 021: `--prove` applies the same policy as the product: the preroll step back is skipped only when `gop::prove_access_points` proves every sync sample
-    let proof = args.iter().any(|a| a == "--prove").then(|| {
-        edit_core::gop::prove_access_points(
+    let report = args.iter().any(|a| a == "--prove").then(|| {
+        edit_core::gop::access_report(
             std::path::Path::new(path),
             &std::sync::atomic::AtomicBool::new(false),
         )
     });
+    let proof = report.as_ref().map(|r| r.0.clone());
     if proof.as_ref().is_some_and(|p| p.is_proven()) {
         vp.set_closed_gop(true);
+    }
+    // Task 022 (L-150): the product's exact-seek class of the stream (gradual refresh = bounded sequential decoding or refusal)
+    if let Some((_, class)) = &report {
+        vp.set_exact_class(*class);
     }
     // the synthetic media are 60 fps (30 with `--fps 30`, Task 021 media) and the strip counts frames at that rate; container metadata can differ (MKV
     // reported 30 fps), so the expected frame is computed from the stated rate, never from the metadata
@@ -681,6 +686,135 @@ fn seek_bench(path: &str, args: &[String]) -> Json {
                 "latency = request -> frame converted on the GPU (no window, no vsync); accuracy = frame number read from the id strip vs the expected frame",
             ),
         ),
+    ])
+}
+
+/// Task 022 (L-150, B1): deterministic exact seeks to the listed frame numbers (`--frames 180,181,...`) and, with `--sequence START,COUNT`, a sequential
+/// read of COUNT frames after an exact seek to START. Each row = the frame number read from the pixel strip. Preroll comes from `MF_SEEK_PREROLL_MS`
+/// (experiments) or the product policy (`--prove`).
+fn seek_list(path: &str, args: &[String]) -> Json {
+    let g = gpu(args);
+    let mut vp = VideoPlayer::open(path, &g, true, true, new_clock(0)).unwrap_or_else(|e| fail(&e));
+    if args.iter().any(|a| a == "--prove") {
+        let (proof, class) = edit_core::gop::access_report(
+            std::path::Path::new(path),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        if proof.is_proven() {
+            vp.set_closed_gop(true);
+        }
+        vp.set_exact_class(class);
+    }
+    let fps_stated = num(args, "--fps", 30.0).max(1.0);
+    let period = (HNS_PER_S as f64 / fps_stated).round() as i64;
+    vp.seek(0, true);
+    let first_deadline = Instant::now() + Duration::from_secs(30);
+    let offset = loop {
+        match vp
+            .step(Duration::from_secs(5), false)
+            .unwrap_or_else(|e| fail(&e))
+        {
+            Event::Presented { ts, id, .. } => break ts - i64::from(id.unwrap_or(0)) * period,
+            Event::EndOfStream => fail("the stream ended before the first frame"),
+            _ if Instant::now() > first_deadline => fail("no first frame within 30 s"),
+            _ => {}
+        }
+    };
+    let mut rows = Vec::new();
+    let mut wrong = 0u64;
+    let list: Vec<i64> = arg(args, "--frames")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    for f in list {
+        if args.iter().any(|a| a == "--fast-between") {
+            vp.seek(0, false);
+            let _ = vp.step(Duration::from_secs(5), false);
+        }
+        let target = offset + f * period - period / 4;
+        vp.seek(target, true);
+        let got = loop {
+            match vp
+                .step(Duration::from_secs(10), false)
+                .unwrap_or_else(|e| fail(&e))
+            {
+                Event::Presented { id, .. } => break id.map(i64::from),
+                Event::EndOfStream | Event::Idle => break None,
+                _ => {}
+            }
+        };
+        if got != Some(f) {
+            wrong += 1;
+        }
+        let outcome = vp
+            .seek_report()
+            .map_or_else(|| "none".to_string(), |r| format!("{:?}", r.outcome));
+        rows.push(Json::obj([
+            ("target_frame", Json::Num(f as f64)),
+            ("got", Json::Num(got.unwrap_or(-1) as f64)),
+            ("outcome", Json::str(&outcome)),
+        ]));
+    }
+    let mut seq = Vec::new();
+    let mut seq_wrong = 0u64;
+    if let Some(spec) = arg(args, "--sequence") {
+        let mut it = spec.split(',').filter_map(|v| v.trim().parse::<i64>().ok());
+        let (start, count) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+        vp.seek(offset + start * period - period / 4, true);
+        let mut expect = start;
+        while (seq.len() as i64) < count {
+            match vp
+                .step(Duration::from_secs(10), false)
+                .unwrap_or_else(|e| fail(&e))
+            {
+                Event::Presented { id, .. } => {
+                    let got = id.map(i64::from).unwrap_or(-1);
+                    if got != expect {
+                        seq_wrong += 1;
+                    }
+                    seq.push(Json::Num(got as f64));
+                    expect += 1;
+                }
+                Event::EndOfStream | Event::Idle => break,
+                _ => {}
+            }
+        }
+    }
+    // `--raw FRAME,COUNT`: a FAST seek (SetCurrentPosition without preroll) to FRAME, then COUNT delivered frames as (frame index from the PTS, id from the strip)
+    let mut raw = Vec::new();
+    if let Some(spec) = arg(args, "--raw") {
+        let mut it = spec.split(',').filter_map(|v| v.trim().parse::<i64>().ok());
+        let (start, count) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+        vp.seek(offset + start * period + period / 4, false);
+        while (raw.len() as i64) < count {
+            match vp
+                .step(Duration::from_secs(10), false)
+                .unwrap_or_else(|e| fail(&e))
+            {
+                Event::Presented { ts, id, .. } => {
+                    let idx = ((ts - offset) as f64 / period as f64).round() as i64;
+                    raw.push(Json::Arr(vec![
+                        Json::Num(idx as f64),
+                        Json::Num(id.map_or(-1.0, f64::from)),
+                    ]));
+                }
+                Event::EndOfStream | Event::Idle => break,
+                _ => {}
+            }
+        }
+    }
+    Json::obj([
+        ("file", Json::str(path)),
+        ("raw_after_fast_seek", Json::Arr(raw)),
+        (
+            "preroll_env",
+            Json::str(std::env::var("MF_SEEK_PREROLL_MS").unwrap_or_default()),
+        ),
+        ("exact_seeks", Json::Arr(rows)),
+        ("wrong_exact", Json::UInt(wrong)),
+        ("sequence_ids", Json::Arr(seq)),
+        ("wrong_sequence", Json::UInt(seq_wrong)),
     ])
 }
 
@@ -1689,6 +1823,7 @@ fn main() {
         Some("info") => info(&need(1), &args),
         Some("play") => play(&need(1), &args),
         Some("seek-bench") => seek_bench(&need(1), &args),
+        Some("seek-list") => seek_list(&need(1), &args),
         Some("first-frame") => first_frame(&need(1), &args),
         Some("resume-bench") => resume_bench(&need(1), &args),
         Some("switch") => switch(&need(1), &need(2), &args),

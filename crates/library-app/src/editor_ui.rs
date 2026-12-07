@@ -1301,6 +1301,9 @@ impl Session {
         if let Some(e) = &info.error {
             ui.colored_label(WARN, format!("Odtwarzacz: {e}"));
         }
+        if let Some(n) = &info.seek_notice {
+            ui.colored_label(WARN, n);
+        }
     }
 
     /// Thumbnails in the band of the timeline: the tiles of the visible window on the grid of the current zoom; a placeholder where a tile is not there

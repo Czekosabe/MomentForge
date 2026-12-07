@@ -1,6 +1,6 @@
 # Task 021 — Safe Smart Rendering Engine & Verified GOP Index
 
-> Raport fazy. Status zadania: **w toku** (sekcje wyników uzupełniane po przebiegach; kryteria w §3 zarejestrowano PRZED przebiegami oficjalnymi).
+> Raport fazy. Status zadania: **zamknięty (opublikowany jako commit 18; kontynuacja: [SMART_EVALUATION_SAFE_PLAYBACK.md](SMART_EVALUATION_SAFE_PLAYBACK.md), Task 022)**; kryteria w §3 zarejestrowano PRZED przebiegami oficjalnymi.
 > Zasady: `CLAUDE.md`, `AGENTS.md`; poprzednik: `docs/phases/SEEK_SMART_UX.md` (Task 020). Smart rendering **nie jest funkcją produktu** (D-120).
 
 ## 1. Stan początkowy

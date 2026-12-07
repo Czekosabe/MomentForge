@@ -170,6 +170,11 @@ pub struct Info {
     pub plan_jumps: u64,
     /// Result of the newest finished seek (what the decoder really delivered), for diagnostics and the benchmark (Task 020).
     pub last_seek: Option<SeekInfo>,
+    /// Task 022 (L-150): set when the newest exact seek was refused (gradual-refresh stream, target beyond the bounded sequential decoding); the picture
+    /// on screen is then NOT the requested frame.
+    pub seek_notice: Option<String>,
+    /// The requested time (s) of the seek that `seek_notice` is about (lets a measurement tell the newest seek from an older refusal).
+    pub seek_refused_target_s: Option<f64>,
 }
 
 /// What the newest seek delivered (a copy of the player's `SeekReport` in seconds).
@@ -499,6 +504,9 @@ fn track_ui(session: &Session) -> Vec<TrackUi> {
         .collect()
 }
 
+/// Shown next to the picture when an exact seek was refused (L-150): the user must not take the old picture for the requested frame.
+pub const EXACT_UNAVAILABLE_NOTICE: &str = "Dokładny podgląd tej klatki jest niedostępny: nagranie odświeża obraz stopniowo (punkty odzyskiwania zamiast klatek IDR), a dekoder systemowy nie dostarcza po przeskoku poprawnych klatek. Ostatnia pokazana klatka nie jest dokładnym podglądem miejsca cięcia.";
+
 /// Publishes position, transport state and the track list (cheap; called at most ~10 times a second and after commands).
 fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu, jumps: u64) {
     let snap = live.session.snapshot();
@@ -527,6 +535,12 @@ fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu, jumps: u64) {
             });
         i.av_skew_p95_ms = snap.av_skew.p95_abs_ms;
         i.plan_jumps = jumps;
+        let refused = live
+            .session
+            .seek_report()
+            .filter(|r| r.outcome == player::SeekOutcome::ExactUnavailable);
+        i.seek_notice = refused.map(|_| EXACT_UNAVAILABLE_NOTICE.to_string());
+        i.seek_refused_target_s = refused.map(|r| r.target as f64 / HNS_PER_S as f64);
     });
 }
 

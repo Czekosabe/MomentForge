@@ -274,7 +274,7 @@ fn kill_and_reap(c: &mut Child) {
 }
 
 /// Starts `cmd` inside `job`: suspended → assigned → resumed. On any failure the process is terminated and reaped and never resumed.
-fn spawn_in_job(job: &Job, cmd: &mut Command) -> Result<Child, String> {
+pub fn spawn_in_job(job: &Job, cmd: &mut Command) -> Result<Child, String> {
     cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
     let mut c = cmd
         .spawn()

@@ -105,3 +105,7 @@ desktop.ini
 
 # Phase 02-A: local data of the library application (database, thumbnail cache) when run from the repository
 /library-data/
+
+# --- Python ---
+__pycache__/
+*.pyc

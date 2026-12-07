@@ -1874,6 +1874,9 @@ Obserwowane: {}, oczekujÄ…ce pliki: {}, zindeksowane: {}, oznaczone jako brakujÄ
             if let Some(n) = &info.audio_note {
                 ui.colored_label(GREY, n);
             }
+            if let Some(n) = &info.seek_notice {
+                ui.colored_label(crate::theme::WARNING, n);
+            }
         }
         ui.separator();
         let Some(c) = self.selected.clone() else {

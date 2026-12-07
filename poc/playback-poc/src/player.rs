@@ -52,6 +52,9 @@ pub struct Ctl {
     /// The caller PROVED that every key frame of the stream is a clean start (no leading pictures, i.e. a closed GOP in effect; Task 020, L-142): the
     /// exact-seek preroll is then not needed. Unknown (the default) keeps the preroll, which PLY-03R showed to be needed for open-GOP streams.
     closed_gop: AtomicBool,
+    /// Task 022 (L-150): how exact seeks are served for a gradual-refresh stream (`edit_core::gop::ExactSeekClass`): 0 = the usual positioning, 1 = only by
+    /// sequential decoding from the first IDR, within [`SEQUENTIAL_EXACT_MAX_HNS`], 2 = refused (no IDR anchor).
+    exact_restrict: AtomicU8,
     /// Exact seeks that had to step back because the backend landed after the target.
     pub seek_retries: AtomicU64,
     /// Seeks abandoned by the decode thread because a newer request arrived.
@@ -114,6 +117,10 @@ fn exact_preroll_hns() -> i64 {
         .clamp(0, 60_000)
         * 10_000
 }
+
+/// Task 022 (L-150): the farthest target (100 ns) an exact seek of a gradual-refresh stream may have; the decoder runs from the first IDR to the target, so
+/// the cost is bounded by this distance (30 s of media). Farther targets are refused with an explicit outcome, never served with a wrong picture.
+pub const SEQUENTIAL_EXACT_MAX_HNS: i64 = 30 * HNS_PER_S;
 
 /// Most step-backs of one exact seek (each doubles the distance, so the whole clip is covered long before this).
 const MAX_SEEK_RETRIES: u32 = 12;
@@ -201,7 +208,29 @@ fn video_thread(
             let mode = mode_from(ctl.mode.load(Ordering::SeqCst));
             seek_target = target;
             seek_mode_now = mode;
-            back = if !mode.is_exact() || (ctl.closed_gop.load(Ordering::SeqCst) && !preroll_forced)
+            let restrict = if mode.is_exact() && !preroll_forced {
+                ctl.exact_restrict.load(Ordering::SeqCst)
+            } else {
+                0
+            };
+            if restrict == 2 || (restrict == 1 && target > SEQUENTIAL_EXACT_MAX_HNS) {
+                // gradual refresh, no bounded correct way: refuse (no frame), say so in the report
+                ctl.publish(|ms| SeekReport {
+                    target,
+                    mode,
+                    frame_pts: None,
+                    outcome: player::seek::SeekOutcome::ExactUnavailable,
+                    frames_skipped: 0,
+                    elapsed_ms: ms,
+                });
+                sel = None;
+                let _ = tx.send(Msg::Eos(my_gen));
+                ended = true;
+                continue 'outer;
+            }
+            back = if restrict == 1 {
+                target // decode sequentially from the IDR at the start of the stream
+            } else if !mode.is_exact() || (ctl.closed_gop.load(Ordering::SeqCst) && !preroll_forced)
             {
                 0
             } else {
@@ -209,7 +238,7 @@ fn video_thread(
             };
             retries = 0;
             let point = (target - back).max(0);
-            check_first = mode.is_exact() && point > 0;
+            check_first = mode.is_exact() && point > 0 && restrict != 1;
             if let Err(e) = src.seek(point) {
                 let _ = tx.send(Msg::Error(e));
                 break;
@@ -518,6 +547,17 @@ impl VideoPlayer {
     /// the preroll step back (Task 020, L-142). Never call it on a guess: PLY-03R showed damaged pictures on open-GOP streams without the preroll.
     pub fn set_closed_gop(&self, closed: bool) {
         self.ctl.closed_gop.store(closed, Ordering::SeqCst);
+    }
+
+    /// Task 022 (L-150): applies the exact-seek class of the stream (see `edit_core::gop::ExactSeekClass`). `Standard` keeps the usual positioning.
+    pub fn set_exact_class(&self, class: edit_core::gop::ExactSeekClass) {
+        use edit_core::gop::ExactSeekClass as C;
+        let code = match class {
+            C::Standard => 0,
+            C::SequentialFromStart => 1,
+            C::Unavailable => 2,
+        };
+        self.ctl.exact_restrict.store(code, Ordering::SeqCst);
     }
 
     /// Requests a seek with explicit semantics (see `player::seek`).

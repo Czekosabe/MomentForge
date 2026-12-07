@@ -61,6 +61,9 @@ pub enum SeekOutcome {
     NoFrameAtOrAfter,
     /// `ExactInEffect`: the stream ended with no frame after the target; the last earlier frame (still in effect) was delivered.
     InEffectAtEnd,
+    /// Exact modes (Task 022, L-150): refused, no frame delivered. The stream refreshes gradually (recovery points instead of IDR pictures), the decoder
+    /// does not honour them after a seek, and no bounded correct way to the exact picture exists for this target. A wrong picture is never shown as exact.
+    ExactUnavailable,
 }
 
 /// The result of one seek, for tests, the UI and the editor.
