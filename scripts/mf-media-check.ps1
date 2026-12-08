@@ -142,6 +142,77 @@ function Get-MfToneOffset {
     $best
 }
 
+function Get-MfStreamStartTimes {
+    # CONTAINER-level start time (s) of every audio stream (ffprobe stream start_time; the demuxer's own statement, independent of the editor) and of the first picture
+    param([Parameter(Mandatory)][string]$File)
+    $o = @(& (Get-MfDevTool ffprobe) -v error -select_streams a -show_entries stream=start_time -of csv=p=0 $File)
+    if ($LASTEXITCODE -ne 0) { throw "ffprobe failed for $File" }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $audio = @($o | Where-Object { $_ -match '^-?[0-9.]+' } | ForEach-Object { [double]::Parse($_.Trim(), $inv) })
+    [pscustomobject]@{ audio = $audio; video = (Get-MfFramePts -File $File)[0] }
+}
+
+function Get-MfCodeAtTime {
+    # The SOURCE time carried by the tone of audio stream $Audio (source track k = $K) at CONTAINER time $T of $File: a slice of Seconds s is decoded to a temporary
+    # f32 WAV (named mf-mcheck-*, removed here) and Get-MfToneOffset reads the code at its first sample. $Hint = the code expected there (resolves the 0.8 s ambiguity).
+    param([Parameter(Mandatory)][string]$File, [int]$Audio, [int]$K, [double]$T, [double]$Hint, [double]$Seconds = 1.0)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mf-mcheck-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.wav')
+    try {
+        & (Get-MfDevTool ffmpeg) -v error -y -i $File -map "0:a:$Audio" -ss $T.ToString('0.000', $inv) -t $Seconds.ToString('0.000', $inv) -ac 1 -ar 48000 -c:a pcm_f32le $tmp 2>&1 | Out-Null
+        if (-not (Test-Path -LiteralPath $tmp) -or (Get-Item -LiteralPath $tmp).Length -lt 20000) { return $null }
+        Get-MfToneOffset -File $tmp -Audio 0 -K $K -ExpectedSec $Hint
+    } finally { if ((Split-Path -Leaf $tmp) -like 'mf-mcheck-*' -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force } }
+}
+
+function Test-MfAvTimeline {
+    <# A/V sync and timeline of ONE output file, judged only from its content and the demuxer's timestamps (never from what the editor says).
+       For every probe time T (container time, s) and every audio stream a (source track k = $AudioK[a]): the nearest picture gives shift = id/fps - pts (source time minus
+       container time at that place of the picture track); the audio slice starting at T must carry the code T + shift (+-$SyncLimitSec). Also: pictures are shown at
+       consecutive times (no gap/overlap at joins: every step is within 1.1 ms of N/fps for N consecutive ids, or a JUMP in the ids), and the audio is not longer or
+       shorter than the pictures by more than $DurLimitSec. Returns Problems (empty = PASS) and the measurements. #>
+    param([Parameter(Mandatory)][string]$File, [Parameter(Mandatory)][double]$Fps, [int[]]$AudioK, [double[]]$ProbeTimes, [double]$SyncLimitSec = 0.06, [double]$DurLimitSec = 0.12)
+    $ids = Get-MfFrameIds -File $File; $pts = Get-MfFramePts -File $File
+    $problems = New-Object System.Collections.Generic.List[string]; $meas = New-Object System.Collections.Generic.List[string]
+    if ($ids.Count -ne $pts.Count -or $ids.Count -lt 2) { $problems.Add("pictures $($ids.Count) / times $($pts.Count)"); return [pscustomobject]@{ Problems = @($problems); Measurements = @() } }
+    # steps between consecutive pictures: either one frame (1/fps) after a consecutive id, or a jump of ids (a join of two ranges) that still advances by one frame in time
+    for ($i = 1; $i -lt $ids.Count; $i++) {
+        $step = $pts[$i] - $pts[$i - 1]
+        if ([math]::Abs($step - 1.0 / $Fps) -gt 0.0016) { $problems.Add("timeline: step $i is $([math]::Round($step, 4)) s (id $($ids[$i - 1]) -> $($ids[$i])), expected $([math]::Round(1.0 / $Fps, 4)) s: a gap or an overlap"); break }
+    }
+    $starts = Get-MfStreamStartTimes -File $File
+    $vEnd = $pts[$pts.Count - 1] + 1.0 / $Fps
+    for ($a = 0; $a -lt $AudioK.Count; $a++) {
+        # end of the stream = the latest packet end (Matroska states no stream duration)
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $aEnd = 0.0
+        foreach ($l in @(& (Get-MfDevTool ffprobe) -v error -select_streams "a:$a" -show_entries packet=pts_time,duration_time -of csv=p=0 $File)) {
+            $f = $l -split ','
+            if ($f.Count -ge 2 -and $f[0] -match '^-?[0-9.]+$' -and $f[1] -match '^[0-9.]+$') { $e = [double]::Parse($f[0], $inv) + [double]::Parse($f[1], $inv); if ($e -gt $aEnd) { $aEnd = $e } }
+        }
+        if ([math]::Abs($aEnd - $vEnd) -gt $DurLimitSec) { $problems.Add("audio $a ends at $([math]::Round($aEnd, 3)) s, the pictures at $([math]::Round($vEnd, 3)) s (difference > $DurLimitSec s)") }
+        foreach ($T in $ProbeTimes) {
+            if ($T -lt $starts.audio[$a] - 1e-9 -or $T + 1.0 -gt $aEnd + 1e-9) { continue }   # outside this stream: not probed
+            $near = 0; for ($i = 1; $i -lt $pts.Count; $i++) { if ([math]::Abs($pts[$i] - $T) -lt [math]::Abs($pts[$near] - $T)) { $near = $i } }
+            $want = $ids[$near] / $Fps + ($T - $pts[$near])
+            $c = Get-MfCodeAtTime -File $File -Audio $a -K $AudioK[$a] -T $T -Hint $want
+            if (-not $c) { $problems.Add("audio $a at $T s: no sound decoded"); continue }
+            $err = [math]::Abs($c.SourceStartSec - $want)
+            $meas.Add(("a{0}@{1:0.00}s code={2} want={3} err={4}" -f $a, $T, $c.SourceStartSec, [math]::Round($want, 3), [math]::Round($err, 3)))
+            if ($c.Residual -gt 6) { $problems.Add("audio $a at $T s: the tone does not match the position code (residual $($c.Residual) Hz)") }
+            elseif ($err -gt $SyncLimitSec) { $problems.Add("audio $a at $T s: carries source time $($c.SourceStartSec) s where the picture track is at $([math]::Round($want, 3)) s (A/V error $([math]::Round($err, 3)) s > $SyncLimitSec s)") }
+        }
+    }
+    [pscustomobject]@{ Problems = @($problems); Measurements = @($meas); AudioStarts = $starts.audio; VideoStart = $starts.video }
+}
+function Get-MfPeakAt {
+    # largest absolute sample (0..1) of audio stream $Audio between container times $T and $T+$Seconds (decoded by the development ffmpeg); 0 for an empty slice
+    param([Parameter(Mandatory)][string]$File, [int]$Audio, [double]$T, [double]$Seconds)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $raw = [MfMediaCheck]::Run((Get-MfDevTool ffmpeg), @('-v', 'error', '-i', $File, '-map', "0:a:$Audio", '-ss', $T.ToString('0.000', $inv), '-t', $Seconds.ToString('0.000', $inv), '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'))
+    $peak = 0.0; foreach ($x in [MfMediaCheck]::Floats($raw)) { $a = [math]::Abs($x); if ($a -gt $peak) { $peak = $a } }
+    $peak
+}
 function Get-MfAudioStreamCount { param([string]$File) @(& (Get-MfDevTool ffprobe) -v error -select_streams a -show_entries stream=index -of csv=p=0 $File).Count }
 
 function Test-MfOutputContent {

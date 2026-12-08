@@ -19,15 +19,49 @@
 [CmdletBinding()]
 param([string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$Release, [double]$QuietCpuPct = 40)
 
+# The scenarios this gate must measure (review R-16): identity, number and the UNCHANGED limits. The limits live in the test sources; the gate reads them back, so a
+# test that was renamed, filtered out, ignored, duplicated or relaxed can never end in a PASS.
+$script:MfExpectedTimingTests = @(
+    @{ name = 'view_changes_on_1000_records_meet_the_time_limit'; file = 'crates/library/tests/views_scale.rs'; call = 'run_scale(1_000, 150.0);' },
+    @{ name = 'view_changes_on_50000_records_meet_the_time_limit'; file = 'crates/library/tests/views_scale.rs'; call = 'run_scale(50_000, 400.0);' },
+    @{ name = 'organisation_queries_on_1000_records_meet_the_time_limit'; file = 'crates/library/tests/org_scale.rs'; call = 'run_scale(1_000, 150.0);' },
+    @{ name = 'organisation_queries_on_50000_records_meet_the_time_limit'; file = 'crates/library/tests/org_scale.rs'; call = 'run_scale(50_000, 400.0);' })
+
+function Get-MfTimingCompleteness {
+    # problems found in the OUTPUT of one profile run: an expected test that did not run, ran twice, did not end in "ok", or a test nobody expected
+    param([AllowEmptyString()][string]$Text, [object[]]$Expected = $script:MfExpectedTimingTests)
+    $obs = @([regex]::Matches($Text, '(?m)^test (?:[\w:]*::)?(\w+) \.\.\. (\w+)') | ForEach-Object { [pscustomobject]@{ Name = $_.Groups[1].Value; Result = $_.Groups[2].Value } })
+    foreach ($e in $Expected) {
+        $m = @($obs | Where-Object { $_.Name -ceq $e.name })
+        if ($m.Count -eq 0) { "expected timing test '$($e.name)' did not run" }
+        elseif ($m.Count -gt 1) { "timing test '$($e.name)' was reported $($m.Count) times (duplicate measurement)" }
+        elseif ($m[0].Result -cne 'ok') { "timing test '$($e.name)' ended '$($m[0].Result)', not ok" }
+    }
+    foreach ($o in $obs) { if (@($Expected | Where-Object { $_.name -ceq $o.Name }).Count -eq 0) { "unexpected test '$($o.Name)' ran in the timing step" } }
+}
+
+function Get-MfTimingLimitProblems {
+    # the limits are NOT relaxed: every expected test still carries #[ignore] and its body is exactly the one registered here (1 000 records 150 ms, 50 000 records 400 ms)
+    param([string]$Root, [object[]]$Expected = $script:MfExpectedTimingTests)
+    foreach ($e in $Expected) {
+        $path = Join-Path $Root $e.file
+        if (-not (Test-Path -LiteralPath $path)) { "test source $($e.file) is missing"; continue }
+        $src = [IO.File]::ReadAllText($path)
+        $m = [regex]::Match($src, '(?s)#\[test\]\s*#\[ignore[^\]]*\]\s*fn ' + [regex]::Escape($e.name) + '\(\)\s*\{\s*(.*?)\s*\}')
+        if (-not $m.Success) { "timing test '$($e.name)' is not an #[ignore]d #[test] in $($e.file)"; continue }
+        if ($m.Groups[1].Value -cne $e.call) { "timing test '$($e.name)' no longer calls '$($e.call)' (found '$($m.Groups[1].Value)'): the limit was changed" }
+    }
+}
+
 function Get-MfTimingVerdict {
-    # pure decision rule (tested without running anything)
-    param([bool]$Passed, [int]$TestsRun, [double]$MeanCpuPct, [double]$QuietCpuPct = 40)
+    # pure decision rule (tested without running anything); any completeness/limit problem is a FAIL (never BLOCKED: it is not about machine load)
+    param([bool]$Passed, [int]$TestsRun, [double]$MeanCpuPct, [double]$QuietCpuPct = 40, [string[]]$Problems = @())
     if ($TestsRun -lt 1) { return 'FAIL' }
+    if (@($Problems | Where-Object { $_ }).Count -gt 0) { return 'FAIL' }
     if ($Passed) { return 'PASS' }
     if ($MeanCpuPct -le $QuietCpuPct) { return 'FAIL' }
     'BLOCKED'
 }
-
 if ($MyInvocation.InvocationName -eq '.') { return }   # dot-sourced by the tests: only the function is wanted
 
 $ErrorActionPreference = 'Stop'
@@ -52,9 +86,10 @@ foreach ($profileName in @('debug') + $(if ($Release) { @('release') } else { @(
     $run = 0; foreach ($m in [regex]::Matches($text, 'test result: \w+\. (\d+) passed; (\d+) failed')) { $run += [int]$m.Groups[1].Value + [int]$m.Groups[2].Value }
     $mean = if ($samples.Count) { ($samples | Measure-Object -Average).Average } else { 0 }
     $maxCpu = if ($samples.Count) { ($samples | Measure-Object -Maximum).Maximum } else { 0 }
-    $v = Get-MfTimingVerdict -Passed ($code -eq 0) -TestsRun $run -MeanCpuPct $mean -QuietCpuPct $QuietCpuPct
+    $problems = @(Get-MfTimingCompleteness -Text $text) + @(Get-MfTimingLimitProblems -Root $Root)
+    $v = Get-MfTimingVerdict -Passed ($code -eq 0) -TestsRun $run -MeanCpuPct $mean -QuietCpuPct $QuietCpuPct -Problems $problems
     $breach = ([regex]::Matches($text, "(\d+) records, '([^']+)': p95 ([\d.]+) ms") | ForEach-Object { "$($_.Groups[1].Value) rec '$($_.Groups[2].Value)' $($_.Groups[3].Value) ms" } | Select-Object -First 3) -join '; '
-    Write-Output ("TIMING {0,-7} {1,-7} {2} tests in {3:N0} s, machine load mean {4:N0}% max {5:N0}% (quiet <= {6:N0}%){7}" -f $profileName, $v, $run, $sw.Elapsed.TotalSeconds, $mean, $maxCpu, $QuietCpuPct, $(if ($breach) { "; limit exceeded: $breach" } else { '' }))
+    Write-Output ("TIMING {0,-7} {1,-7} {2} tests in {3:N0} s, machine load mean {4:N0}% max {5:N0}% (quiet <= {6:N0}%){7}{8}" -f $profileName, $v, $run, $sw.Elapsed.TotalSeconds, $mean, $maxCpu, $QuietCpuPct, $(if ($breach) { "; limit exceeded: $breach" } else { '' }), $(if ($problems.Count) { "; PROBLEMS: $($problems -join ' | ')" } else { '' }))
     # the temporary logs are this script's own files (name checked before deletion)
     foreach ($f in @($outFile, $errFile)) { if ((Split-Path -Leaf $f) -like 'mf-timing-*' -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force } }
     if ($v -eq 'FAIL') { $worst = 1 } elseif ($v -eq 'BLOCKED' -and $worst -eq 0) { $worst = 2 }

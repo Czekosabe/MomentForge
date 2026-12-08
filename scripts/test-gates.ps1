@@ -244,6 +244,38 @@ Test-Fn 'TIM-1' 'timing verdict: limits met -> PASS, also on a busy machine' { (
 Test-Fn 'TIM-2' 'timing verdict: limit missed on a QUIET machine -> FAIL (a real regression is never excused)' { ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 10) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 40) -eq 'FAIL') }
 Test-Fn 'TIM-3' 'timing verdict: limit missed on a BUSY machine -> BLOCKED (inconclusive, neither PASS nor FAIL)' { ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 40.1) -eq 'BLOCKED') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 100) -eq 'BLOCKED') }
 Test-Fn 'TIM-4' 'timing verdict: no test ran (exit 0 or not, quiet or busy) -> FAIL, never PASS' { ((Get-MfTimingVerdict -Passed $true -TestsRun 0 -MeanCpuPct 5) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 0 -MeanCpuPct 99) -eq 'FAIL') }
+# Q-22 completeness (review R-16): identity and number of the measured scenarios, duplicates, skipped tests, unchanged limits - each with a case that must be REFUSED.
+$tOut = { param([string[]]$names, [string]$result = 'ok') ($names | ForEach-Object { "test $_ ... $result" }) -join "`n" }
+$allTim = @($script:MfExpectedTimingTests | ForEach-Object { $_.name })
+Test-Fn 'TIM-5' 'timing completeness: all four expected tests ran once and ended ok -> no problem (positive control)' { @(Get-MfTimingCompleteness -Text (& $tOut $allTim)).Count -eq 0 }
+Test-Fn 'TIM-6' 'timing completeness: one expected test missing from the output (3 of 4) -> reported by name' { $p = @(Get-MfTimingCompleteness -Text (& $tOut $allTim[0..2])); ($p.Count -eq 1) -and ($p[0] -match "organisation_queries_on_50000_records_meet_the_time_limit' did not run") }
+Test-Fn 'TIM-7' 'timing completeness: a test measured twice (duplicate) -> reported' { $p = @(Get-MfTimingCompleteness -Text ((& $tOut $allTim) + "`n" + (& $tOut @($allTim[1])))); ($p.Count -eq 1) -and ($p[0] -match 'reported 2 times') }
+Test-Fn 'TIM-8' 'timing completeness: an expected test that was skipped (ignored) is not a measurement -> reported' { $p = @(Get-MfTimingCompleteness -Text ((& $tOut $allTim[1..3]) + "`n" + (& $tOut @($allTim[0]) 'ignored'))); ($p.Count -eq 1) -and ($p[0] -match "ended 'ignored'") }
+Test-Fn 'TIM-9' 'timing completeness: a test nobody expected ran (filter changed) -> reported' { $p = @(Get-MfTimingCompleteness -Text ((& $tOut $allTim) + "`ntest something_else ... ok")); ($p.Count -eq 1) -and ($p[0] -match "unexpected test 'something_else'") }
+Test-Fn 'TIM-10' 'timing completeness: a test that FAILED in the output is reported (not only through the exit code)' { $p = @(Get-MfTimingCompleteness -Text ((& $tOut $allTim[1..3]) + "`n" + (& $tOut @($allTim[0]) 'FAILED'))); ($p.Count -eq 1) -and ($p[0] -match "ended 'FAILED'") }
+Test-Fn 'TIM-11' 'timing verdict: cargo exit 0 and 4 tests run, but a completeness problem -> FAIL (never PASS, never BLOCKED even on a busy machine)' { ((Get-MfTimingVerdict -Passed $true -TestsRun 4 -MeanCpuPct 5 -Problems @('x')) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $true -TestsRun 4 -MeanCpuPct 99 -Problems @('x')) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 99 -Problems @('x')) -eq 'FAIL') }
+$timRoot = Join-Path $work '_timing-limits'
+foreach ($rel in @('crates/library/tests/views_scale.rs', 'crates/library/tests/org_scale.rs')) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent (Join-Path $timRoot $rel)) | Out-Null; Copy-Item -LiteralPath (Join-Path $Root $rel) -Destination (Join-Path $timRoot $rel) -Force }
+Test-Fn 'TIM-12' 'timing limits: the real test sources carry exactly the registered limits (150 ms / 400 ms) and #[ignore] -> no problem (positive control)' { @(Get-MfTimingLimitProblems -Root $timRoot).Count -eq 0 }
+$vs = Join-Path $timRoot 'crates/library/tests/views_scale.rs'; $vsOrig = [IO.File]::ReadAllText($vs)
+[IO.File]::WriteAllText($vs, $vsOrig.Replace('run_scale(50_000, 400.0);', 'run_scale(50_000, 4000.0);'))
+Test-Fn 'TIM-13' 'timing limits: the 50 000-record limit relaxed from 400 ms to 4000 ms -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 1) -and ($p[0] -match 'the limit was changed') }
+[IO.File]::WriteAllText($vs, $vsOrig.Replace('#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]
+fn view_changes_on_1000_records_meet_the_time_limit', 'fn view_changes_on_1000_records_meet_the_time_limit'))
+Test-Fn 'TIM-14' 'timing limits: a timing test that lost its #[ignore] (so it would run in the parallel suite) -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 1) -and ($p[0] -match 'is not an #\[ignore\]d #\[test\]') }
+[IO.File]::WriteAllText($vs, $vsOrig.Replace('fn view_changes_on_1000_records_meet_the_time_limit', 'fn view_changes_on_1000_records_renamed'))
+Test-Fn 'TIM-15' 'timing limits: a renamed timing test -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 1) -and ($p[0] -match 'view_changes_on_1000_records_meet_the_time_limit') }
+Remove-Item -LiteralPath $vs -Force
+Test-Fn 'TIM-16' 'timing limits: a missing test source file -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 2) -and ($p[0] -match 'is missing') }
+# DOC-09 (review R-10/R-11): the consistency guard of PROJECT_STATE.md must refuse exactly the defects the earlier docs gate did not see.
+. (Join-Path $PSScriptRoot 'mf-docs-guard.ps1')
+$goodState = "# S`n`n**Task 024 (x):** body.`n`n**Ostatnia aktualizacja:** 2026-12-08 (**Task 024 - x**)`n`n| Ostatnie zakończone zadanie | **Task 024** (x) |`n"
+Test-Fn 'DG-1' 'docs guard: a consistent PROJECT_STATE sample -> no problem (positive control)' { @(Test-MfStateConsistency -Text $goodState).Count -eq 0 }
+Test-Fn 'DG-2' 'docs guard: a paragraph spliced in the middle (a closed bold span followed by ", ...") -> reported' { $p = @(Test-MfStateConsistency -Text ($goodState + "**Task 023 (x):** , notatki, kolekcje`n")); ($p.Count -eq 1) -and ($p[0] -match 'stray punctuation') }
+Test-Fn 'DG-3' 'docs guard: the status row still names the previous task -> reported' { $p = @(Test-MfStateConsistency -Text ($goodState -replace '\*\*Task 024\*\* \(x\)', '**Task 023** (x)')); ($p.Count -eq 1) -and ($p[0] -match 'names Task 023 but the last update names Task 024') }
+Test-Fn 'DG-4' 'docs guard: empty text / missing update line / missing row -> reported, never "consistent"' { (@(Test-MfStateConsistency -Text '').Count -eq 1) -and (@(Test-MfStateConsistency -Text "# S`n| Ostatnie zakończone zadanie | **Task 1** |`n").Count -eq 1) -and (@(Test-MfStateConsistency -Text "# S`n**Ostatnia aktualizacja:** (**Task 1**)`n").Count -eq 1) }
+Test-Fn 'DG-5' 'docs guard: an unbalanced bold marker in a line -> reported' { $p = @(Test-MfStateConsistency -Text ($goodState + "a **broken span`n")); ($p.Count -eq 1) -and ($p[0] -match 'odd number of bold markers') }
+Test-Fn 'DG-6' 'docs guard: the paragraph of the task named in the last update was removed -> reported' { $p = @(Test-MfStateConsistency -Text ($goodState -replace '\*\*Task 024 \(x\):\*\* body\.', 'x')); ($p.Count -eq 1) -and ($p[0] -match 'no paragraph') }
 Test-Fn 'N29' 'test-name matcher: FAILED / ignored / longer-name / other-suffix lines never count as ok' {
     $o = "test a ... FAILED`ntest b ... ignored`ntest c_longer ... ok`ntest d::notmatching_d ... ok`n"
     (Get-MissingNamedTests $o @('a', 'b', 'c', 'd')).Count -eq 4

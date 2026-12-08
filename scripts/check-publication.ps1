@@ -66,34 +66,79 @@ $Include = @($Include | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ 
 $pubDir = Join-Path $Root 'perf-results/publication'
 if (-not $EvidencePath) { $EvidencePath = Join-Path $Root 'perf-results/last-quality-full-strict.json' }
 
-function Invoke-MfPubGit([string[]]$GitArgs) { $o = & git -C $Root @GitArgs 2>&1; if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs -join ' ') failed: $o" }; @($o) }
+function Invoke-MfPubGit([string[]]$GitArgs) {
+    # L-180 d: every git call of the checker goes through the UTF-8 process wrapper with core.quotepath=false (a non-ASCII file name in the scope is returned as the real name,
+    # not as an escaped "\305..." string that would not be found on disk and would be hashed as DELETED); stdout and stderr are separate.
+    $r = Invoke-MfGitUtf8 -GitArgs $GitArgs
+    if ($r.Code -ne 0) { throw "git $($GitArgs -join ' ') failed: $($r.Err) $($r.Out)" }
+    # the same lines a native command gives to PowerShell: empty lines in the middle are KEPT (a commit message keeps its paragraphs), only the end of the last line is dropped
+    $lines = @($r.Out -split "`r?`n"); if ($lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = @($lines | Select-Object -First ($lines.Count - 1)) }
+    @($lines)
+}
 function Get-MfBlobId([string]$RelPath) { @(Invoke-MfPubGit @('hash-object', '--', $RelPath))[0] }
 function Get-MfSha256Text([string]$Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString('X2') }) } finally { $sha.Dispose() }
 }
+function Invoke-MfGitUtf8 {
+    # git with UTF-8 on stdin/stdout/stderr regardless of the console code page (Task 024 remediation, R-05: the same file name must give the same hash in every
+    # console). Standard output and error are SEPARATE, so a warning on stderr can never shift or pollute the list on stdout.
+    param([string[]]$GitArgs, [string]$StdIn = $null)
+    $psi = [Diagnostics.ProcessStartInfo]::new('git')
+    foreach ($a in (@('-C', $Root, '-c', 'core.quotepath=false') + $GitArgs)) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = ($null -ne $StdIn)
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    if ($null -ne $StdIn) { $psi.StandardInputEncoding = [Text.UTF8Encoding]::new($false) }
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $pr = [Diagnostics.Process]::Start($psi)
+    $errTask = $pr.StandardError.ReadToEndAsync()
+    # stdout is read on its own task BEFORE stdin is written: git answers line by line, and once its stdout pipe is full it stops reading stdin - a synchronous Write
+    # followed by ReadToEnd would block for ever (independent review of the remediation: 650+ paths hung). stdin must still be closed so that git sees the end of the list.
+    $outTask = $pr.StandardOutput.ReadToEndAsync()
+    if ($null -ne $StdIn) { $pr.StandardInput.Write($StdIn); $pr.StandardInput.Close() }
+    $out = $outTask.Result
+    $pr.WaitForExit()
+    [pscustomobject]@{ Code = $pr.ExitCode; Out = $out; Err = $errTask.Result }
+}
+function Test-MfPathSet([string[]]$Paths) {
+    # a path that cannot be carried faithfully (line feed in the name) or two paths that differ only by case would make the hash ambiguous: refuse, never guess
+    foreach ($p in $Paths) { if ($p -match "[`r`n]") { throw "a file name contains a line break; the tree hash cannot be formed unambiguously" } }
+    $dup = @($Paths | Group-Object { $_.ToLowerInvariant() } | Where-Object { $_.Count -gt 1 })
+    if ($dup.Count -gt 0) { throw "paths that differ only by case ($($dup[0].Group -join ' / ')); the tree hash is refused" }
+}
 function Get-MfBlobIds([string[]]$Paths) {
-    # one git process for all files (stdin-paths); returns the ids in the order of $Paths
+    # one git process for all files (stdin-paths); returns the ids in the order of $Paths, count and format verified
     if ($Paths.Count -eq 0) { return @() }
-    $o = @($Paths | & git -C $Root hash-object --stdin-paths 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "git hash-object failed: $o" }
-    $o
+    Test-MfPathSet $Paths
+    $r = Invoke-MfGitUtf8 -GitArgs @('hash-object', '--stdin-paths') -StdIn (($Paths -join "`n") + "`n")
+    if ($r.Code -ne 0) { throw "git hash-object failed ($($r.Code)): $($r.Err)" }
+    $ids = @($r.Out -split "`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ -ne '' })
+    if ($ids.Count -ne $Paths.Count) { throw "git hash-object returned $($ids.Count) ids for $($Paths.Count) files" }
+    foreach ($id in $ids) { if ($id -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw "git hash-object returned '$id', which is not an object id" } }
+    $ids
+}
+function Get-MfOrdinalSet([string[]]$Paths) {
+    # distinct paths in ORDINAL order: the culture of the machine (Sort-Object is culture-aware) must never change the hash
+    $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($p in $Paths) { [void]$set.Add($p) }
+    $arr = [string[]]::new($set.Count); $set.CopyTo($arr); [Array]::Sort($arr, [StringComparer]::Ordinal); $arr
 }
 function Get-MfHashOfFiles([string[]]$Paths) {
-    $sorted = @($Paths | Sort-Object -Unique)
+    Test-MfPathSet $Paths
+    $sorted = @(Get-MfOrdinalSet $Paths)
     $existing = @($sorted | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) })
     $ids = @(Get-MfBlobIds $existing)
-    $map = @{}; for ($i = 0; $i -lt $existing.Count; $i++) { $map[$existing[$i]] = $ids[$i] }
+    $map = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal); for ($i = 0; $i -lt $existing.Count; $i++) { $map[$existing[$i]] = $ids[$i] }
     $lines = foreach ($p in $sorted) { '{0}:{1}' -f $p, $(if ($map.ContainsKey($p)) { $map[$p] } else { 'DELETED' }) }
     Get-MfSha256Text ($lines -join "`n")
 }
 function Get-MfZList([string[]]$GitArgs) {
     # NUL-separated git output (no quoting of unusual file names, so no file is silently left out of a hash)
-    $o = @(& git -C $Root -c core.quotepath=false @GitArgs 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs -join ' ') failed: $($o -join ' ')" }
-    ((@($o) | ForEach-Object { "$_" }) -join '') -split "`0" | ForEach-Object { $_.Trim("`r", "`n") } | Where-Object { $_ }
+    $r = Invoke-MfGitUtf8 -GitArgs $GitArgs
+    if ($r.Code -ne 0) { throw "git $($GitArgs -join ' ') failed ($($r.Code)): $($r.Err)" }
+    $r.Out -split "`0" | ForEach-Object { $_.Trim("`r", "`n") } | Where-Object { $_ }
 }
-function Get-MfAllContentFiles { @(Get-MfZList @('ls-files', '-z', '-c', '-o', '--exclude-standard')) | Sort-Object -Unique }
+function Get-MfAllContentFiles { @(Get-MfOrdinalSet @(Get-MfZList @('ls-files', '-z', '-c', '-o', '--exclude-standard'))) }
 # hash of ALL non-ignored files of the working tree (what the Strict gate ran on); validated, or it throws
 function Get-MfWorkingTreeHash {
     $all = @(Get-MfAllContentFiles | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) })
@@ -103,13 +148,14 @@ function Get-MfWorkingTreeHash {
 }
 # the same hash computed from the content actually stored in the HEAD commit (git blob ids), not from the working directory
 function Get-MfCommitTreeHash {
-    $map = @{}
+    $map = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     foreach ($e in @(Get-MfZList @('ls-tree', '-r', '-z', 'HEAD'))) {
         $m = [regex]::Match($e, '^(\d+) (\w+) ([0-9a-f]{40,64})\t(.+)$')
         if (-not $m.Success) { throw "unparsable git ls-tree entry: $e" }
         if ($m.Groups[2].Value -eq 'blob') { $map[$m.Groups[4].Value] = $m.Groups[3].Value }
     }
-    $lines = foreach ($p in @($map.Keys | Sort-Object -Unique)) { '{0}:{1}' -f $p, $map[$p] }
+    Test-MfPathSet @($map.Keys)
+    $lines = foreach ($p in @(Get-MfOrdinalSet @($map.Keys))) { '{0}:{1}' -f $p, $map[$p] }
     $h = Get-MfSha256Text ($lines -join "`n")
     if (-not (Test-MfSha256Hex $h)) { throw "internal error: the commit-tree hash is not a SHA-256: $h" }
     $h
@@ -220,7 +266,7 @@ if ($Phase -eq 'PreCommit') {
 }
 else {
     $base = @(Invoke-MfPubGit @('rev-parse', 'origin/main'))[0]
-    $ahead = @(Invoke-MfPubGit @('rev-list', '--reverse', "$base..HEAD")) | Where-Object { $_ }
+    $ahead = @(@(Invoke-MfPubGit @('rev-list', '--reverse', "$base..HEAD")) | Where-Object { $_ })
     & git -C $Root merge-base --is-ancestor $base HEAD 2>$null
     $isAnc = ($LASTEXITCODE -eq 0)
     Add-MfPub 'P03 history: HEAD descends from origin/main (no force push, no rewrite)' $isAnc "origin/main $($base.Substring(0,7)), $($ahead.Count) commit(s) ahead"
@@ -235,7 +281,8 @@ else {
     }
     $touched = @($touched | Sort-Object -Unique)
     Add-MfPub 'P04 commits touch exactly the scope files' ((@($touched | Where-Object { $files -notcontains $_ }).Count -eq 0) -and (@($files | Where-Object { $touched -notcontains $_ }).Count -eq 0) -and $ahead.Count -ge 1) "touched $($touched.Count), scope $($files.Count), commits $($ahead.Count)"
-    $headLines = foreach ($f in @($files | Sort-Object -Unique)) {
+    # ordinal order, exactly like Prepare (Sort-Object is culture-aware: 'docs/adr/..' sorted before 'docs/HANDOFF.md' and made a correct commit fail P05)
+    $headLines = foreach ($f in @(Get-MfOrdinalSet @($files))) {
         & git -C $Root cat-file -e "HEAD:$f" 2>$null
         '{0}:{1}' -f $f, $(if ($LASTEXITCODE -eq 0) { @(Invoke-MfPubGit @('rev-parse', "HEAD:$f"))[0] } else { 'DELETED' })
     }
@@ -271,16 +318,21 @@ if (-not $SkipGateRuns) {
 # Strict quality evidence for THIS tree
 # Task 024 (L-168): the tree hashes are computed in this process by the same validated functions that `-Action ContentHash/CommitHash` print, never by
 # a nested call with a test-only -Root override; the evidence record must be complete, typed and unambiguous (Test-MfEvidenceAcceptable).
+# Task 024 remediation (R-01): the evidence is read by Read-MfEvidenceFile (ONE JSON object or a stated reason: missing, empty, not JSON, null, an array, a scalar) and
+# validated by Test-MfEvidenceAcceptable ALWAYS: a null/empty/array record is rejected here with its own reason, never by an incidental exception further down.
 $ev = $null; $evProblems = New-Object System.Collections.Generic.List[string]
-if (-not (Test-Path -LiteralPath $EvidencePath)) { $evProblems.Add("no evidence file ($([IO.Path]::GetFileName($EvidencePath)))") }
-else {
-    try { $ev = Get-Content -LiteralPath $EvidencePath -Raw | ConvertFrom-Json } catch { $evProblems.Add("evidence file is not valid JSON: $($_.Exception.Message)") }
-    if ($null -ne $ev) { foreach ($x in @(Test-MfEvidenceAcceptable $ev)) { $evProblems.Add($x) } }
-}
+try { $ev = Read-MfEvidenceFile -Path $EvidencePath } catch { $evProblems.Add("$($_.Exception.Message)") }
+if ($evProblems.Count -eq 0) { foreach ($x in @(Test-MfEvidenceAcceptable $ev)) { $evProblems.Add($x) } }
 $allHash = ''; $headHash = ''
 try { $allHash = Get-MfWorkingTreeHash } catch { $evProblems.Add("the working-tree hash could not be computed: $($_.Exception.Message)") }
 if ($Phase -eq 'PrePush') { try { $headHash = Get-MfCommitTreeHash } catch { $evProblems.Add("the HEAD commit-tree hash could not be computed: $($_.Exception.Message)") } }
-if ($null -ne $ev -and $evProblems.Count -eq 0) {
+if ($evProblems.Count -eq 0) {
+    # the code generation: the run was made on a tree that STARTS from the current HEAD (PreCommit) / from the parent of the commit about to be pushed (PrePush)
+    $expectHead = $null
+    if ($Phase -eq 'PreCommit') { $expectHead = @(Invoke-MfPubGit @('rev-parse', 'HEAD'))[0] }
+    elseif (@($ahead).Count -ge 1) { $expectHead = @(Invoke-MfPubGit @('rev-parse', "$($ahead[0])^"))[0] }
+    else { $evProblems.Add('there is no commit ahead of the remote head: the evidence cannot be bound to a generation of the code') }
+    if ($null -ne $expectHead -and $ev.head -cne $expectHead) { $evProblems.Add("the evidence was produced on top of commit $($ev.head.Substring(0, 12)), not of $($expectHead.Substring(0, 12)) (another generation of the code)") }
     # binding: PreCommit - the evidence describes the working tree that is about to be committed; PrePush - it describes the content that is
     # ACTUALLY STORED in HEAD (git blob ids) and the working tree must still be the same (not an accidentally matching directory)
     if ($Phase -eq 'PreCommit') { if ($ev.content_hash_end -cne $allHash) { $evProblems.Add('the tree CHANGED since the gate ran (evidence hash differs from the working tree)') } }
@@ -290,7 +342,7 @@ if ($null -ne $ev -and $evProblems.Count -eq 0) {
     }
 }
 $evOk = ($evProblems.Count -eq 0)
-$evDetail = if ($evOk) { "evidence schema $($ev.schema): mode=full strict, pass=$($ev.pass) fail=0 blocked=0 not_run=0; tree hash $($ev.content_hash_end.Substring(0, 12)) == $(if ($Phase -eq 'PrePush') { 'HEAD commit content and working tree' } else { 'working tree' }) (start == end)" } else { ($evProblems | Select-Object -First 4) -join '; ' }
+$evDetail = if ($evOk -and $null -ne $ev) { "evidence schema $($ev.schema): mode=full strict, pass=$($ev.pass) fail=0 blocked=0 not_run=0; tree hash $($ev.content_hash_end.Substring(0, 12)) == $(if ($Phase -eq 'PrePush') { 'HEAD commit content and working tree' } else { 'working tree' }) (start == end)" } else { ($evProblems | Select-Object -First 4) -join '; ' }
 Add-MfPub 'P14 full -Strict quality gate PASSED on exactly this tree (typed evidence, SHA-256 start == end == tree)' $evOk $evDetail
 
 # the authorization for this scope hash: delegated (D-109) or the legacy owner-manual approval

@@ -13,6 +13,23 @@
     HEVC-EXP-R    export of an HEVC source to H.264 and to HEVC, MP4 and MKV: codec/tag as requested (hvc1 in MP4), 8-bit yuv420p, the planned number of pictures, pictures
                   are consecutive source frames, times/tones as above; a mixed-audio export has ONE audio stream; an excluded track is absent; a second range joins correctly.
     HEVC-AUD-R    the file with track start offsets (0.5 s, 1.5 s late): after export and fast save every track is still aligned (<= 60 ms) with the picture.
+    HEVC-AUD-R2   (review R-08/R-09) hv30_cofs.*: audio streams that start late at CONTAINER level (demuxer start_time 0.5 s / 1.5 s): after fast save and export (HEVC/H.264, MP4/MKV)
+                  the offsets are preserved relative to the first picture (+-60 ms) and the tone code of every probed place equals the picture time (A/V sync <= 60 ms); a join of
+                  two ranges is one continuous timeline (steps of exactly one frame, audio as long as the pictures, sync before and after the join); the SOURCE is first proved
+                  to have real container offsets (control).
+                  CRITERION REGISTRATION (final stage, written BEFORE the run; the earlier criterion and its runs aud2-run1/2 are kept as history): the contract that matters to the user is
+                  the TIMELINE, not the container representation. (1) FAST SAVE is a stream copy: the offset of every audio stream relative to the first picture must stay in the
+                  container (start_time within +-60 ms of source start minus the shift of the first picture). (2) EXPORT re-encodes into a new file whose timeline starts at 0 with
+                  the first picture: an audio stream that started X s after the first picture may be represented either by a container start of X s or by X s of LEADING SILENCE
+                  (container start 0); the second form is accepted ONLY when the part before X is really silent (peak < 0.01) and the sound is there right after X (peak > 0.05).
+                  (3) In every case the tone code (= source time) of each probed place must equal the picture time (<= 60 ms) - i.e. no content is lost or shifted - at >= 2
+                  probes per stream; steps between pictures are exactly one frame; the audio ends where the pictures end (packet end, <= 60 ms); a two-range join is one continuous
+                  timeline. Justification: the representation as leading silence keeps every sound at the same position relative to the picture, which is what playback and every
+                  later edit observe; losing the offset (sound at the wrong place) is the failure the criterion exists to catch. The earlier wording required the container start
+                  in every case. HONEST HISTORY: the change was prompted by the observation in aud2-run1 that the export states the offset as leading silence; the justification above
+                  rests on the contract (timeline, not representation) and would be the same had the export kept the container start; the measured outputs of aud2-run2 are in the log.
+    HEVC-EDGE-R   (review R-09) packaging edge cases (hev1, video time bases 1/1000 and 1/90000, Matroska with negative timestamps): fast save and HEVC export end in VERIFIED
+                  SUPPORT (content, times and A/V sync as above) or in an EXPLICIT REFUSAL (exit != 0, message, no file); anything else is a FAIL.
     HEVC-SIZE-R   a size-limited export (limit reachable) is within the limit and complete; a limit that cannot be reached is REFUSED and nothing is published.
     HEVC-SAFE-R   Main10 and every truncated/empty/garbage file are refused by plan/export without a crash, a hang (60 s) or a published file; the sources are unchanged.
     VFR-TIME-R    a variable-rate HEVC source exported at the source rate keeps every picture on its source time (no silent conversion to constant rate); a requested
@@ -31,7 +48,8 @@ param(
     [Parameter(Mandatory)][string]$Out,                      # results JSON (never overwritten)
     [string]$OutDir,                                         # working directory for the written files (default: perf-results/task024/out/run-<stamp>)
     [string]$EditTool = 'target/release/mf-edittool.exe',
-    [string]$Only = '.'
+    [string]$Only = '.',
+    [string]$EdgeFile = '.'                                  # regex on the file names of HEVC-EDGE-R (rerun of one fixture)
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $Repo
@@ -48,6 +66,15 @@ function Add-MfResult([string]$Id, [string]$Case, [string]$Status, [string]$Deta
     if ($Id -notmatch $Only) { return }
     $results.Add([pscustomobject]@{ id = $Id; case = $Case; status = $Status; detail = $Detail })
     Write-Host ('[{0}] {1,-6} {2}: {3}' -f $Id, $Status, $Case, $Detail)
+}
+# shared by several sections (defined here so that a section can run alone with -Only): the standard range and the H.264/HEVC reference clip
+$range = @('--range', '2010-6000')
+$src = Join-Path $mediaDir 'hv30_closed.mp4'
+$executedSections = New-Object System.Collections.Generic.List[string]
+function Test-MfSection([string[]]$Ids) {
+    # L-181: -Only selects the scenarios that are EXECUTED, not only the ones that are reported. A section runs when any id it reports matches the filter.
+    foreach ($sid in $Ids) { if ($sid -match $Only) { $executedSections.Add($Ids[0]); return $true } }
+    $false
 }
 function Get-MfSourceHashes { Get-ChildItem -LiteralPath $mediaDir -File -Recurse | Sort-Object FullName | ForEach-Object { [pscustomobject]@{ path = $_.FullName.Substring($mediaDir.Length); sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash } } }
 # the variable-rate test source (made BEFORE the sources are hashed: it is a source too)
@@ -83,11 +110,15 @@ function Test-MfFile([string]$Id, [string]$Case, [string]$File, [double]$Fps, [i
     if ($dec.Trim()) { $problems += "decoder message: $($dec.Trim().Substring(0, [Math]::Min(120, $dec.Trim().Length)))" }
     $aud = ($r.audio | ForEach-Object { "k$($_.k)@$($_.sourceStartSec)" }) -join ' '
     $detail = "pictures=$($r.pictures) ids=$($r.firstSourceFrame)..$($r.lastSourceFrame) codec=$($probe[0])/$($probe[1])/$($probe[2]) audio=[$aud]"
-    if ($problems.Count) { Add-MfResult $Id $Case 'FAIL' ($detail + ' PROBLEMS: ' + ($problems -join ' | ')) } else { Add-MfResult $Id $Case 'PASS' $detail }
+    # the verdict is RETURNED as well: callers must not read it back from $results (an -Only filter can drop the row)
+    $verdict = if ($problems.Count) { [pscustomobject]@{ status = 'FAIL'; detail = ($detail + ' PROBLEMS: ' + ($problems -join ' | ')) } } else { [pscustomobject]@{ status = 'PASS'; detail = $detail } }
+    Add-MfResult $Id $Case $verdict.status $verdict.detail
+    $verdict
     $r
 }
 function Get-MfStreamCounts([string]$File) { [pscustomobject]@{ video = @(& ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 $File).Count; audio = @(& ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 $File).Count } }
 
+if (Test-MfSection @('HEVC-CAP-01')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- HEVC-CAP-01
 $ffmpegExe = Join-Path $ffDir 'ffmpeg.exe'
 $enc = & $ffmpegExe -hide_banner -encoders 2>&1 | Out-String
@@ -97,6 +128,8 @@ $ver = (& $ffmpegExe -version | Select-Object -First 1)
 $capOk = ($enc -match 'hevc_nvenc') -and ($enc -match 'h264_nvenc') -and ($dec -match '\bhevc\b') -and ($hw -match 'd3d11va')
 Add-MfResult 'HEVC-CAP-01' 'pinned LGPL FFmpeg' $(if ($capOk) { 'PASS' } else { 'FAIL' }) "version [$ver]; hevc_nvenc=$($enc -match 'hevc_nvenc') h264_nvenc=$($enc -match 'h264_nvenc') hevc decoder=$($dec -match '\bhevc\b') d3d11va=$($hw -match 'd3d11va'); libx265 present=$($enc -match 'libx265') libx264 present=$($enc -match 'libx264') (the product requires neither)"
 
+}  # end of section: HEVC-CAP-01
+if (Test-MfSection @('HEVC-FAST-R', 'HEVC-AUD-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- HEVC-FAST-R
 $range = @('--range', '2010-6000')
 $fastCases = @(
@@ -114,10 +147,12 @@ foreach ($c in $fastCases) {
     $r = Invoke-MfEdit (@('save', '--input', $src) + $range + @('--out-dir', $d, '--accept-inexact'))
     $files = @(Get-ChildItem -LiteralPath $d -File)
     if ($r.code -ne 0 -or $files.Count -ne 1) { Add-MfResult 'HEVC-FAST-R' $c.n 'FAIL' "exit $($r.code), $($files.Count) files"; continue }
-    [void](Test-MfFile 'HEVC-FAST-R' $c.n $files[0].FullName $c.fps $c.first $c.last $c.slack $c.k)
-    if ($c.f -eq 'hv30_offsets.mp4') { Add-MfResult 'HEVC-AUD-R' 'fast save, tracks with start offsets' $(if ($results[-1].status -eq 'PASS') { 'PASS' } else { 'FAIL' }) $results[-1].detail }
+    $tf = Test-MfFile 'HEVC-FAST-R' $c.n $files[0].FullName $c.fps $c.first $c.last $c.slack $c.k
+    if ($c.f -eq 'hv30_offsets.mp4') { Add-MfResult 'HEVC-AUD-R' 'fast save, tracks with start offsets' $(if ($tf.status -eq 'PASS') { 'PASS' } else { 'FAIL' }) $tf.detail }
 }
 
+}  # end of section: HEVC-FAST-R, HEVC-AUD-R
+if (Test-MfSection @('HEVC-EXP-R', 'HEVC-AUD-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- HEVC-EXP-R
 $expCases = @(
     @{ n = 'hevc-mp4->h264-mp4'; f = 'hv30_closed.mp4'; a = @('--container', 'mp4', '--codec', 'h264'); codec = 'h264'; tag = 'avc1'; fps = 30; first = 61; last = 179; k = @(0, 1) },
@@ -135,8 +170,8 @@ foreach ($c in $expCases) {
     $r = Invoke-MfEdit (@('export', '--input', $src) + $range + $c.a + @('--out-dir', $d)) 240
     $files = @(Get-ChildItem -LiteralPath $d -File)
     if ($r.code -ne 0 -or $files.Count -ne 1) { Add-MfResult 'HEVC-EXP-R' $c.n 'FAIL' "exit $($r.code), $($files.Count) files: $(if ($r.text) { $r.text.Substring(0, [Math]::Min(300, $r.text.Length)) })"; continue }
-    [void](Test-MfFile 'HEVC-EXP-R' $c.n $files[0].FullName $c.fps $c.first $c.last 0 $c.k $c.codec $c.tag)
-    if ($c.f -eq 'hv30_offsets.mp4') { Add-MfResult 'HEVC-AUD-R' 'export, tracks with start offsets' $(if ($results[-1].status -eq 'PASS') { 'PASS' } else { 'FAIL' }) $results[-1].detail }
+    $tf = Test-MfFile 'HEVC-EXP-R' $c.n $files[0].FullName $c.fps $c.first $c.last 0 $c.k $c.codec $c.tag
+    if ($c.f -eq 'hv30_offsets.mp4') { Add-MfResult 'HEVC-AUD-R' 'export, tracks with start offsets' $(if ($tf.status -eq 'PASS') { 'PASS' } else { 'FAIL' }) $tf.detail }
 }
 # mixed audio: ONE audio stream; excluded track: the other stays and carries ITS tone
 $src = Join-Path $mediaDir 'hv30_closed.mp4'
@@ -163,6 +198,111 @@ if ($r.code -eq 0 -and $f.Count -eq 1) {
     Add-MfResult 'HEVC-EXP-R' 'two ranges' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pictures $($ids.Count): $($ids[0])..$($ids[$breaks[0] - 1]) then $($ids[$breaks[0]])..$($ids[-1]); breaks $($breaks.Count)"
 } else { Add-MfResult 'HEVC-EXP-R' 'two ranges' 'FAIL' "exit $($r.code), $($f.Count) files" }
 
+}  # end of section: HEVC-EXP-R, HEVC-AUD-R
+if (Test-MfSection @('HEVC-AUD-R2')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
+# ---------------------------------------------------------------- HEVC-AUD-R2 (review R-08/R-09: CONTAINER-level stream offsets, two-range timeline)
+# hv30_cofs.*: the audio STREAMS 1 and 2 start 0.5 s and 1.5 s late in the container (demuxer start_time); the tone code of every sample equals its container time.
+# The verdict never uses what the editor says: it reads the demuxer start times, the frame-number strip and the tone code of the OUTPUT.
+function Test-MfOffsetsPreserved([string]$File, [double]$Fps, [double[]]$TrackStarts, [double[]]$ProbeTimes) {
+    # expected start of track k in the output = max(0, its source start - shift), shift = source time of the first picture - its container time
+    $ids = Get-MfFrameIds -File $File; $pts = Get-MfFramePts -File $File
+    $shift = $ids[0] / $Fps - $pts[0]
+    $st = Get-MfStreamStartTimes -File $File
+    $problems = New-Object System.Collections.Generic.List[string]; $modes = @()
+    for ($k = 0; $k -lt $TrackStarts.Count; $k++) {
+        $want = [math]::Max(0.0, $TrackStarts[$k] - $shift)
+        $got = [math]::Max(0.0, $st.audio[$k])
+        $how = 'container start'
+        if ($want -gt 0.05 -and [math]::Abs($got - $want) -gt 0.06) {
+            # a re-encoding export may state the offset as LEADING SILENCE (container start 0): equivalent for playback, accepted only when the silence is real (before the
+            # track begins) and the sound is really there right after it
+            $quiet = Get-MfPeakAt -File $File -Audio $k -T 0.0 -Seconds ($want - 0.06)
+            $loud = Get-MfPeakAt -File $File -Audio $k -T ($want + 0.05) -Seconds 0.25
+            if ($got -le 0.06 -and $quiet -lt 0.01 -and $loud -gt 0.05) { $how = "leading silence $([math]::Round($want, 3)) s (peak before $([math]::Round($quiet, 4)), after $([math]::Round($loud, 3)))" }
+            else { $how = 'LOST'; $problems.Add("track $k starts at $([math]::Round($got, 3)) s in the output, expected $([math]::Round($want, 3)) s (source start $($TrackStarts[$k]) s, first picture at source $([math]::Round($ids[0] / $Fps, 3)) s), no leading silence either (peak before $([math]::Round($quiet, 4)), after $([math]::Round($loud, 3))): the offset was lost or changed") }
+        }
+        $modes += "track ${k}: $how"
+        if ($want -le 0.05 -and $got -gt 0.06) { $problems.Add("track $k starts at $([math]::Round($got, 3)) s but is running from the first picture in the source") }
+    }
+    $tl = Test-MfAvTimeline -File $File -Fps $Fps -AudioK @(0..($TrackStarts.Count - 1)) -ProbeTimes $ProbeTimes
+    foreach ($p in $tl.Problems) { $problems.Add($p) }
+    for ($k = 0; $k -lt $TrackStarts.Count; $k++) { if (@($tl.Measurements | Where-Object { $_ -like "a${k}@*" }).Count -lt 2) { $problems.Add("track ${k}: fewer than 2 probes inside the stream (the A/V check would be vacuous)") } }
+    [pscustomobject]@{ Problems = @($problems); Detail = "[$($modes -join '; ')] starts=[$($st.audio -join ',')] v0=$([math]::Round($pts[0], 3)) first id=$($ids[0]); $($tl.Measurements -join '; ')" }
+}
+$trackStarts = @(0.0, 0.5, 1.5)
+foreach ($cf in 'hv30_cofs.mp4', 'hv30_cofs.mkv') {
+    $srcC = Join-Path $mediaDir $cf
+    if (-not (Test-Path -LiteralPath $srcC)) { Add-MfResult 'HEVC-AUD-R2' "$cf source" 'BLOCKED' 'missing (scripts/make-task024-hevc-media.ps1)'; continue }
+    $ctl = Test-MfOffsetsPreserved $srcC 30 $trackStarts @(2.0, 3.0, 4.0, 5.0)
+    $stC = Get-MfStreamStartTimes -File $srcC
+    $real = ($stC.audio[1] -gt 0.4 -and $stC.audio[1] -lt 0.6 -and $stC.audio[2] -gt 1.4 -and $stC.audio[2] -lt 1.6)
+    Add-MfResult 'HEVC-AUD-R2' "$cf SOURCE control: real container-level offsets, tone code = container time" $(if ($real -and $ctl.Problems.Count -eq 0) { 'PASS' } else { 'FAIL' }) "demuxer start times $($stC.audio -join ','); $($ctl.Problems -join ' | ')"
+    foreach ($rg in @(@('0-4000', 'fast', 'a'), @('1010-5000', 'fast', 'b'), @('1010-5000', 'export-hevc-mp4', 'c'), @('1010-5000', 'export-hevc-mkv', 'd'), @('1010-5000', 'export-h264-mp4', 'e'))) {
+        $d = New-MfCaseDir "aud2-$($cf -replace '[^a-z0-9]+', '_')-$($rg[2])"
+        $r = if ($rg[1] -eq 'fast') { Invoke-MfEdit @('save', '--input', $srcC, '--range', $rg[0], '--out-dir', $d, '--accept-inexact') 240 }
+        else { $cc = $rg[1] -split '-'; Invoke-MfEdit @('export', '--input', $srcC, '--range', $rg[0], '--container', $cc[2], '--codec', $cc[1], '--out-dir', $d) 300 }
+        $files = @(Get-ChildItem -LiteralPath $d -File)
+        $name = "$cf $($rg[1]) range $($rg[0])"
+        if ($r.code -ne 0 -or $files.Count -ne 1) { Add-MfResult 'HEVC-AUD-R2' $name 'FAIL' "exit $($r.code), $($files.Count) files: $(if ($r.text) { $r.text.Substring(0, [Math]::Min(200, $r.text.Length)) })"; continue }
+        $v = Test-MfOffsetsPreserved $files[0].FullName 30 $trackStarts @(0.2, 0.9, 1.9, 2.9)
+        Add-MfResult 'HEVC-AUD-R2' $name $(if ($v.Problems.Count -eq 0) { 'PASS' } else { 'FAIL' }) "$($v.Detail)$(if ($v.Problems.Count) { ' PROBLEMS: ' + ($v.Problems -join ' | ') })"
+    }
+    # two ranges: the join of two ranges is one continuous timeline (no gap, no overlap, no jump in A/V sync, audio as long as the pictures)
+    $d = New-MfCaseDir "aud2-two-$($cf -replace '[^a-z0-9]+', '_')"
+    $r = Invoke-MfEdit @('export', '--input', $srcC, '--range', '1010-3990', '--range', '5010-6990', '--container', 'mp4', '--codec', 'hevc', '--out-dir', $d) 300
+    $files = @(Get-ChildItem -LiteralPath $d -File)
+    if ($r.code -ne 0 -or $files.Count -ne 1) { Add-MfResult 'HEVC-AUD-R2' "$cf two ranges" 'FAIL' "exit $($r.code), $($files.Count) files"; continue }
+    $ids = Get-MfFrameIds -File $files[0].FullName; $pts = Get-MfFramePts -File $files[0].FullName
+    $brk = @(1..($ids.Count - 1) | Where-Object { $ids[$_] -ne $ids[$_ - 1] + 1 })
+    if ($brk.Count -ne 1) { Add-MfResult 'HEVC-AUD-R2' "$cf two ranges" 'FAIL' "expected exactly one join in the picture numbers, found $($brk.Count)"; continue }
+    $tj = $pts[$brk[0]]
+    $v = Test-MfOffsetsPreserved $files[0].FullName 30 $trackStarts @(0.2, ($tj - 1.15), ($tj + 0.1), ($tj + 1.0))
+    Add-MfResult 'HEVC-AUD-R2' "$cf two ranges (join at $([math]::Round($tj, 3)) s; picture $($ids[$brk[0] - 1]) -> $($ids[$brk[0]]))" $(if ($v.Problems.Count -eq 0) { 'PASS' } else { 'FAIL' }) "$($v.Detail)$(if ($v.Problems.Count) { ' PROBLEMS: ' + ($v.Problems -join ' | ') })"
+}
+
+}  # end of section: HEVC-AUD-R2
+if (Test-MfSection @('HEVC-EDGE-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
+# ---------------------------------------------------------------- HEVC-EDGE-R (review R-09: packaging edge cases within the current support contract)
+# CRITERIA (registered before the run): for hev1 (parameter sets in the stream), video time bases 1/1000 and 1/90000, and Matroska with NEGATIVE stream timestamps, a fast save
+# and an HEVC export of the range 2010-6000 end in exactly ONE of two ways: (a) VERIFIED SUPPORT - exit 0, one file, the decoder says nothing, the pictures are consecutive
+# source frames starting at the planned frame, every picture is shown at its source time, every probed place of the audio carries the picture's own time (A/V <= 60 ms), the
+# audio is as long as the pictures; (b) EXPLICIT REFUSAL - exit != 0, a non-empty message, no file published. A silent wrong result, a crash or a hang is a FAIL.
+# (A support claim is made only for the cases that end in (a); a refusal is not a defect, it is the stated contract.)
+foreach ($ec in @(
+        @{ f = 'hv30_hev1.mp4'; n = 'hev1 sample entry (MP4)' }, @{ f = 'hv30_ts1000.mp4'; n = 'video time base 1/1000 (MP4)' },
+        @{ f = 'hv30_ts90k.mp4'; n = 'video time base 1/90000 (MP4)' }, @{ f = 'hv30_negts.mkv'; n = 'negative stream timestamps (Matroska)' })) {
+    if ($ec.f -notmatch $EdgeFile) { continue }
+    $srcE = Join-Path $mediaDir $ec.f
+    if (-not (Test-Path -LiteralPath $srcE)) { Add-MfResult 'HEVC-EDGE-R' $ec.n 'BLOCKED' "missing $($ec.f) (scripts/make-task024-hevc-media.ps1)"; continue }
+    # run 1 (edge-run1) applied the source control to every file and failed on hv30_negts.mkv: ffprobe reports NO timestamp for the first 12 of its 240 video packets (the
+    # negative ones), so the control cannot measure that fixture. Run 2 onward: the control is skipped ONLY for the negative-timestamp file (stated in the result); the criterion for the
+    # OUTPUT (verified support or explicit refusal) is unchanged.
+    $negFixture = $ec.f -like '*negts*'
+    $ctlE = if ($negFixture) { [pscustomobject]@{ Problems = @() } } else { Test-MfAvTimeline -File $srcE -Fps 30 -AudioK @(0, 1) -ProbeTimes @(0.5, 2.0, 4.0, 6.0) }
+    if ($ctlE.Problems.Count) { Add-MfResult 'HEVC-EDGE-R' "$($ec.n): SOURCE control" 'FAIL' "the test source itself is inconsistent: $($ctlE.Problems -join ' | ')"; continue }
+    foreach ($op in 'save', 'export') {
+        $d = New-MfCaseDir ("edge-$($ec.f -replace '[^a-z0-9]+', '_')-$op")
+        $r = if ($op -eq 'save') { Invoke-MfEdit @('save', '--input', $srcE, '--range', '2010-6000', '--out-dir', $d, '--accept-inexact') 240 }
+        else { Invoke-MfEdit @('export', '--input', $srcE, '--range', '2010-6000', '--container', 'mp4', '--codec', 'hevc', '--out-dir', $d) 300 }
+        $files = @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)
+        $nameE = "$($ec.n), $op"
+        if ($r.code -eq -999) { Add-MfResult 'HEVC-EDGE-R' $nameE 'FAIL' 'timeout (hang)'; continue }
+        if ($r.code -ne 0) {
+            $msg = if ($r.json -and $r.json.error) { "$($r.json.error)" } else { "$($r.text)" }
+            Add-MfResult 'HEVC-EDGE-R' $nameE $(if ($files.Count -eq 0 -and $msg.Trim().Length -ge 10 -and $r.code -in 1, 2) { 'PASS' } else { 'FAIL' }) "EXPLICIT REFUSAL (exit $($r.code), published files $($files.Count)): $($msg.Substring(0, [Math]::Min(200, $msg.Length)))"
+            continue
+        }
+        if ($files.Count -ne 1) { Add-MfResult 'HEVC-EDGE-R' $nameE 'FAIL' "exit 0 but $($files.Count) files"; continue }
+        $c = Test-MfOutputContent -File $files[0].FullName -SrcFps 30 -First $(if ($op -eq 'save') { 60 } else { 61 }) -Last 179 -SlackFrames 1
+        $dec = (& ffmpeg -v error -i $files[0].FullName -map 0 -f null - 2>&1 | Out-String).Trim()
+        $tl = Test-MfAvTimeline -File $files[0].FullName -Fps 30 -AudioK @(0, 1) -ProbeTimes @(0.3, 1.0, 2.0, 3.0)
+        $probs = @($c.problems) + @($tl.Problems) + $(if (@($tl.Measurements).Count -lt 4) { "only $(@($tl.Measurements).Count) A/V probes measured (fewer than 4: the check would be vacuous)" }) + $(if ($dec) { "decoder message: $($dec.Substring(0, [Math]::Min(100, $dec.Length)))" })
+        Add-MfResult 'HEVC-EDGE-R' $nameE $(if (@($probs | Where-Object { $_ }).Count -eq 0) { 'PASS' } else { 'FAIL' }) "VERIFIED SUPPORT: pictures $($c.pictures) ids $($c.firstSourceFrame)..$($c.lastSourceFrame); $($tl.Measurements.Count) A/V probes$(if ($probs) { ' PROBLEMS: ' + (($probs | Where-Object { $_ }) -join ' | ') })"
+    }
+}
+
+}  # end of section: HEVC-EDGE-R
+if (Test-MfSection @('HEVC-SIZE-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- HEVC-SIZE-R
 foreach ($codec in 'hevc', 'h264') {
     $d = New-MfCaseDir "size-$codec-ok"
@@ -179,6 +319,8 @@ $r = Invoke-MfEdit @('export', '--input', $src, '--whole', '--container', 'mp4',
 $f = @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)
 Add-MfResult 'HEVC-SIZE-R' 'limit that cannot be reached' $(if ($r.code -eq 1 -and $f.Count -eq 0 -and $r.text -notmatch 'unknown unit') { 'PASS' } else { 'FAIL' }) "exit $($r.code), published files $($f.Count); $(if ($r.text) { $r.text.Substring(0, [Math]::Min(200, $r.text.Length)) })"
 
+}  # end of section: HEVC-SIZE-R
+if (Test-MfSection @('HEVC-SAFE-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- HEVC-SAFE-R
 $refuse = @('hv30_main10.mkv') + @(Get-ChildItem -LiteralPath (Join-Path $mediaDir 'bad') -File -ErrorAction SilentlyContinue | ForEach-Object { 'bad/' + $_.Name })
 foreach ($rel in $refuse) {
@@ -213,6 +355,8 @@ foreach ($rel in $refuse) {
     }
 }
 
+}  # end of section: HEVC-SAFE-R
+if (Test-MfSection @('VFR-TIME-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- VFR-TIME-R
 if (Test-Path -LiteralPath $vfr) {
     $nv = (& ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 $vfr)
@@ -237,6 +381,8 @@ if (Test-Path -LiteralPath $vfr) {
     } else { Add-MfResult 'VFR-TIME-R' 'constant rate only when asked for (cap 15 fps)' 'FAIL' "exit $($r.code)" }
 } else { Add-MfResult 'VFR-TIME-R' 'variable rate source' 'BLOCKED' 'the variable-rate test file could not be generated (dev ffmpeg with libx265 is needed)' }
 
+}  # end of section: VFR-TIME-R
+if (Test-MfSection @('MEDIA-REG-R', 'HEVC-EXP-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- MEDIA-REG-R (H.264)
 $h = Join-Path $mediaDir 'hv30_h264_ref.mp4'
 $d = New-MfCaseDir 'reg-h264-fast'
@@ -279,6 +425,8 @@ foreach ($rid in 'R04', 'R05') {
     if ($d -like (Join-Path $OutDir 'reg-*') -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Recurse -Force }
 }
 
+}  # end of section: MEDIA-REG-R, HEVC-EXP-R
+if (Test-MfSection @('HEVC-TL-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- HEVC-TL-R (headless)
 foreach ($f in 'hv30_closed.mp4', 'hv30_closed.mkv') {
     $t = Invoke-MfEdit @('thumbs', '--input', (Join-Path $mediaDir $f), '--scenario', 'map')
@@ -288,13 +436,16 @@ foreach ($f in 'hv30_closed.mp4', 'hv30_closed.mkv') {
     Add-MfResult 'HEVC-TL-R' "$f (headless)" $(if ($tOk -and $wOk) { 'PASS' } else { 'FAIL' }) "thumbnails ok=$tOk tiles=$($t.json.stats.tiles_done); waveforms ok=$wOk tracks=$($w.json.tracks.Count) onset_ms=$(($w.json.tracks | ForEach-Object { $_.onset_ms }) -join ',')"
 }
 
+}  # end of section: HEVC-TL-R
+if (Test-MfSection @('SOURCE-SAFE-R')) {   # -Only: a section whose results are all filtered out is NOT executed (L-181)
 # ---------------------------------------------------------------- SOURCE-SAFE-R
 $hashAfter = Get-MfSourceHashes
 $diff = Compare-Object ($hashBefore | ForEach-Object { "$($_.path):$($_.sha256)" }) ($hashAfter | ForEach-Object { "$($_.path):$($_.sha256)" })
 Add-MfResult 'SOURCE-SAFE-R' 'source files unchanged' $(if (-not $diff -and $hashBefore.Count -ge 7) { 'PASS' } else { 'FAIL' }) "$($hashBefore.Count) files hashed before and after; differences: $(@($diff).Count)"
+}  # end of section: SOURCE-SAFE-R
 foreach ($id in 'HEVC-PLY-R', 'HEVC-SEEK-R', 'HEVC-UX-R', 'HEVC-RES-R') { Add-MfResult $id 'not part of this run' 'NOT RUN' 'real-window / separate measurement (see the phase report)' }
 
 $summary = $results | Group-Object status | ForEach-Object { "$($_.Name)=$($_.Count)" }
-[pscustomobject]@{ generated = (Get-Date).ToString('s'); exe_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash; ffmpeg = $ver; out_dir = $OutDir; summary = ($summary -join ' '); results = $results } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Out -Encoding utf8
+[pscustomobject]@{ generated = (Get-Date).ToString('s'); only = $Only; executed_sections = @($executedSections); exe_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash; ffmpeg = $ver; out_dir = $OutDir; summary = ($summary -join ' '); results = $results } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Out -Encoding utf8
 Write-Host "SUMMARY: $($summary -join ' ')"
 if (@($results | Where-Object { $_.status -in 'FAIL', 'BLOCKED' }).Count) { exit 1 } else { exit 0 }

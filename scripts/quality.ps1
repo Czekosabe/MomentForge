@@ -65,6 +65,8 @@ $results = [System.Collections.Generic.List[object]]::new()
 $mfChecker = Join-Path $PSScriptRoot 'check-publication.ps1'
 $mfIsGit = Test-Path -LiteralPath (Join-Path $Root '.git')
 $mfHashStart = ''; $mfHashProblem = ''
+# the code generation the run STARTS from (L-180 e): read at the start, compared with HEAD at the end (a commit made during a long run would otherwise be recorded as the base)
+$mfHeadStart = if ($mfIsGit) { "$(& git -C $Root rev-parse HEAD 2>$null | Select-Object -First 1)" } else { '' }
 if ($mfIsGit) { try { $mfHashStart = Get-MfContentHashViaChecker -Root $Root -CheckerPath $mfChecker } catch { $mfHashProblem = "at start: $($_.Exception.Message)" } }
 
 function Add-Check {
@@ -331,8 +333,14 @@ Add-Check 'Q-22' 'controlled timing tests: sequential, machine load measured (sc
     $targs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'timing-gate.ps1'), '-Root', $Root)
     if ($full) { $targs += '-Release' }
     $o = & pwsh @targs 2>&1 | Out-String; $c = $LASTEXITCODE
-    $d = (($o -split "`r?`n" | Where-Object { $_ -match '^TIMING' }) -join ' | ')
+    $lines = @($o -split "`r?`n" | Where-Object { $_ -match '^TIMING' })
+    $d = ($lines -join ' | ')
     if (-not $d) { $d = Tail $o 3 }
+    # completeness (review R-16): every expected profile reported exactly once, whatever the exit code says
+    $seen = @($lines | ForEach-Object { ($_ -split '\s+')[1] })
+    $want = @('debug') + $(if ($full) { @('release') } else { @() })
+    $profProblems = @(foreach ($w in $want) { if (@($seen | Where-Object { $_ -ceq $w }).Count -ne 1) { $w } })
+    if ($profProblems.Count -gt 0) { return @{ Status = 'FAIL'; Detail = "timing profile(s) not reported exactly once: $($profProblems -join ', '); $d" } }
     switch ($c) { 0 { @{ Status = 'PASS'; Detail = $d } } 2 { @{ Status = 'BLOCKED'; Detail = "inconclusive, the machine was busy: $d" } } default { @{ Status = 'FAIL'; Detail = $d } } }
 } 'scripts/timing-gate.ps1'
 # ---- Q-17 no leftover test processes ------------------------------------------------------------------------------
@@ -359,14 +367,15 @@ $mfIntegrityFail = $false
 if ($mfIsGit) {
     $mfHashEnd = ''
     try { $mfHashEnd = Get-MfContentHashViaChecker -Root $Root -CheckerPath $mfChecker } catch { $mfHashProblem = (($mfHashProblem, "at end: $($_.Exception.Message)") | Where-Object { $_ }) -join '; ' }
-    $mfIntegrity = if ($mfHashProblem) { "tree hash unavailable ($mfHashProblem)" } elseif ($mfHashStart -cne $mfHashEnd) { 'the tree CHANGED while the gate was running (start hash differs from end hash)' } else { 'ok' }
+    $mfHeadEnd = "$(& git -C $Root rev-parse HEAD 2>$null | Select-Object -First 1)"
+    $mfIntegrity = if ($mfHashProblem) { "tree hash unavailable ($mfHashProblem)" } elseif ($mfHeadStart -cne $mfHeadEnd) { 'HEAD moved while the gate was running (a commit was made during the run)' } elseif ($mfHashStart -cne $mfHashEnd) { 'the tree CHANGED while the gate was running (start hash differs from end hash)' } else { 'ok' }
     if ($mfIntegrity -ne 'ok') {
         # evidence that cannot be bound to an unchanged tree is never a valid PASS: the record says exit_code 1 and this run exits 1
         $mfIntegrityFail = $true; $mfEvidenceCode = 1
         Write-Host "[EVIDENCE] FAIL  quality evidence is NOT valid: $mfIntegrity"
     }
     $mfEvidenceName = "last-quality-$Mode$(if ($Strict) { '-strict' }).json"
-    $mfHead = "$(& git -C $Root rev-parse HEAD 2>$null | Select-Object -First 1)"
+    $mfHead = $mfHeadStart
     $mfRecord = New-MfEvidenceRecord -Mode $Mode -Strict ([bool]$Strict.IsPresent) -ExitCode $mfEvidenceCode -Pass (& $count 'PASS') -Fail $fail -Blocked (& $count 'BLOCKED') -NotRun (& $count 'NOT RUN') -Na (& $count 'N/A') `
         -HashStart $mfHashStart -HashEnd $mfHashEnd -Only $Only -Skip $Skip -CommitDelta $CommitDelta -Integrity $mfIntegrity -Head $mfHead `
         -Checks @($results | ForEach-Object { [ordered]@{ id = $_.Id; status = $_.Status } })

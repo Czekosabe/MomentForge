@@ -776,6 +776,8 @@ mod tests {
         hevc: bool,
         fragmented: bool,
         truncate_mdat: usize,
+        /// `lengthSizeMinusOne` written to the `hvcC` box (3 = 4-byte NAL lengths)
+        length_size_minus_one: u8,
     }
     impl Spec {
         fn plain(samples: Vec<Vec<u8>>, sync: Vec<u32>) -> Self {
@@ -787,6 +789,7 @@ mod tests {
                 hevc: false,
                 fragmented: false,
                 truncate_mdat: 0,
+                length_size_minus_one: 3,
             }
         }
     }
@@ -798,7 +801,7 @@ mod tests {
         let avcc = [1u8, 66, 0, 30, 0xFF, 0xE0, 0, 0];
         let mut hvcc = [0u8; 23];
         hvcc[0] = 1;
-        hvcc[21] = 0x03; // lengthSizeMinusOne = 3 (4-byte NAL lengths)
+        hvcc[21] = spec.length_size_minus_one; // 3 = 4-byte NAL lengths
         let mut entry = vec![0u8; 78];
         if spec.hevc {
             entry.extend(mk_box(b"hvcC", &hvcc));
@@ -1150,6 +1153,55 @@ mod tests {
         assert_eq!(
             prove_bytes("h-open", &open),
             AccessProof::NotProven(NotProven::LeadingPictures { sample: 5 })
+        );
+    }
+
+    /// `hev1`: the parameter sets live in the stream (not only in `hvcC`); the access proof reads them as it reads `hvc1`.
+    #[test]
+    fn a_hev1_sample_entry_with_in_band_parameter_sets_is_proven() {
+        let spec = Spec {
+            codec: b"hev1",
+            ..hevc(
+                vec![h_with_headers_idr(), H_TRAIL.to_vec(), h_with_headers_idr()],
+                vec![1, 3],
+            )
+        };
+        assert_eq!(
+            prove_bytes("h-hev1", &spec),
+            AccessProof::ClosedIdr {
+                samples: 3,
+                sync: 2
+            }
+        );
+    }
+
+    /// NAL lengths of 2 bytes (`lengthSizeMinusOne` = 1) are read with the right width: IDR is proven, a CRA is still refused.
+    #[test]
+    fn hevc_two_byte_nal_lengths_are_read() {
+        let idr = || vec![0, 3, 0x26, 0x01, 0xAF];
+        let trail = || vec![0, 3, 0x02, 0x01, 0xB0];
+        let cra = || vec![0, 3, 0x2A, 0x01, 0xAF];
+        let spec = |samples: Vec<Vec<u8>>, sync: Vec<u32>| Spec {
+            length_size_minus_one: 1,
+            ..hevc(samples, sync)
+        };
+        assert!(prove_bytes("h-len2", &spec(vec![idr(), trail(), idr()], vec![1, 3])).is_proven());
+        assert_eq!(
+            prove_bytes("h-len2-cra", &spec(vec![idr(), trail(), cra()], vec![1, 3])),
+            AccessProof::NotProven(NotProven::NonIdrSync { sample: 3 })
+        );
+    }
+
+    /// A stream whose FIRST sample is a CRA (a clip cut from the middle of an open GOP) has no proven start at all: refused at sample 1, never guessed.
+    #[test]
+    fn a_hevc_cra_as_the_first_sample_is_not_proven() {
+        let spec = hevc(
+            vec![H_CRA.to_vec(), H_TRAIL.to_vec(), H_IDR_W_RADL.to_vec()],
+            vec![1, 3],
+        );
+        assert_eq!(
+            prove_bytes("h-cra-first", &spec),
+            AccessProof::NotProven(NotProven::NonIdrSync { sample: 1 })
         );
     }
 

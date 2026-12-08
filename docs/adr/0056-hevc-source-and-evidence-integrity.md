@@ -15,5 +15,9 @@ Status: **Przyjęty** (Task 024). Uzupełnia ADR 0052 (delegowana autoryzacja pu
 ## Konsekwencje
 Dowód publikacji jest rzeczywiście związany z drzewem i commitem; bramki mają jedną, przetestowaną ścieżkę. Testy czasowe są powtarzalne i uczciwe wobec obciążenia. HEVC działa w zapisie szybkim i eksporcie na materiale syntetycznym; odtwarzanie i seek HEVC w oknie pozostają eksperymentalne i niezmierzone w tym zadaniu. Konserwatywny dowód CRA może zawęzić zapis szybki do pierwszego punktu startu (bezpieczne, nie szybkie).
 
+## Uzupełnienie po przeglądzie (remediacja Task 024, lokalna)
+Zakres skrótu drzewa: pliki **nieignorowane** przez Git (ignorowane są wyłączone); końce linii (CRLF/LF) wg filtra Git przy `hash-object`, więc skrót zależy od normalizacji Git; nazwy różniące się tylko wielkością liter oraz nazwy z łamaniem linii są **odrzucane**, nie zgadywane; sortowanie porządkowe (bez kultury). Walidator odrzuca dowód pusty/null/tablicę/niepełny; `head` dowodu musi równać się commitowi nadrzędnemu publikowanego zakresu. Odczyt wyjścia `git hash-object --stdin-paths` jest asynchroniczny (inaczej zawiesza się przy ≥ 650 długich ścieżkach).
+
+
 ## Rozważone alternatywy
 Dodać `hevc` do listy dozwolonych kodeków zapisu dokładnego bez weryfikacji (odrzucone: brak dowodu, ryzyko cichej zmiany); uznawać CRA po czasach prezentacji (odrzucone: zależy od danych pomocniczych, nie od strumienia); naprawić L-168 przez wyłączenie kontroli nadpisań testowych (odrzucone: słabi zabezpieczenie).

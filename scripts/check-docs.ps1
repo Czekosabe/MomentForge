@@ -345,6 +345,12 @@ function Invoke-Current {
         elseif ([int]$m.Groups[1].Value -ne ($facts.Commits + $CommitDelta)) { $res.Add((New-Result 'DOC-07' 'AUTO' 'FAIL' 'commit count differs from PROJECT_STATE.md' "actual=$($facts.Commits) delta=$CommitDelta declared=$($m.Groups[1].Value)")) }
         else { $res.Add((New-Result 'DOC-07' 'AUTO' 'PASS' 'no unauthorized remote; commit count matches PROJECT_STATE.md' "commits=$($facts.Commits)")) }
     }
+    # DOC-09 (Task 024 remediation): PROJECT_STATE.md consistency (no spliced paragraph, the status row names the newest task)
+    . (Join-Path $PSScriptRoot 'mf-docs-guard.ps1')
+    $stateText = if (Test-Path -LiteralPath (Join-Path $Root 'docs/PROJECT_STATE.md')) { Get-Content -LiteralPath (Join-Path $Root 'docs/PROJECT_STATE.md') -Raw -Encoding utf8 } else { '' }
+    $sp = @(Test-MfStateConsistency -Text $stateText)
+    if ($sp.Count -eq 0) { $res.Add((New-Result 'DOC-09' 'AUTO' 'PASS' 'PROJECT_STATE.md is consistent (no spliced paragraph; the status row names the newest task)' '')) }
+    else { $res.Add((New-Result 'DOC-09' 'AUTO' 'FAIL' 'PROJECT_STATE.md is inconsistent' ($sp -join ' | '))) }
     return $res
 }
 

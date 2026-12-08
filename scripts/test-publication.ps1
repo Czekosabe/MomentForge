@@ -31,11 +31,16 @@ function New-MfScratchRepo([string]$Name) {
 . (Join-Path $PSScriptRoot 'mf-evidence.ps1')   # the SAME validator and record writer that quality.ps1 and check-publication.ps1 use (Task 024, L-168)
 # Evidence for a scratch repository: the record is built by the production writer; the hash comes from the production mechanism
 # (Get-MfContentHashViaChecker: exit code + exactly one 64-hex line). $Mutate may change the record to build a defective one.
-function Write-MfEvidence([string]$Repo, [int]$Fail = 0, [switch]$Stale, [scriptblock]$Mutate = $null) {
+function Get-MfEvidenceBaseHead([string]$Repo) {
+    # the gate runs BEFORE the commit that is pushed, so its evidence starts from origin/main (the parent of the pushed commit); without a tracked origin: HEAD
+    $o = @(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main' 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $o.Count -ge 1 -and $o[0]) { return $o[0] }
+    @(& git -C $Repo rev-parse HEAD)[0]
+}function Write-MfEvidence([string]$Repo, [int]$Fail = 0, [switch]$Stale, [scriptblock]$Mutate = $null) {
     $h = Get-MfContentHashViaChecker -Root $Repo -CheckerPath $checker
     $end = if ($Stale) { Get-MfSha256Text "a different tree" } else { $h }
     $start = if ($Stale) { $end } else { $h }   # -Stale: a well-formed record of ANOTHER tree (start == end, both different from this tree)
-    $e = New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode $(if ($Fail) { 1 } else { 0 }) -Pass 17 -Fail $Fail -Blocked 0 -NotRun 0 -Na 2 -HashStart $start -HashEnd $end -CommitDelta 1 -Head 'scratch'
+    $e = New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode $(if ($Fail) { 1 } else { 0 }) -Pass 19 -Fail $Fail -Blocked 0 -NotRun 0 -Na 2 -HashStart $start -HashEnd $end -CommitDelta 1 -Head (Get-MfEvidenceBaseHead $Repo) -Checks (New-MfPassingChecks)
     if ($Mutate) { & $Mutate $e }
     Save-MfEvidenceRecord -Record $e -Path (Join-Path $Repo 'perf-results/last-quality-full-strict.json')
 }
@@ -45,9 +50,17 @@ function Write-MfApproval([string]$Repo, [string]$Scope) {
     ([pscustomobject]@{ scope = $Scope; scope_hash = $sc.scope_hash; approved = (Get-Date).ToString('o'); phrase = "PUBLIKUJ $Scope $($sc.scope_hash.Substring(0, 12))" } | ConvertTo-Json) |
         Set-Content -LiteralPath (Join-Path $Repo "perf-results/publication/$Scope.approval.json") -Encoding utf8
 }
-function Invoke-MfChecker([string[]]$Arguments) { & pwsh -NoProfile -File $checker @Arguments *> $null; $LASTEXITCODE }
-function Add-MfPubCase([string]$Id, [string]$Name, [int]$Expected, [int]$Actual) {
+function Invoke-MfChecker([string[]]$Arguments) { $script:LastOut = (& pwsh -NoProfile -File $checker @Arguments 2>&1 | Out-String); $LASTEXITCODE }
+function Add-MfPubCase([string]$Id, [string]$Name, [int]$Expected, [int]$Actual, [string]$Expect = '') {
     $ok = $Expected -eq $Actual
+    if ($Expect -and $ok -and $Expected -eq 1) {
+        # a rejection counts only when the INTENDED check is among the failed ones, and the evidence check (P14) did not fail unless it is the intended one (review R-02:
+        # no PASS because a broken fixture failed another check first)
+        $failed = @($script:LastOut -split "`r?`n" | ForEach-Object { if ($_ -match '^\[(P\d+)\b[^\]]*\] FAIL') { $Matches[1] } })
+        $intended = @($failed | Where-Object { $_ -match "^($Expect)$" })
+        $strayP14 = ($failed -contains 'P14') -and ($Expect -notmatch 'P14')
+        if ($intended.Count -eq 0 -or $strayP14) { $ok = $false; Write-Host "    rejected for another reason: failed checks [$($failed -join ',')], intended [$Expect]" }
+    }
     $results.Add([pscustomobject]@{ id = $Id; ok = $ok })
     Write-Host ("[{0}] {1} {2} -> exit {3} (expected {4})" -f $Id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $Name, $Actual, $Expected)
 }
@@ -94,52 +107,39 @@ try {
     Add-MfPubCase 'PUB-03' 'Prepare of an existing scope id is refused (scopes are immutable)' 2 (Invoke-MfChecker @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt', '-Root', $r))
 
     $r = New-MfScratchRepo 'b'; Set-MfScopeReady $r; Remove-Item -LiteralPath (Join-Path $r 'perf-results/publication/s1.approval.json')
-    Add-MfPubCase 'PUB-04' 'missing owner approval -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-04' 'missing owner approval -> FAIL' 1 (Invoke-MfCheckPre $r) 'P15'
     $r = New-MfScratchRepo 'c'; Set-MfScopeReady $r; Set-Content -LiteralPath (Join-Path $r 'feature.txt') -Value 'changed after approval'
-    Add-MfPubCase 'PUB-05' 'content changed after the approval/scope was recorded -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-05' 'content changed after the approval/scope was recorded -> FAIL' 1 (Invoke-MfCheckPre $r) 'P03|P14|P05'
     $r = New-MfScratchRepo 'd'; Set-MfScopeReady $r; Write-MfEvidence $r -Stale
-    Add-MfPubCase 'PUB-06' 'Strict evidence from a DIFFERENT tree -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-06' 'Strict evidence from a DIFFERENT tree -> FAIL' 1 (Invoke-MfCheckPre $r) 'P14'
     $r = New-MfScratchRepo 'e'; Set-MfScopeReady $r; Write-MfEvidence $r -Fail 1
-    Add-MfPubCase 'PUB-07' 'Strict gate with a FAIL -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-07' 'Strict gate with a FAIL -> FAIL' 1 (Invoke-MfCheckPre $r) 'P14'
     $r = New-MfScratchRepo 'f'; Set-Content -LiteralPath (Join-Path $r 'feature.txt') -Value 'ok'; New-Item -ItemType Directory -Path (Join-Path $r 'tools') | Out-Null
     Set-Content -LiteralPath (Join-Path $r 'tools/x.dll') -Value 'binary'
     [void](Invoke-MfChecker @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt,tools', '-Root', $r)); Write-MfEvidence $r; Write-MfApproval $r 's1'
-    Add-MfPubCase 'PUB-08' 'forbidden content (tools/*.dll) in the scope -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-08' 'forbidden content (tools/*.dll) in the scope -> FAIL' 1 (Invoke-MfCheckPre $r) 'P10'
     $r = New-MfScratchRepo 'g'; Set-MfScopeReady $r ('see ' + 'C:' + '\Users\' + 'someone\Videos')
-    Add-MfPubCase 'PUB-09' 'private profile path in an added file -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-09' 'private profile path in an added file -> FAIL' 1 (Invoke-MfCheckPre $r) 'P11'
     $r = New-MfScratchRepo 'h'; Set-MfScopeReady $r; Invoke-MfGitHere $r @('remote', 'set-url', 'origin', 'https://github.com/other/Repo.git')
-    Add-MfPubCase 'PUB-10' 'unauthorized remote -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-10' 'unauthorized remote -> FAIL' 1 (Invoke-MfCheckPre $r) 'P01'
     $r = New-MfScratchRepo 'i'; Set-MfScopeReady $r; Set-Content -LiteralPath (Join-Path $r 'other.txt') -Value 'x'; Invoke-MfGitHere $r @('add', '--', 'other.txt')
-    Add-MfPubCase 'PUB-11' 'a file outside the scope is staged -> FAIL' 1 (Invoke-MfCheckPre $r)
-
+    Add-MfPubCase 'PUB-11' 'a file outside the scope is staged -> FAIL' 1 (Invoke-MfCheckPre $r) 'P05|P04|P14'
     # PrePush
     $r = New-MfScratchRepo 'j'; Set-MfScopeReady $r; Save-MfCommit $r 'feat: add feature' @('feature.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
     Add-MfPubCase 'PUB-12' 'PrePush: one commit with exactly the scope, owner identity, clean message -> PASS' 0 (Invoke-MfCheckPush $r)
 
     $r = New-MfScratchRepo 'k'; Set-MfScopeReady $r; Save-MfCommit $r "feat: add feature`n`nCo-Authored-By: Claude <noreply@anthropic.com>" @('feature.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
-    Add-MfPubCase 'PUB-13' 'PrePush: attribution trailer in the message -> FAIL' 1 (Invoke-MfCheckPush $r)
-
+    Add-MfPubCase 'PUB-13' 'PrePush: attribution trailer in the message -> FAIL' 1 (Invoke-MfCheckPush $r) 'P07|P09'
     $r = New-MfScratchRepo 'l'; Set-MfScopeReady $r; Invoke-MfGitHere $r @('config', 'user.name', 'Someone Else'); Save-MfCommit $r 'feat: add feature' @('feature.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
-    Add-MfPubCase 'PUB-14' 'PrePush: wrong author/committer -> FAIL' 1 (Invoke-MfCheckPush $r)
-
+    Add-MfPubCase 'PUB-14' 'PrePush: wrong author/committer -> FAIL' 1 (Invoke-MfCheckPush $r) 'P06'
     $r = New-MfScratchRepo 'm'; Set-MfScopeReady $r; Set-Content -LiteralPath (Join-Path $r 'extra.txt') -Value 'x'; Save-MfCommit $r 'feat: add feature' @('feature.txt', 'extra.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
-    Add-MfPubCase 'PUB-15' 'PrePush: the commit touches a file outside the approved scope -> FAIL' 1 (Invoke-MfCheckPush $r)
-
+    Add-MfPubCase 'PUB-15' 'PrePush: the commit touches a file outside the approved scope -> FAIL' 1 (Invoke-MfCheckPush $r) 'P04|P05'
     $r = New-MfScratchRepo 'n'; Set-MfScopeReady $r; Save-MfCommit $r 'feat: add feature' @('feature.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
     Invoke-MfGitHere $r @('update-ref', 'refs/remotes/origin/main', (& git -C $r commit-tree 'HEAD^{tree}' -m 'unrelated history'))
-    Add-MfPubCase 'PUB-16' 'PrePush: origin/main is not an ancestor of HEAD (rewritten history) -> FAIL' 1 (Invoke-MfCheckPush $r)
-
+    Add-MfPubCase 'PUB-16' 'PrePush: origin/main is not an ancestor of HEAD (rewritten history) -> FAIL' 1 (Invoke-MfCheckPush $r) 'P03'
     $r = New-MfScratchRepo 'o'; Set-MfScopeReady $r; Save-MfCommit $r 'feat: add feature' @('feature.txt'); Write-MfEvidence $r; Write-MfApproval $r 's1'
     Set-Content -LiteralPath (Join-Path $r 'later.txt') -Value 'changed after the gate ran'
-    Add-MfPubCase 'PUB-17' 'PrePush: the tree changed after the Strict gate ran -> FAIL' 1 (Invoke-MfCheckPush $r)
-
+    Add-MfPubCase 'PUB-17' 'PrePush: the tree changed after the Strict gate ran -> FAIL' 1 (Invoke-MfCheckPush $r) 'P14|P05'
     # ---- delegated authorization (D-109, L-134): positive and negative controls ----
     $m = New-MfMessageFile 'good' $goodMessage
     $r = New-MfScratchRepo 'p'; Set-MfScopePlain $r
@@ -296,19 +296,37 @@ try {
     $rejected = $false; try { $null = ConvertTo-MfSingleHash -Output @($x.Out.Trim()) -ExitCode $x.Code } catch { $rejected = $true }
     Add-MfPubCase 'PUB-53' 'PUB-HASH-NEG: ContentHash with an explicit -Root outside the test environment is refused (exit 2) and its output is NOT accepted as a hash' 2 $(if ($rejected) { $x.Code } else { 0 })
 
+    # PUB-54 (rewritten, review R-03): EVERY test-only override is tried ONE BY ONE, under every wrong MF_PUB_TEST value, against a PREPARED scope in a scratch repository (so
+    # a missing scope can not be the reason for exit 2); the guard must answer exit 2 AND say "REFUSED:" AND name exactly the override that was used.
     $modes = @(@('(unset)', ''), @('0', '0'), @('true', 'true'), @('yes', 'yes'))
-    $allRefused = $true
+    $ovr = @(@('Root', @('-Action', 'ContentHash', '-Root', $pr)),
+        @('EvidencePath', @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-EvidencePath', (Join-Path $pr 'x.json'))),
+        @('SkipGateRuns', @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-SkipGateRuns')),
+        @('RemoteHead', @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-RemoteHead', ('a' * 40))),
+        @('OwnerName', @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-OwnerName', 'someone-else')),
+        @('AuthorizedRemote', @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-AuthorizedRemote', 'https://example.invalid/x.git')))
+    $pr54 = New-MfProdScratch 'prod54'
+    Set-Content -LiteralPath (Join-Path $pr54 'feature.txt') -Value 'feature'
+    $prep54 = & pwsh -NoProfile -File (Join-Path $pr54 'scripts/check-publication.ps1') -Action Prepare -Scope s1 -Include feature.txt 2>&1 | Out-String
+    $scopeOk54 = Test-Path -LiteralPath (Join-Path $pr54 'perf-results/publication/s1.scope.json')
+    $problems54 = New-Object System.Collections.Generic.List[string]
+    if (-not $scopeOk54) { $problems54.Add("the scope of the scratch repository was not prepared: $prep54") }
     foreach ($m in $modes) {
         $old = $env:MF_PUB_TEST; if ($m[1] -eq '') { Remove-Item Env:MF_PUB_TEST -ErrorAction SilentlyContinue } else { $env:MF_PUB_TEST = $m[1] }
         try {
-            foreach ($ov in @(@('-Action', 'ContentHash', '-Root', $pr), @('-Action', 'Check', '-Scope', 's1', '-EvidencePath', (Join-Path $pr 'x.json')), @('-Action', 'Check', '-Scope', 's1', '-SkipGateRuns'), @('-Action', 'Check', '-Scope', 's1', '-RemoteHead', ('a' * 40)), @('-Action', 'Check', '-Scope', 's1', '-OwnerName', 'Someone'), @('-Action', 'Check', '-Scope', 's1', '-AuthorizedRemote', 'https://example.invalid/x.git'))) {
-                & pwsh -NoProfile -File $checker @ov *> $null
-                if ($LASTEXITCODE -ne 2) { $allRefused = $false; Write-Host "    override accepted with MF_PUB_TEST='$($m[1])': $($ov -join ' ')" }
+            foreach ($o in $ovr) {
+                $argv = @($o[1]) | ForEach-Object { if ($_ -eq $pr) { $pr54 } else { $_ } }
+                $text = (& pwsh -NoProfile -File (Join-Path $pr54 'scripts/check-publication.ps1') @argv 2>&1 | Out-String); $code = $LASTEXITCODE
+                if ($code -ne 2 -or $text -notmatch "REFUSED: -[A-Za-z, -]*\b$($o[0])\b") { $problems54.Add("MF_PUB_TEST='$($m[1])' -$($o[0]): exit $code, text [$($text.Trim().Substring(0, [Math]::Min(120, $text.Trim().Length)))]") }
             }
         } finally { $env:MF_PUB_TEST = $old }
     }
-    Add-MfPubCase 'PUB-54' 'test-only overrides (-Root, -EvidencePath, -SkipGateRuns, -RemoteHead, -OwnerName, -AuthorizedRemote) are refused unless MF_PUB_TEST is exactly 1' 0 $(if ($allRefused) { 0 } else { 1 })
-
+    # control: the very same override IS accepted when MF_PUB_TEST is exactly 1 (so the refusals above are the guard, not a broken command line)
+    $old = $env:MF_PUB_TEST; $env:MF_PUB_TEST = '1'
+    try { $ctl = (& pwsh -NoProfile -File (Join-Path $pr54 'scripts/check-publication.ps1') -Action Check -Scope s1 -Phase PreCommit -SkipGateRuns -RemoteHead ('a' * 40) 2>&1 | Out-String) } finally { $env:MF_PUB_TEST = $old }
+    if ($ctl -match 'REFUSED:') { $problems54.Add('control: MF_PUB_TEST=1 was refused as well') }
+    foreach ($pb in $problems54) { Write-Host "    $pb" }
+    Add-MfPubCase 'PUB-54' 'every test-only override (-Root, -EvidencePath, -SkipGateRuns, -RemoteHead, -OwnerName, -AuthorizedRemote), one by one, is refused with REFUSED: naming it, unless MF_PUB_TEST is exactly 1 (prepared scope: the refusal is the guard)' 0 $(if ($problems54.Count -eq 0) { 0 } else { 1 })
     # tree changes DURING the real gate: the stub of Q-20 (scratch fixture) modifies the tree while quality.ps1 is running
     $pr2 = New-MfProdScratch 'prod2'
     Set-Content -LiteralPath (Join-Path $pr2 'scripts/check-no-workflows.ps1') -Value "param([string]`$Root = '')`nAdd-Content -LiteralPath (Join-Path (Split-Path -Parent `$PSScriptRoot) 'drift.txt') -Value 'changed while the gate runs'`nexit 0"
@@ -344,7 +362,7 @@ try {
     $head4 = @(& git -C $pr4 rev-parse 'refs/remotes/origin/main')[0]
     $prep = Invoke-MfChecker4 @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt')
     $h4 = Get-MfContentHashViaChecker -Root $pr4 -CheckerPath $checker4
-    Save-MfEvidenceRecord -Path (Join-Path $pr4 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 18 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h4 -HashEnd $h4 -CommitDelta 1 -Head $head4)
+    Save-MfEvidenceRecord -Path (Join-Path $pr4 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 19 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h4 -HashEnd $h4 -CommitDelta 1 -Head $head4 -Checks (New-MfPassingChecks))
     $m4 = New-MfMessageFile 'p4' $goodMessage
     $a4 = Invoke-MfChecker4 @('-Action', 'Authorize', '-Scope', 's1', '-SkipGateRuns', '-RemoteHead', $head4, '-DelegationDecision', 'D-109', '-CoordinatorAcceptance', 'Task 024 plan, section L (coordinator)', '-CommitMessageFile', $m4)
     $c4 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-SkipGateRuns', '-RemoteHead', $head4, '-CommitMessageFile', $m4)
@@ -361,13 +379,111 @@ try {
     $head5 = @(& git -C $pr5 rev-parse 'refs/remotes/origin/main')[0]
     [void](Invoke-MfChecker4 @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt'))
     $h5 = Get-MfContentHashViaChecker -Root $pr5 -CheckerPath $checker4
-    Save-MfEvidenceRecord -Path (Join-Path $pr5 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 18 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h5 -HashEnd $h5 -CommitDelta 1 -Head $head5)
+    Save-MfEvidenceRecord -Path (Join-Path $pr5 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 19 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h5 -HashEnd $h5 -CommitDelta 1 -Head $head5 -Checks (New-MfPassingChecks))
     $a5 = Invoke-MfChecker4 @('-Action', 'Authorize', '-Scope', 's1', '-SkipGateRuns', '-RemoteHead', $head5, '-DelegationDecision', 'D-109', '-CoordinatorAcceptance', 'Task 024 plan, section L (coordinator)', '-CommitMessageFile', $m4)
     Set-Content -LiteralPath (Join-Path $pr5 'feature.txt') -Value 'tampered variant'; Invoke-MfGitHere $pr5 @('add', '--', 'feature.txt')
     Set-Content -LiteralPath (Join-Path $pr5 'feature.txt') -Value 'feature'; Invoke-MfGitHere $pr5 @('commit', '-q', '-m', $goodMessage)
     $p5 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PrePush', '-SkipGateRuns', '-RemoteHead', $head5)
     $bad5 = @($p5.Out -split "`r?`n" | Where-Object { $_ -match '^\[(P05|P14|P15)\b[^\]]*\] FAIL' })
     Add-MfPubCase 'PUB-59' 'PUB-BIND-R: authorized scope and message match, but the committed content differs from the authorized tree -> PrePush FAIL (P05, P14 and P15 all reject)' 1 $(if ($a5.Code -eq 0 -and $p5.Code -eq 1 -and $bad5.Count -eq 3) { 1 } else { Write-Host "    authorize $($a5.Code) prepush $($p5.Code) failed: $($bad5 -join ' / ')"; 99 })
+
+    # Task 024 closure: PrePush must hash the committed scope in ORDINAL order exactly like Prepare (culture-aware sorting put 'docs/adr/...' before 'docs/HANDOFF.md'
+    # and made P05 fail for a correct commit). Three paths whose ordinal and culture orders differ; the full path Authorize -> PreCommit -> commit -> PrePush must pass.
+    $pr6 = New-MfProdScratch 'prod6'
+    $checker4 = Join-Path $pr6 'scripts/check-publication.ps1'
+    New-Item -ItemType Directory -Path (Join-Path $pr6 'docs/adr') -Force | Out-Null
+    $f6 = @('docs/HANDOFF.md', 'docs/KNOWN_ISSUES.md', 'docs/adr/0001-x.md')
+    foreach ($x6 in $f6) { Set-Content -LiteralPath (Join-Path $pr6 $x6) -Value "content of $x6" }
+    $head6 = @(& git -C $pr6 rev-parse 'refs/remotes/origin/main')[0]
+    $prep6 = Invoke-MfChecker4 @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'docs')
+    $h6 = Get-MfContentHashViaChecker -Root $pr6 -CheckerPath $checker4
+    Save-MfEvidenceRecord -Path (Join-Path $pr6 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 19 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h6 -HashEnd $h6 -CommitDelta 1 -Head $head6 -Checks (New-MfPassingChecks))
+    $m6 = New-MfMessageFile 'p6' $goodMessage
+    $a6 = Invoke-MfChecker4 @('-Action', 'Authorize', '-Scope', 's1', '-SkipGateRuns', '-RemoteHead', $head6, '-DelegationDecision', 'D-109', '-CoordinatorAcceptance', 'Task 024 closure (coordinator)', '-CommitMessageFile', $m6)
+    $c6 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-SkipGateRuns', '-RemoteHead', $head6, '-CommitMessageFile', $m6)
+    Save-MfCommit $pr6 $goodMessage $f6
+    $p6 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PrePush', '-SkipGateRuns', '-RemoteHead', $head6)
+    Add-MfPubCase 'PUB-82' 'PUB-HASH-R (publication fix): a scope whose ordinal and culture sort orders differ (docs/HANDOFF.md, docs/KNOWN_ISSUES.md, docs/adr/...) passes Authorize -> PreCommit -> PrePush (P05 hashes in ordinal order)' 0 $(if ($prep6.Code -eq 0 -and $a6.Code -eq 0 -and $c6.Code -eq 0 -and $p6.Code -eq 0) { 0 } else { Write-Host "    prepare $($prep6.Code) authorize $($a6.Code) precommit $($c6.Code) prepush $($p6.Code)"; Write-Host ($p6.Out -split "`r?`n" | Where-Object { $_ -match 'FAIL' } | Out-String); 1 })
+
+    # ============================================================================================================================================
+    # Task 024 remediation (review R-01, R-03, R-04, R-05, R-06): every case names the REASON it expects (a rejection for another reason is a FAIL of the test).
+    # ============================================================================================================================================
+    $rs = New-MfScratchRepo 'rem1'; Set-MfScopeReady $rs
+    $evFile = Join-Path $rs 'perf-results/last-quality-full-strict.json'
+    $validText = [IO.File]::ReadAllText($evFile)
+    function Set-MfEvidenceText([string]$Text) { [IO.File]::WriteAllText($evFile, $Text, [Text.UTF8Encoding]::new($false)) }
+    foreach ($case in @(
+            @('PUB-60', 'JSON null', 'null', 'holds JSON null'),
+            @('PUB-61', 'an empty file', '', 'file is empty'),
+            @('PUB-62', 'only white space', "  `r`n ", 'file is empty'),
+            @('PUB-63', 'an empty JSON array', '[]', 'not one record object'),
+            @('PUB-64', 'a VALID record wrapped in a one-element array', "[$validText]", 'not one record object'),
+            @('PUB-65', 'a JSON string', '"full strict"', 'not one record object'),
+            @('PUB-66', 'a JSON number', '0', 'not one record object'),
+            @('PUB-67', 'a JSON boolean', 'true', 'not one record object'),
+            @('PUB-68', 'an empty JSON object', '{}', "missing field 'schema'"))) {
+        Set-MfEvidenceText $case[2]
+        Add-MfPubCase $case[0] "PUB-HASH-NEG (R-01): evidence file = $($case[1]) -> P14 FAIL with its OWN reason ($($case[3])), not an incidental exception" 1 (Test-MfP14Rejects $rs $case[3])
+    }
+    Set-MfEvidenceText $validText
+    Add-MfPubCase 'PUB-69' 'control: the untouched valid record is accepted again (PUB-60..68 were not caused by a broken helper)' 0 (Invoke-MfCheckPre $rs)
+
+    # a run made on top of ANOTHER commit than the one the scope starts from (another generation of the code)
+    Write-MfEvidence $rs -Mutate { param($e) $e.head = ('a' * 40) }
+    Add-MfPubCase 'PUB-70' 'PUB-BIND-R (R-06): the evidence was produced on top of a different commit -> P14 FAIL (another generation of the code)' 1 (Test-MfP14Rejects $rs 'another generation of the code')
+    Write-MfEvidence $rs -Mutate { param($e) $e.head = 'scratch' }
+    Add-MfPubCase 'PUB-71' 'PUB-HASH-NEG (R-06): the head field is not a commit id -> P14 FAIL' 1 (Test-MfP14Rejects $rs 'not a git commit id')
+    Write-MfEvidence $rs -Mutate { param($e) $e.checks = @($e.checks | Where-Object { $_.id -ne 'Q-22' }) ; $e.pass = 18 }
+    Add-MfPubCase 'PUB-72' 'PUB-BIND-R (R-06): the Q-22 row is missing from the evidence (rows, not only totals, are checked) -> P14 FAIL' 1 (Test-MfP14Rejects $rs 'required check Q-22 is missing')
+    Write-MfEvidence $rs -Mutate { param($e) $c = @($e.checks); $c[3] = [ordered]@{ id = 'Q-03'; status = 'N/A' }; $e.checks = $c; $e.pass = 18; $e.na = 3 }
+    Add-MfPubCase 'PUB-73' 'PUB-BIND-R (R-06): a required check is N/A instead of PASS (the totals are consistent) -> P14 FAIL' 1 (Test-MfP14Rejects $rs 'required check Q-03 is N/A, not PASS')
+    Write-MfEvidence $rs -Mutate { param($e) $e.integrity = 'the tree CHANGED while the gate was running' }
+    Add-MfPubCase 'PUB-74' 'PUB-BIND-R (R-06): integrity is not ok although exit_code is 0 -> P14 FAIL' 1 (Test-MfP14Rejects $rs "integrity is '")
+    # PrePush: the evidence must start from the PARENT of the commit that is pushed
+    $rp = New-MfScratchRepo 'rem2'; Set-MfScopeReady $rp
+    Write-MfEvidence $rp -Mutate { param($e) $e.head = ('b' * 40) }
+    Save-MfCommit $rp 'feat: add feature' @('feature.txt')
+    Add-MfPubCase 'PUB-75' 'PUB-BIND-R (R-06): PrePush, the evidence started from a commit that is not the parent of the pushed commit -> P14 FAIL' 1 (Test-MfP14Rejects $rp 'another generation of the code' 'PrePush')
+
+    # R-04: the hash validator is exact (a trailing line feed is not a hash)
+    $h0 = Get-MfSha256Text 'lf'
+    $lfAccepted = $true; try { $null = ConvertTo-MfSingleHash -Output @("$h0`n") -ExitCode 0 } catch { $lfAccepted = $false }
+    Add-MfPubCase 'PUB-76' 'PUB-HASH-NEG (R-04): 64 hex characters followed by a line feed are NOT a hash' 0 $(if (-not $lfAccepted -and -not (Test-MfSha256Hex "$h0`n") -and (Test-MfSha256Hex $h0)) { 0 } else { 1 })
+
+    # R-05: the hash of a tree with non-ASCII file names does not depend on the console code page or the culture
+    $ra = New-MfScratchRepo 'rem3'
+    Set-Content -LiteralPath (Join-Path $ra ('nowy ' + [char]0x017C + [char]0x00F3 + [char]0x0142 + [char]0x0107 + '.txt')) -Value 'x'
+    Set-Content -LiteralPath (Join-Path $ra 'B_file.txt') -Value 'x'; Set-Content -LiteralPath (Join-Path $ra 'a-file.txt') -Value 'x'
+    function Get-MfHashUnder([string]$Cp, [string]$Culture) {
+        $cmd = "chcp $Cp >nul & pwsh -NoProfile -Command `"[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('$Culture'); & '$checker' -Action ContentHash -Root '$ra'`""
+        $o = (& cmd /c $cmd 2>&1 | Out-String).Trim(); $o
+    }
+    $hUtf = Get-MfHashUnder '65001' 'en-US'; $h852 = Get-MfHashUnder '852' 'pl-PL'; $h437 = Get-MfHashUnder '437' 'de-DE'
+    Add-MfPubCase 'PUB-77' 'PUB-HASH-R (R-05): the tree hash with non-ASCII and mixed-case names is identical under code pages 65001/852/437 and cultures en-US/pl-PL/de-DE' 0 $(if ((Test-MfSha256Hex $hUtf) -and $hUtf -ceq $h852 -and $hUtf -ceq $h437) { 0 } else { Write-Host "    $hUtf / $h852 / $h437"; 1 })
+    Invoke-MfGitHere $ra @('add', '-A'); Invoke-MfGitHere $ra @('commit', '-q', '-m', 'non-ascii names')
+    $wt = (& pwsh -NoProfile -File $checker -Action ContentHash -Root $ra | Out-String).Trim(); $cm = (& pwsh -NoProfile -File $checker -Action CommitHash -Root $ra | Out-String).Trim()
+    Add-MfPubCase 'PUB-78' 'PUB-HASH-R (R-05): after the commit the working-tree hash equals the commit-tree hash for non-ASCII names' 0 $(if ((Test-MfSha256Hex $wt) -and $wt -ceq $cm) { 0 } else { Write-Host "    $wt / $cm"; 1 })
+
+    # R-06: two index entries that differ only by case make the hash ambiguous: refused (never merged into one line)
+    $rc = New-MfScratchRepo 'rem4'
+    $blob = (@('x') | & git -C $rc hash-object -w --stdin)
+    Invoke-MfGitHere $rc @('update-index', '--add', '--cacheinfo', "100644,$blob,Case.txt"); Invoke-MfGitHere $rc @('update-index', '--add', '--cacheinfo', "100644,$blob,case.txt")
+    Invoke-MfGitHere $rc @('commit', '-q', '-m', 'two paths that differ only by case')
+    $cc = (& pwsh -NoProfile -File $checker -Action CommitHash -Root $rc 2>&1 | Out-String); $ccCode = $LASTEXITCODE
+    Add-MfPubCase 'PUB-79' 'PUB-HASH-NEG (R-06): paths that differ only by case -> no hash is produced (exit != 0, reason stated)' 0 $(if ($ccCode -ne 0 -and $cc -match 'differ only by case' -and -not (Test-MfSha256Hex $cc.Trim())) { 0 } else { Write-Host "    exit $ccCode text [$cc]"; 1 })
+
+    # L-180 d: a NON-ASCII file name in the scope must be hashed by its real name; a change of its content after the approval must be detected by the scope hash (it used to be
+    # hashed as DELETED on both sides, i.e. blind)
+    $rn = New-MfScratchRepo 'rem5'
+    $nonAscii = ([string][char]0x017C) + [char]0x00F3 + [char]0x0142 + [char]0x0107 + '.txt'
+    Set-Content -LiteralPath (Join-Path $rn $nonAscii) -Value 'first'
+    [void](Invoke-MfChecker @('-Action', 'Prepare', '-Scope', 's1', '-Include', $nonAscii, '-Root', $rn))
+    Write-MfEvidence $rn; Write-MfApproval $rn 's1'
+    $recN = Get-Content -LiteralPath (Join-Path $rn 'perf-results/publication/s1.scope.json') -Raw | ConvertFrom-Json
+    Set-Content -LiteralPath (Join-Path $rn $nonAscii) -Value 'second, changed after the approval'
+    Write-MfEvidence $rn
+    Add-MfPubCase 'PUB-80' 'SCOPE-NONASCII (L-180 d): a non-ASCII file in the scope is recorded by its real name and a content change after the approval is detected by the scope hash (P03/P05) -> FAIL' 1 (Invoke-MfCheckPre $rn) 'P03|P05'
+    Add-MfPubCase 'PUB-81' 'SCOPE-NONASCII: the recorded scope lists the real name (no escaped "\nnn" form)' 0 $(if (@($recN.files) -ccontains $nonAscii -and (@($recN.files) -join '|') -notmatch '\\\d{3}') { 0 } else { Write-Host "    files: $(@($recN.files) -join ' | ')"; 1 })
 }
 finally {
     $full = (Resolve-Path -LiteralPath $work).Path
