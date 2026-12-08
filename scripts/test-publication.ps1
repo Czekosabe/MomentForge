@@ -28,13 +28,18 @@ function New-MfScratchRepo([string]$Name) {
     Invoke-MfGitHere $r @('update-ref', 'refs/remotes/origin/main', 'HEAD')
     $r
 }
-function Write-MfEvidence([string]$Repo, [int]$Fail = 0, [switch]$Stale) {
-    $h = & pwsh -NoProfile -File $checker -Action ContentHash -Root $Repo
-    $end = if ($Stale) { 'DIFFERENT' } else { $h }
-    New-Item -ItemType Directory -Path (Join-Path $Repo 'perf-results') -Force | Out-Null
-    ([pscustomobject]@{ mode = 'full'; strict = $true; exit_code = $(if ($Fail) { 1 } else { 0 }); pass = 17; fail = $Fail; blocked = 0; not_run = 0; content_hash_start = $h; content_hash_end = $end } | ConvertTo-Json) |
-        Set-Content -LiteralPath (Join-Path $Repo 'perf-results/last-quality-full-strict.json') -Encoding utf8
+. (Join-Path $PSScriptRoot 'mf-evidence.ps1')   # the SAME validator and record writer that quality.ps1 and check-publication.ps1 use (Task 024, L-168)
+# Evidence for a scratch repository: the record is built by the production writer; the hash comes from the production mechanism
+# (Get-MfContentHashViaChecker: exit code + exactly one 64-hex line). $Mutate may change the record to build a defective one.
+function Write-MfEvidence([string]$Repo, [int]$Fail = 0, [switch]$Stale, [scriptblock]$Mutate = $null) {
+    $h = Get-MfContentHashViaChecker -Root $Repo -CheckerPath $checker
+    $end = if ($Stale) { Get-MfSha256Text "a different tree" } else { $h }
+    $start = if ($Stale) { $end } else { $h }   # -Stale: a well-formed record of ANOTHER tree (start == end, both different from this tree)
+    $e = New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode $(if ($Fail) { 1 } else { 0 }) -Pass 17 -Fail $Fail -Blocked 0 -NotRun 0 -Na 2 -HashStart $start -HashEnd $end -CommitDelta 1 -Head 'scratch'
+    if ($Mutate) { & $Mutate $e }
+    Save-MfEvidenceRecord -Record $e -Path (Join-Path $Repo 'perf-results/last-quality-full-strict.json')
 }
+function Get-MfSha256Text([string]$Text) { $s = [Security.Cryptography.SHA256]::Create(); try { -join ($s.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString('X2') }) } finally { $s.Dispose() } }
 function Write-MfApproval([string]$Repo, [string]$Scope) {
     $sc = Get-Content -LiteralPath (Join-Path $Repo "perf-results/publication/$Scope.scope.json") -Raw | ConvertFrom-Json
     ([pscustomobject]@{ scope = $Scope; scope_hash = $sc.scope_hash; approved = (Get-Date).ToString('o'); phrase = "PUBLIKUJ $Scope $($sc.scope_hash.Substring(0, 12))" } | ConvertTo-Json) |
@@ -199,6 +204,170 @@ try {
 
     $r = New-MfScratchRepo 'ag'; Set-MfScopePlain $r; $mCrlf = New-MfMessageFile 'crlf' ("feat: crlf message   `r`n`r`n`r`nbody line  `r`n"); [void](Invoke-MfAuthorize $r $mCrlf); Save-MfCommit $r ("feat: crlf message`n`nbody line") @('feature.txt'); Write-MfEvidence $r
     Add-MfPubCase 'PUB-38' 'PrePush: the message differs only by what git normalises (CRLF, trailing blanks, repeated blank lines) -> PASS' 0 (Invoke-MfCheckPush $r)
+
+    # ============================================================================================================================================
+    # Task 024 (L-168): the binding of the Strict evidence to the tree. Group 1 - P14 must reject every defective record FOR THE RIGHT REASON.
+    # ============================================================================================================================================
+    function Invoke-MfCaptureChecker([string[]]$Arguments) { $o = (& pwsh -NoProfile -File $checker @Arguments 2>&1 | Out-String); @{ Code = $LASTEXITCODE; Out = $o } }
+    function Test-MfP14Rejects([string]$Repo, [string]$Reason, [string]$Phase = 'PreCommit') {
+        # exit 1 AND the P14 line is the failed one AND it names the expected reason (a rejection for another reason does not count)
+        $a = @('-Action', 'Check', '-Scope', 's1', '-Phase', $Phase, '-Root', $Repo, '-SkipGateRuns', '-RemoteHead', (Get-MfTrackedHead $Repo))
+        $x = Invoke-MfCaptureChecker $a
+        $p14 = @($x.Out -split "`r?`n" | Where-Object { $_ -match '^\[P14\b[^\]]*\] FAIL' })
+        if ($x.Code -eq 1 -and $p14.Count -eq 1 -and $p14[0] -match $Reason) { 1 } else { Write-Host "    (exit $($x.Code); P14 line: $($p14 -join ' / '))"; 99 }
+    }
+    $refused = 'REFUSED: -Root are test-only overrides (scratch repositories); the real check needs live values'
+
+    $r = New-MfScratchRepo 'p14a'; Set-MfScopeReady $r
+    Add-MfPubCase 'PUB-39' 'P14 control: a well-formed full evidence on the same tree is accepted (the rejections below are not a broken helper)' 0 (Invoke-MfCheckPre $r)
+
+    $r = New-MfScratchRepo 'p14b'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.content_hash_start = $refused; $e.content_hash_end = $refused }
+    Add-MfPubCase 'PUB-40' 'PUB-HASH-NEG: both hash fields hold the SAME REFUSED sentence (exactly the L-168 defect) -> P14 FAIL' 1 (Test-MfP14Rejects $r 'not a 64-character SHA-256')
+
+    $r = New-MfScratchRepo 'p14c'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.Remove('content_hash_start'); $e.Remove('content_hash_end') }
+    Add-MfPubCase 'PUB-41' 'PUB-HASH-NEG: no hash fields at all -> P14 FAIL' 1 (Test-MfP14Rejects $r "missing field 'content_hash_start'")
+
+    $r = New-MfScratchRepo 'p14d'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.content_hash_start = $e.content_hash_start.ToLower(); $e.content_hash_end = $e.content_hash_end.Substring(0, 63) }
+    Add-MfPubCase 'PUB-42' 'PUB-HASH-NEG: malformed hashes (lower case, 63 characters) -> P14 FAIL' 1 (Test-MfP14Rejects $r 'not a 64-character SHA-256')
+
+    $r = New-MfScratchRepo 'p14e'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.Remove('fail') }
+    Add-MfPubCase 'PUB-43' 'PUB-HASH-NEG: a mandatory numeric field is missing (it must NOT be read as 0) -> P14 FAIL' 1 (Test-MfP14Rejects $r "missing field 'fail'")
+
+    $r = New-MfScratchRepo 'p14f'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.blocked = '0'; $e.strict = 'true' }
+    Add-MfPubCase 'PUB-44' 'PUB-HASH-NEG: wrong field types (numeric and boolean written as strings) -> P14 FAIL' 1 (Test-MfP14Rejects $r 'is not an integer|is not a boolean')
+
+    $r = New-MfScratchRepo 'p14g'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.only = @('Q-20') }
+    Add-MfPubCase 'PUB-45' 'PUB-BIND-R: partial run (-Only) is not full evidence -> P14 FAIL' 1 (Test-MfP14Rejects $r 'restricted with -Only')
+
+    $r = New-MfScratchRepo 'p14h'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.Remove('schema'); $e.Remove('only'); $e.Remove('skip'); $e.Remove('commit_delta') }
+    Add-MfPubCase 'PUB-46' 'PUB-BIND-R: a legacy (pre-schema-2) record -> P14 FAIL' 1 (Test-MfP14Rejects $r "missing field 'schema'")
+
+    $r = New-MfScratchRepo 'p14i'; Set-MfScopePlain $r; Write-MfEvidence $r -Mutate { param($e) $e.content_hash_start = (Get-MfSha256Text 'tree before'); }
+    Add-MfPubCase 'PUB-47' 'PUB-BIND-R: the tree changed DURING the gate (start hash != end hash, both well-formed) -> P14 FAIL' 1 (Test-MfP14Rejects $r 'changed while the gate was running')
+
+    $r = New-MfScratchRepo 'p14j'; Set-MfScopePlain $r; Write-MfEvidence $r -Stale
+    Add-MfPubCase 'PUB-48' 'PUB-BIND-R: well-formed evidence of a DIFFERENT tree -> P14 FAIL' 1 (Test-MfP14Rejects $r 'CHANGED since the gate ran')
+
+    $r = New-MfScratchRepo 'p14k'; Set-MfScopePlain $r; $f = Join-Path $r 'perf-results/last-quality-full-strict.json'; Set-Content -LiteralPath $f -Value '{ "mode": "full", '
+    Add-MfPubCase 'PUB-49' 'PUB-HASH-NEG: the evidence file is truncated / not JSON -> P14 FAIL' 1 (Test-MfP14Rejects $r 'not valid JSON')
+
+    # the commit differs from what the evidence describes while the working directory still matches it (staged variant committed, working file restored)
+    $r = New-MfScratchRepo 'p14l'; Set-MfScopePlain $r
+    Set-Content -LiteralPath (Join-Path $r 'feature.txt') -Value 'variant that is committed'; Invoke-MfGitHere $r @('add', '--', 'feature.txt')
+    Set-Content -LiteralPath (Join-Path $r 'feature.txt') -Value 'feature'; Invoke-MfGitHere $r @('commit', '-q', '-m', 'feat: add feature')
+    Add-MfPubCase 'PUB-50' 'PUB-BIND-R: PrePush where the working directory equals the evidence but the COMMIT holds different content -> P14 FAIL (HEAD-bound)' 1 (Test-MfP14Rejects $r 'does NOT describe the content stored in HEAD' 'PrePush')
+
+    # ============================================================================================================================================
+    # Group 2 - the production mechanism, with NO MF_PUB_TEST and NO -Root for the repository's own scripts. The scratch repository carries its own copy of
+    # the scripts, so quality.ps1 and the checker run exactly as in the real repository (their own repository root is the default).
+    # ============================================================================================================================================
+    $scriptSrc = $PSScriptRoot
+    function New-MfProdScratch([string]$Name) {
+        $p = New-MfScratchRepo $Name
+        New-Item -ItemType Directory -Path (Join-Path $p 'scripts') -Force | Out-Null
+        foreach ($s in 'quality.ps1', 'mf-evidence.ps1', 'check-publication.ps1', 'check-no-workflows.ps1', 'env.ps1', 'measure-lib.ps1') { Copy-Item -LiteralPath (Join-Path $scriptSrc $s) -Destination (Join-Path $p "scripts/$s") }
+        Invoke-MfGitHere $p @('add', '-A'); Invoke-MfGitHere $p @('commit', '-q', '-m', 'scripts')
+        Invoke-MfGitHere $p @('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        $p
+    }
+    function Invoke-MfProdQuality([string]$Repo) {
+        # the real quality.ps1 of the scratch repository; environment exactly as in production except that the resource precheck is owned by this test run
+        $saved = @{ T = $env:MF_PUB_TEST; G = $env:MF_RESOURCE_GUARDED }
+        Remove-Item Env:MF_PUB_TEST -ErrorAction SilentlyContinue; $env:MF_RESOURCE_GUARDED = '1'
+        try { $o = (& pwsh -NoProfile -File (Join-Path $Repo 'scripts/quality.ps1') -Mode full -Strict -Only Q-20 2>&1 | Out-String); $c = $LASTEXITCODE }
+        finally { $env:MF_PUB_TEST = $saved.T; $env:MF_RESOURCE_GUARDED = $saved.G }
+        @{ Code = $c; Out = $o; Record = $(if (Test-Path -LiteralPath (Join-Path $Repo 'perf-results/last-quality-full-strict.json')) { Get-Content -LiteralPath (Join-Path $Repo 'perf-results/last-quality-full-strict.json') -Raw | ConvertFrom-Json } else { $null }) }
+    }
+    function Invoke-MfNoTestEnv([string[]]$Arguments) {
+        $old = $env:MF_PUB_TEST; Remove-Item Env:MF_PUB_TEST -ErrorAction SilentlyContinue
+        try { $o = (& pwsh -NoProfile -File $checker @Arguments 2>&1 | Out-String); @{ Code = $LASTEXITCODE; Out = $o } } finally { $env:MF_PUB_TEST = $old }
+    }
+
+    $pr = New-MfProdScratch 'prod1'
+    $q = Invoke-MfProdQuality $pr
+    $cmt = (& pwsh -NoProfile -File (Join-Path $pr 'scripts/check-publication.ps1') -Action CommitHash)   # production call, no overrides, committed content
+    $okHash = ($q.Code -eq 0) -and $q.Record -and (Test-MfSha256Hex $q.Record.content_hash_start) -and ($q.Record.content_hash_start -ceq $q.Record.content_hash_end) -and ($q.Record.content_hash_end -ceq $cmt) -and $q.Record.integrity -eq 'ok' -and $q.Record.schema -eq 2
+    Add-MfPubCase 'PUB-51' 'PUB-HASH-R: the REAL quality.ps1 (no MF_PUB_TEST, no -Root) stores two valid, equal SHA-256 values that equal the committed tree hash' 0 $(if ($okHash) { 0 } else { Write-Host "    exit $($q.Code); record: $($q.Record | ConvertTo-Json -Compress)"; 1 })
+
+    $x = Invoke-MfNoTestEnv @('-Action', 'ContentHash')
+    Add-MfPubCase 'PUB-52' 'PUB-HASH-R: the checker ContentHash of this repository (no overrides) prints exactly one valid hash and exits 0' 0 $(if ($x.Code -eq 0 -and (Test-MfSha256Hex $x.Out.Trim()) -and @($x.Out -split "`r?`n" | Where-Object { $_ }).Count -eq 1) { 0 } else { 1 })
+
+    $x = Invoke-MfNoTestEnv @('-Action', 'ContentHash', '-Root', $pr)
+    $rejected = $false; try { $null = ConvertTo-MfSingleHash -Output @($x.Out.Trim()) -ExitCode $x.Code } catch { $rejected = $true }
+    Add-MfPubCase 'PUB-53' 'PUB-HASH-NEG: ContentHash with an explicit -Root outside the test environment is refused (exit 2) and its output is NOT accepted as a hash' 2 $(if ($rejected) { $x.Code } else { 0 })
+
+    $modes = @(@('(unset)', ''), @('0', '0'), @('true', 'true'), @('yes', 'yes'))
+    $allRefused = $true
+    foreach ($m in $modes) {
+        $old = $env:MF_PUB_TEST; if ($m[1] -eq '') { Remove-Item Env:MF_PUB_TEST -ErrorAction SilentlyContinue } else { $env:MF_PUB_TEST = $m[1] }
+        try {
+            foreach ($ov in @(@('-Action', 'ContentHash', '-Root', $pr), @('-Action', 'Check', '-Scope', 's1', '-EvidencePath', (Join-Path $pr 'x.json')), @('-Action', 'Check', '-Scope', 's1', '-SkipGateRuns'), @('-Action', 'Check', '-Scope', 's1', '-RemoteHead', ('a' * 40)), @('-Action', 'Check', '-Scope', 's1', '-OwnerName', 'Someone'), @('-Action', 'Check', '-Scope', 's1', '-AuthorizedRemote', 'https://example.invalid/x.git'))) {
+                & pwsh -NoProfile -File $checker @ov *> $null
+                if ($LASTEXITCODE -ne 2) { $allRefused = $false; Write-Host "    override accepted with MF_PUB_TEST='$($m[1])': $($ov -join ' ')" }
+            }
+        } finally { $env:MF_PUB_TEST = $old }
+    }
+    Add-MfPubCase 'PUB-54' 'test-only overrides (-Root, -EvidencePath, -SkipGateRuns, -RemoteHead, -OwnerName, -AuthorizedRemote) are refused unless MF_PUB_TEST is exactly 1' 0 $(if ($allRefused) { 0 } else { 1 })
+
+    # tree changes DURING the real gate: the stub of Q-20 (scratch fixture) modifies the tree while quality.ps1 is running
+    $pr2 = New-MfProdScratch 'prod2'
+    Set-Content -LiteralPath (Join-Path $pr2 'scripts/check-no-workflows.ps1') -Value "param([string]`$Root = '')`nAdd-Content -LiteralPath (Join-Path (Split-Path -Parent `$PSScriptRoot) 'drift.txt') -Value 'changed while the gate runs'`nexit 0"
+    Invoke-MfGitHere $pr2 @('add', '-A'); Invoke-MfGitHere $pr2 @('commit', '-q', '-m', 'stub'); Invoke-MfGitHere $pr2 @('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    $q2 = Invoke-MfProdQuality $pr2
+    $probs = if ($q2.Record) { @(Test-MfEvidenceAcceptable $q2.Record) } else { @('no record') }
+    $okDrift = ($q2.Code -eq 1) -and $q2.Record -and $q2.Record.exit_code -eq 1 -and $q2.Record.integrity -match 'CHANGED while the gate was running' -and $q2.Out -match '\[EVIDENCE\] FAIL' -and $probs.Count -gt 0
+    Add-MfPubCase 'PUB-55' 'PUB-HASH-NEG: a file changes while the real gate runs -> quality exits 1, the record says exit_code 1 and is not acceptable evidence' 0 $(if ($okDrift) { 0 } else { Write-Host "    exit $($q2.Code); record: $($q2.Record | ConvertTo-Json -Compress)"; 1 })
+
+    # ContentHash fails with a non-zero exit code (the git index is corrupt): the failure is recorded, nothing is stored as a hash
+    $pr3 = New-MfProdScratch 'prod3'
+    [IO.File]::WriteAllBytes((Join-Path $pr3 '.git/index'), [byte[]](1..64))
+    $q3 = Invoke-MfProdQuality $pr3
+    $probs3 = if ($q3.Record) { @(Test-MfEvidenceAcceptable $q3.Record) } else { @('no record') }
+    $okIdx = ($q3.Code -eq 1) -and $q3.Record -and $q3.Record.exit_code -eq 1 -and $q3.Record.integrity -match 'unavailable' -and -not (Test-MfSha256Hex $q3.Record.content_hash_start) -and $probs3.Count -gt 0
+    Add-MfPubCase 'PUB-56' 'PUB-HASH-NEG: ContentHash exits non-zero (corrupt index) -> quality exits 1, the record is invalid, no hash is invented' 0 $(if ($okIdx) { 0 } else { Write-Host "    exit $($q3.Code); record: $($q3.Record | ConvertTo-Json -Compress)"; 1 })
+
+    # the validator itself, with the exit code and output shapes a failing process can produce
+    $h0 = Get-MfSha256Text 'x'
+    $shapes = @(@('REFUSED sentence', @($refused), 0), @('non-zero exit with a valid-looking hash', @($h0), 2), @('empty output', @(), 0), @('two hashes', @($h0, $h0), 0), @('hash plus a warning line', @($h0, 'WARNING: x'), 0), @('lower case', @($h0.ToLower()), 0), @('63 characters', @($h0.Substring(1)), 0), @('65 characters', @($h0 + 'A'), 0), @('whitespace padded', @(" $h0"), 0), @('non-hex character', @($h0.Substring(1) + 'G'), 0), @('an error record', @($h0, [System.Management.Automation.ErrorRecord]::new([Exception]::new('boom'), 'x', 'NotSpecified', $null)), 0))
+    $leaks = @($shapes | Where-Object { $acc = $true; try { $null = ConvertTo-MfSingleHash -Output $_[1] -ExitCode $_[2] } catch { $acc = $false }; $acc } | ForEach-Object { $_[0] })
+    $okOne = $false; try { $okOne = ((ConvertTo-MfSingleHash -Output @($h0) -ExitCode 0) -ceq $h0) } catch { }
+    Add-MfPubCase 'PUB-57' 'PUB-HASH-NEG: the shared validator accepts exactly ONE well-formed hash with exit 0 and rejects 11 other output/exit shapes' 0 $(if ($okOne -and $leaks.Count -eq 0) { 0 } else { Write-Host "    accepted by mistake: $($leaks -join ', ')"; 1 })
+
+    # ============================================================================================================================================
+    # Group 3 - the complete non-interactive path Authorize -> PreCommit -> PrePush with evidence from the production writer and hash mechanism.
+    # The scratch carries its own scripts (no -Root); only -RemoteHead and -SkipGateRuns (no network, no docs gate in a scratch) use the test environment.
+    # ============================================================================================================================================
+    $pr4 = New-MfProdScratch 'prod4'
+    $checker4 = Join-Path $pr4 'scripts/check-publication.ps1'
+    function Invoke-MfChecker4([string[]]$Arguments) { $old = $env:MF_PUB_TEST; $env:MF_PUB_TEST = '1'; try { $o = (& pwsh -NoProfile -File $checker4 @Arguments 2>&1 | Out-String); @{ Code = $LASTEXITCODE; Out = $o } } finally { $env:MF_PUB_TEST = $old } }
+    Set-Content -LiteralPath (Join-Path $pr4 'feature.txt') -Value 'feature'
+    $head4 = @(& git -C $pr4 rev-parse 'refs/remotes/origin/main')[0]
+    $prep = Invoke-MfChecker4 @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt')
+    $h4 = Get-MfContentHashViaChecker -Root $pr4 -CheckerPath $checker4
+    Save-MfEvidenceRecord -Path (Join-Path $pr4 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 18 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h4 -HashEnd $h4 -CommitDelta 1 -Head $head4)
+    $m4 = New-MfMessageFile 'p4' $goodMessage
+    $a4 = Invoke-MfChecker4 @('-Action', 'Authorize', '-Scope', 's1', '-SkipGateRuns', '-RemoteHead', $head4, '-DelegationDecision', 'D-109', '-CoordinatorAcceptance', 'Task 024 plan, section L (coordinator)', '-CommitMessageFile', $m4)
+    $c4 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PreCommit', '-SkipGateRuns', '-RemoteHead', $head4, '-CommitMessageFile', $m4)
+    Save-MfCommit $pr4 $goodMessage @('feature.txt')
+    $p4 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PrePush', '-SkipGateRuns', '-RemoteHead', $head4)
+    $rec4 = Read-MfRecord $pr4
+    $ok4 = $prep.Code -eq 0 -and $a4.Code -eq 0 -and $c4.Code -eq 0 -and $p4.Code -eq 0 -and $rec4.kind -eq 'delegated' -and (Test-MfSha256Hex $rec4.content_hash) -and $rec4.content_hash -ceq $h4 -and $p4.Out -match '\[P14\b[^\]]*\] PASS.*HEAD commit content and working tree'
+    Add-MfPubCase 'PUB-58' 'PUB-BIND-R: full non-interactive Authorize -> PreCommit -> PrePush with production evidence; the evidence is bound to HEAD content and the record to the tree hash' 0 $(if ($ok4) { 0 } else { Write-Host "    prepare $($prep.Code) authorize $($a4.Code) precommit $($c4.Code) prepush $($p4.Code)"; Write-Host ($a4.Out + $c4.Out + $p4.Out); 1 })
+
+    # same path, but the COMMIT differs from the authorized tree while the scope file list is identical
+    $pr5 = New-MfProdScratch 'prod5'
+    $checker4 = Join-Path $pr5 'scripts/check-publication.ps1'
+    Set-Content -LiteralPath (Join-Path $pr5 'feature.txt') -Value 'feature'
+    $head5 = @(& git -C $pr5 rev-parse 'refs/remotes/origin/main')[0]
+    [void](Invoke-MfChecker4 @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'feature.txt'))
+    $h5 = Get-MfContentHashViaChecker -Root $pr5 -CheckerPath $checker4
+    Save-MfEvidenceRecord -Path (Join-Path $pr5 'perf-results/last-quality-full-strict.json') -Record (New-MfEvidenceRecord -Mode 'full' -Strict $true -ExitCode 0 -Pass 18 -Fail 0 -Blocked 0 -NotRun 0 -Na 2 -HashStart $h5 -HashEnd $h5 -CommitDelta 1 -Head $head5)
+    $a5 = Invoke-MfChecker4 @('-Action', 'Authorize', '-Scope', 's1', '-SkipGateRuns', '-RemoteHead', $head5, '-DelegationDecision', 'D-109', '-CoordinatorAcceptance', 'Task 024 plan, section L (coordinator)', '-CommitMessageFile', $m4)
+    Set-Content -LiteralPath (Join-Path $pr5 'feature.txt') -Value 'tampered variant'; Invoke-MfGitHere $pr5 @('add', '--', 'feature.txt')
+    Set-Content -LiteralPath (Join-Path $pr5 'feature.txt') -Value 'feature'; Invoke-MfGitHere $pr5 @('commit', '-q', '-m', $goodMessage)
+    $p5 = Invoke-MfChecker4 @('-Action', 'Check', '-Scope', 's1', '-Phase', 'PrePush', '-SkipGateRuns', '-RemoteHead', $head5)
+    $bad5 = @($p5.Out -split "`r?`n" | Where-Object { $_ -match '^\[(P05|P14|P15)\b[^\]]*\] FAIL' })
+    Add-MfPubCase 'PUB-59' 'PUB-BIND-R: authorized scope and message match, but the committed content differs from the authorized tree -> PrePush FAIL (P05, P14 and P15 all reject)' 1 $(if ($a5.Code -eq 0 -and $p5.Code -eq 1 -and $bad5.Count -eq 3) { 1 } else { Write-Host "    authorize $($a5.Code) prepush $($p5.Code) failed: $($bad5 -join ' / ')"; 99 })
 }
 finally {
     $full = (Resolve-Path -LiteralPath $work).Path

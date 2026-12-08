@@ -375,7 +375,10 @@ fn run_scale(n: i64, limit_ms: f64) {
         lib.assign_tag(&clip_ids, tag.id, true).expect("again") == 0,
         "idempotent"
     );
-    assert!(bulk_ms <= 5000.0, "bulk {bulk_ms:.0} ms");
+    assert!(
+        limit_ms == UNTIMED || bulk_ms <= 5000.0,
+        "bulk {bulk_ms:.0} ms"
+    );
     report.push_str(&format!(
         "{{\"records\":{n},\"bulk_assign_clips\":{take},\"ms\":{bulk_ms:.1}}}\n"
     ));
@@ -403,12 +406,31 @@ fn run_scale(n: i64, limit_ms: f64) {
     }
 }
 
+// Task 024 (L-169): CORRECTNESS and TIMING are separate tests. The correctness tests below run in every `cargo test` (parallel, debug and release) and check
+// every count, page, plan and bulk result with NO time limit (`UNTIMED`). The timing tests keep the unchanged limits (150 ms / 400 ms p95) but are
+// `#[ignore]`d for the parallel run and are run by the REQUIRED gate Q-22 (scripts/timing-gate.ps1): sequentially (`--test-threads 1`), in debug and in
+// release, with the machine load measured; a miss on a busy machine is BLOCKED (inconclusive), on a quiet machine FAIL. Measured in Task 024: unloaded
+// debug p95 107-116 ms at 50 000 records (default threads and one thread alike), release 66 ms, 12 CPU burners on 12 cores up to 2 003 ms.
+const UNTIMED: f64 = f64::MAX;
+
 #[test]
-fn organisation_queries_on_1000_records_are_index_operations() {
+fn organisation_queries_on_1000_records_are_correct() {
+    run_scale(1_000, UNTIMED);
+}
+
+#[test]
+fn organisation_queries_on_50000_records_are_correct() {
+    run_scale(50_000, UNTIMED);
+}
+
+#[test]
+#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]
+fn organisation_queries_on_1000_records_meet_the_time_limit() {
     run_scale(1_000, 150.0);
 }
 
 #[test]
-fn organisation_queries_on_50000_records_are_index_operations() {
+#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]
+fn organisation_queries_on_50000_records_meet_the_time_limit() {
     run_scale(50_000, 400.0);
 }

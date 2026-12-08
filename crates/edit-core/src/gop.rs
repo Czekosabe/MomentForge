@@ -84,8 +84,8 @@ pub enum NotProven {
     Fragmented,
     /// No video track.
     NoVideoTrack,
-    /// The video sample entry is not AVC with an `avcC` box (HEVC and others are not proven here).
-    NotAvc,
+    /// The video sample entry is neither AVC with an `avcC` box nor HEVC with an `hvcC` box (other codecs are not proven here).
+    UnsupportedCodec,
     /// No sync sample table (every sample may be a random-access candidate; nothing is claimed).
     NoSyncTable,
     /// The first sample is not a sync sample.
@@ -330,10 +330,10 @@ fn scan(path: &Path, cancel: &AtomicBool) -> Result<AccessMap, NotProven> {
         })
         .ok_or(NotProven::NoVideoTrack)?;
 
-    // codec: AVC with avcC, and the NAL length size
-    let stsd = find(stbl, b"stsd").ok_or(NotProven::NotAvc)?;
+    // codec: AVC with avcC or HEVC with hvcC, and the NAL length size
+    let stsd = find(stbl, b"stsd").ok_or(NotProven::UnsupportedCodec)?;
     if stsd.len() < 8 + 8 {
-        return Err(NotProven::NotAvc);
+        return Err(NotProven::UnsupportedCodec);
     }
     // exactly ONE sample entry: with several, the sample-to-entry mapping would decide the codec per sample, which this proof does not follow
     if be32(&stsd[4..]) != 1 {
@@ -343,18 +343,35 @@ fn scan(path: &Path, cancel: &AtomicBool) -> Result<AccessMap, NotProven> {
     let entry = stsd[8..]
         .get(..entry_size)
         .ok_or(NotProven::Malformed("sample entry size"))?;
-    if entry.len() < 8 || (&entry[4..8] != b"avc1" && &entry[4..8] != b"avc3") {
-        return Err(NotProven::NotAvc);
+    if entry.len() < 8 {
+        return Err(NotProven::UnsupportedCodec);
     }
-    let at = entry
-        .windows(4)
-        .position(|w| w == b"avcC")
-        .ok_or(NotProven::NotAvc)?;
-    let avcc = &entry[at + 4..];
-    if avcc.len() < 5 || avcc[0] != 1 {
-        return Err(NotProven::NotAvc);
-    }
-    let lsize = usize::from(avcc[4] & 3) + 1;
+    let (codec, lsize) = match &entry[4..8] {
+        b"avc1" | b"avc3" => {
+            let at = entry
+                .windows(4)
+                .position(|w| w == b"avcC")
+                .ok_or(NotProven::UnsupportedCodec)?;
+            let avcc = &entry[at + 4..];
+            if avcc.len() < 5 || avcc[0] != 1 {
+                return Err(NotProven::UnsupportedCodec);
+            }
+            (Codec::Avc, usize::from(avcc[4] & 3) + 1)
+        }
+        b"hvc1" | b"hev1" => {
+            let at = entry
+                .windows(4)
+                .position(|w| w == b"hvcC")
+                .ok_or(NotProven::UnsupportedCodec)?;
+            let hvcc = &entry[at + 4..];
+            // HEVCDecoderConfigurationRecord: version 1, lengthSizeMinusOne in the low two bits of byte 21
+            if hvcc.len() < 23 || hvcc[0] != 1 {
+                return Err(NotProven::UnsupportedCodec);
+            }
+            (Codec::Hevc, usize::from(hvcc[21] & 3) + 1)
+        }
+        _ => return Err(NotProven::UnsupportedCodec),
+    };
     if lsize == 3 {
         return Err(NotProven::Malformed("NAL length size 3"));
     }
@@ -535,8 +552,8 @@ fn scan(path: &Path, cancel: &AtomicBool) -> Result<AccessMap, NotProven> {
                 "sample {num} lies outside the file"
             )));
         }
-        let (nal, recovery) = first_vcl_type(&mut f, off, size as usize, lsize)?;
-        if nal != 5 {
+        let (nal, recovery) = first_vcl_type(&mut f, off, size as usize, lsize, codec)?;
+        if !codec.is_idr(nal) {
             faults.push((num as u32, SyncFault::NonIdr));
             if let Some(cnt) = recovery.filter(|&c| c > 0) {
                 gradual.push((num as u32, cnt));
@@ -558,13 +575,14 @@ fn first_vcl_type(
     off: u64,
     size: usize,
     lsize: usize,
+    codec: Codec,
 ) -> Result<(u8, Option<u32>), NotProven> {
     for window in [FIRST_WINDOW, SECOND_WINDOW] {
         let want = size.min(window);
         let mut buf = vec![0u8; want];
         io(f.seek(SeekFrom::Start(off)))?;
         io(f.read_exact(&mut buf))?;
-        match scan_nals(&buf, size, lsize) {
+        match scan_nals(&buf, size, lsize, codec) {
             Scan::Found(t, r) => return Ok((t, r)),
             Scan::Bad => return Err(NotProven::Malformed("NAL units of a sync sample")),
             Scan::NeedMore if want >= size => {
@@ -586,7 +604,7 @@ enum Scan {
 
 /// `recovery_frame_cnt` of the first recovery point message (payload type 6) of an SEI NAL unit payload (the bytes after the NAL header), if any.
 /// Emulation-prevention bytes are removed first; a malformed message ends the search (`None`, never a guess).
-fn sei_recovery_frame_cnt(nal_payload: &[u8]) -> Option<u32> {
+fn sei_recovery_frame_cnt(nal_payload: &[u8], signed: bool) -> Option<u32> {
     let mut rbsp = Vec::with_capacity(nal_payload.len().min(64));
     let mut zeros = 0u32;
     for &b in nal_payload.iter().take(256) {
@@ -631,33 +649,80 @@ fn sei_recovery_frame_cnt(nal_payload: &[u8]) -> Option<u32> {
                 v = (v << 1) | u32::from(get(bit)?);
                 bit += 1;
             }
-            return Some((1u32 << lz) - 1 + v);
+            let code = (1u32 << lz) - 1 + v;
+            // se(v) (HEVC): codeNum k maps to +(k+1)/2 for odd k and -(k/2) for even k; only a positive value means pictures still to be decoded
+            return Some(if signed {
+                u32::from(code % 2 == 1) * code.div_ceil(2)
+            } else {
+                code
+            });
         }
         p += sz;
     }
     None
 }
 
-fn scan_nals(buf: &[u8], size: usize, lsize: usize) -> Scan {
+/// The codec of the video sample entry (the two the proof understands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    Avc,
+    Hevc,
+}
+
+impl Codec {
+    /// True when `nal` (the type of the first slice NAL unit of a sync sample) is a clean decoder refresh: AVC IDR (5); HEVC IDR_W_RADL (19) or IDR_N_LP (20).
+    /// HEVC CRA (21) and BLA (16..=18) are random access points too, but a CRA may have RASL/RADL leading pictures (open GOP) and no stream-level flag
+    /// says otherwise, so they are NOT claimed as safe starts here (the editor and the player then decode from an earlier IDR or refuse).
+    fn is_idr(self, nal: u8) -> bool {
+        match self {
+            Codec::Avc => nal == 5,
+            Codec::Hevc => nal == 19 || nal == 20,
+        }
+    }
+}
+
+fn scan_nals(buf: &[u8], size: usize, lsize: usize, codec: Codec) -> Scan {
     let mut pos = 0usize;
     let mut recovery = None;
     loop {
-        if pos + lsize + 1 > buf.len() {
+        let hdr_len = if codec == Codec::Hevc { 2 } else { 1 };
+        if pos + lsize + hdr_len > buf.len() {
             return Scan::NeedMore;
         }
         let len = buf[pos..pos + lsize]
             .iter()
             .fold(0usize, |a, &b| (a << 8) | usize::from(b));
         let hdr = buf[pos + lsize];
-        if len == 0 || hdr & 0x80 != 0 || pos + lsize + len > size {
+        if len < hdr_len || hdr & 0x80 != 0 || pos + lsize + len > size {
             return Scan::Bad;
+        }
+        if codec == Codec::Hevc {
+            // nal_unit_header: forbidden_zero(1) type(6) layer_id(6) temporal_id_plus1(3); only the base layer is understood
+            let typ = (hdr >> 1) & 0x3F;
+            let layer = ((hdr & 1) << 5) | (buf[pos + lsize + 1] >> 3);
+            if layer != 0 || buf[pos + lsize + 1] & 7 == 0 {
+                return Scan::Bad;
+            }
+            match typ {
+                0..=31 => return Scan::Found(typ, recovery),
+                32..=40 => {
+                    if typ == 39 && recovery.is_none() {
+                        // prefix SEI: the recovery point message is payload type 6 as in AVC, but recovery_poc_cnt is se(v) (positive = pictures to wait)
+                        let end = (pos + lsize + len).min(buf.len());
+                        recovery = sei_recovery_frame_cnt(&buf[pos + lsize + 2..end], true);
+                    }
+                    pos += lsize + len;
+                    continue;
+                }
+                _ => return Scan::Bad,
+            }
         }
         match hdr & 0x1F {
             1..=5 => return Scan::Found(hdr & 0x1F, recovery),
             6..=15 | 19 => {
                 if hdr & 0x1F == 6 && recovery.is_none() {
                     let end = (pos + lsize + len).min(buf.len());
-                    recovery = sei_recovery_frame_cnt(&buf[pos + lsize + 1..end]);
+                    recovery = sei_recovery_frame_cnt(&buf[pos + lsize + 1..end], false);
                 }
                 pos += lsize + len;
             }
@@ -707,6 +772,8 @@ mod tests {
         /// presentation time of each sample in decode order (ticks of 1); `None` = no ctts box (pts = dts)
         pts: Option<Vec<i64>>,
         codec: &'static [u8; 4],
+        /// write an `hvcC` (HEVC) configuration box instead of `avcC`
+        hevc: bool,
         fragmented: bool,
         truncate_mdat: usize,
     }
@@ -717,6 +784,7 @@ mod tests {
                 sync,
                 pts: None,
                 codec: b"avc1",
+                hevc: false,
                 fragmented: false,
                 truncate_mdat: 0,
             }
@@ -728,8 +796,15 @@ mod tests {
         let mdat_payload: Vec<u8> = spec.samples.concat();
         let mdat_off = (ftyp.len() + 8) as u32;
         let avcc = [1u8, 66, 0, 30, 0xFF, 0xE0, 0, 0];
+        let mut hvcc = [0u8; 23];
+        hvcc[0] = 1;
+        hvcc[21] = 0x03; // lengthSizeMinusOne = 3 (4-byte NAL lengths)
         let mut entry = vec![0u8; 78];
-        entry.extend(mk_box(b"avcC", &avcc));
+        if spec.hevc {
+            entry.extend(mk_box(b"hvcC", &hvcc));
+        } else {
+            entry.extend(mk_box(b"avcC", &avcc));
+        }
         let mut e = ((entry.len() + 8) as u32).to_be_bytes().to_vec();
         e.extend_from_slice(spec.codec);
         e.extend(entry);
@@ -917,13 +992,22 @@ mod tests {
     fn sei_recovery_parser_reads_counts_and_ignores_other_messages() {
         // user_data_unregistered (type 5, size 2) before the recovery point message
         assert_eq!(
-            sei_recovery_frame_cnt(&[0x05, 0x02, 0xAA, 0xBB, 0x06, 0x02, 0x07, 0x90, 0x80]),
+            sei_recovery_frame_cnt(
+                &[0x05, 0x02, 0xAA, 0xBB, 0x06, 0x02, 0x07, 0x90, 0x80],
+                false
+            ),
             Some(59)
         );
-        assert_eq!(sei_recovery_frame_cnt(&[0x06, 0x01, 0xC0, 0x80]), Some(0));
-        assert_eq!(sei_recovery_frame_cnt(&[0x05, 0x01, 0xAA, 0x80]), None);
-        assert_eq!(sei_recovery_frame_cnt(&[]), None);
-        assert_eq!(sei_recovery_frame_cnt(&[0x06]), None);
+        assert_eq!(
+            sei_recovery_frame_cnt(&[0x06, 0x01, 0xC0, 0x80], false),
+            Some(0)
+        );
+        assert_eq!(
+            sei_recovery_frame_cnt(&[0x05, 0x01, 0xAA, 0x80], false),
+            None
+        );
+        assert_eq!(sei_recovery_frame_cnt(&[], false), None);
+        assert_eq!(sei_recovery_frame_cnt(&[0x06], false), None);
     }
 
     #[test]
@@ -969,6 +1053,185 @@ mod tests {
         );
     }
 
+    // ---- HEVC (Task 024): NAL header is 2 bytes, type = (b0 >> 1) & 0x3F ----
+    const H_IDR_W_RADL: [u8; 7] = [0, 0, 0, 3, 0x26, 0x01, 0xAF];
+    const H_IDR_N_LP: [u8; 7] = [0, 0, 0, 3, 0x28, 0x01, 0xAF];
+    const H_TRAIL: [u8; 7] = [0, 0, 0, 3, 0x02, 0x01, 0xB0];
+    const H_CRA: [u8; 7] = [0, 0, 0, 3, 0x2A, 0x01, 0xAF];
+    fn hevc(samples: Vec<Vec<u8>>, sync: Vec<u32>) -> Spec {
+        Spec {
+            codec: b"hvc1",
+            hevc: true,
+            ..Spec::plain(samples, sync)
+        }
+    }
+    /// VPS + SPS + PPS + prefix SEI (user data) + IDR_W_RADL: parameter sets in band (`hev1`, or some muxers).
+    fn h_with_headers_idr() -> Vec<u8> {
+        let mut v = vec![
+            0, 0, 0, 3, 0x40, 0x01, 0x0C, 0, 0, 0, 3, 0x42, 0x01, 0x01, 0, 0, 0, 3, 0x44, 0x01,
+            0xC1, 0, 0, 0, 5, 0x4E, 0x01, 0x05, 0x01, 0xAA,
+        ];
+        v.extend_from_slice(&H_IDR_W_RADL);
+        v
+    }
+
+    #[test]
+    fn hevc_idr_only_sync_samples_are_proven() {
+        let spec = hevc(
+            vec![
+                H_IDR_W_RADL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_IDR_N_LP.to_vec(),
+                H_TRAIL.to_vec(),
+            ],
+            vec![1, 4],
+        );
+        assert_eq!(
+            prove_bytes("h-ok", &spec),
+            AccessProof::ClosedIdr {
+                samples: 5,
+                sync: 2
+            }
+        );
+    }
+
+    #[test]
+    fn hevc_parameter_sets_and_sei_before_the_slice_are_skipped() {
+        let spec = hevc(
+            vec![h_with_headers_idr(), H_TRAIL.to_vec(), h_with_headers_idr()],
+            vec![1, 3],
+        );
+        assert!(prove_bytes("h-hdr", &spec).is_proven());
+    }
+
+    /// A CRA is a random access point but may have RASL pictures: never claimed as a safe start, whatever the container says.
+    #[test]
+    fn a_hevc_cra_sync_sample_is_not_proven() {
+        let spec = hevc(
+            vec![
+                H_IDR_W_RADL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_CRA.to_vec(),
+                H_TRAIL.to_vec(),
+            ],
+            vec![1, 3],
+        );
+        assert_eq!(
+            prove_bytes("h-cra", &spec),
+            AccessProof::NotProven(NotProven::NonIdrSync { sample: 3 })
+        );
+    }
+
+    #[test]
+    fn hevc_closed_gop_with_b_frames_is_proven_and_open_gop_is_not() {
+        let samples = || {
+            vec![
+                H_IDR_W_RADL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_IDR_W_RADL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_TRAIL.to_vec(),
+                H_TRAIL.to_vec(),
+            ]
+        };
+        let closed = Spec {
+            pts: Some(vec![0, 3, 1, 2, 4, 7, 5, 6]),
+            ..hevc(samples(), vec![1, 5])
+        };
+        assert!(prove_bytes("h-closed", &closed).is_proven());
+        // an IDR presented after pictures that are decoded later (RADL/RASL-like reordering across it): open in the presentation order
+        let open = Spec {
+            pts: Some(vec![0, 3, 1, 2, 6, 4, 5, 7]),
+            ..hevc(samples(), vec![1, 5])
+        };
+        assert_eq!(
+            prove_bytes("h-open", &open),
+            AccessProof::NotProven(NotProven::LeadingPictures { sample: 5 })
+        );
+    }
+
+    /// A recovery point with a positive recovery_poc_cnt (HEVC: se(v)) on a non-IDR sync sample is gradual refresh, exactly as in AVC; a zero count is not.
+    #[test]
+    fn hevc_recovery_point_counts_are_signed() {
+        // se(v): codeNum 1 -> +1 (bits 010), codeNum 2 -> -1 (011), codeNum 0 -> 0 (1)
+        let msg = |byte: u8| {
+            let mut v = vec![0, 0, 0, 6, 0x4E, 0x01, 0x06, 0x01, byte, 0x80];
+            v.extend_from_slice(&H_CRA);
+            v
+        };
+        let spec = |byte: u8| {
+            hevc(
+                vec![
+                    H_IDR_W_RADL.to_vec(),
+                    H_TRAIL.to_vec(),
+                    msg(byte),
+                    H_TRAIL.to_vec(),
+                ],
+                vec![1, 3],
+            )
+        };
+        assert_eq!(
+            class_bytes("h-rec+", &spec(0x50)).1,
+            ExactSeekClass::SequentialFromStart
+        );
+        assert_eq!(
+            class_bytes("h-rec-", &spec(0x60)).1,
+            ExactSeekClass::Standard
+        );
+        assert_eq!(
+            class_bytes("h-rec0", &spec(0x80)).1,
+            ExactSeekClass::Standard
+        );
+        // in every case the CRA sample is NOT a proven start
+        assert!(!prove_bytes("h-rec-p", &spec(0x80)).is_proven());
+    }
+
+    /// Only the base layer is understood: a slice of another layer (nuh_layer_id != 0), a zero temporal_id_plus1 and a set forbidden bit are refused.
+    #[test]
+    fn hevc_enhancement_layers_and_corrupt_headers_are_refused() {
+        let bad = |hdr: [u8; 2]| {
+            let nal = vec![0, 0, 0, 3, hdr[0], hdr[1], 0xAF];
+            hevc(vec![nal], vec![1])
+        };
+        for (tag, hdr) in [
+            ("layer", [0x26, 0x09]),
+            ("tid0", [0x26, 0x00]),
+            ("forbidden", [0xA6, 0x01]),
+        ] {
+            assert_eq!(
+                prove_bytes(&format!("h-{tag}"), &bad(hdr)),
+                AccessProof::NotProven(NotProven::Malformed("NAL units of a sync sample")),
+                "{tag}"
+            );
+        }
+    }
+
+    /// An `hvc1` entry without an `hvcC` box (and an `avc1` entry with only an `hvcC`) is not understood.
+    #[test]
+    fn a_sample_entry_without_its_configuration_box_is_refused() {
+        let no_hvcc = Spec {
+            codec: b"hvc1",
+            hevc: false,
+            ..Spec::plain(vec![H_IDR_W_RADL.to_vec()], vec![1])
+        };
+        assert_eq!(
+            prove_bytes("h-nocfg", &no_hvcc),
+            AccessProof::NotProven(NotProven::UnsupportedCodec)
+        );
+        let wrong = Spec {
+            codec: b"avc1",
+            hevc: true,
+            ..Spec::plain(vec![IDR.to_vec()], vec![1])
+        };
+        assert_eq!(
+            prove_bytes("a-nocfg", &wrong),
+            AccessProof::NotProven(NotProven::UnsupportedCodec)
+        );
+    }
+
     #[test]
     fn no_sync_table_not_avc_fragmented_and_first_sample_are_refused() {
         let base = || vec![IDR.to_vec(), P.to_vec()];
@@ -978,7 +1241,7 @@ mod tests {
         };
         assert_eq!(
             prove_bytes("hevc", &hevc),
-            AccessProof::NotProven(NotProven::NotAvc)
+            AccessProof::NotProven(NotProven::UnsupportedCodec)
         );
         let frag = Spec {
             fragmented: true,
@@ -1059,7 +1322,7 @@ mod tests {
     /// Review finding (Task 021): a top-level box with a 64-bit size that wraps the position must end the walk, never loop or panic.
     #[test]
     fn a_hostile_64_bit_box_size_does_not_hang_or_panic() {
-        let mut data = mk_box(b"ftyp", b"isom    isom");
+        let mut data = mk_box(b"ftyp", b"isom\0\0\0\0isom");
         data.extend_from_slice(&1u32.to_be_bytes());
         data.extend_from_slice(b"free");
         data.extend_from_slice(&(u64::MAX - 8).to_be_bytes());

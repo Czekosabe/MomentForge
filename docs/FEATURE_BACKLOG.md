@@ -263,3 +263,5 @@ Zrealizowane lokalnie (do przeglądu): presety eksportu, tryby audio, kolejka, t
 - **Lokalne `.claude/skills`** (media, wydajność, testy, UI/marka, publikacja): po zweryfikowaniu sposobu ładowania; reguły bezpieczeństwa pozostają w CLAUDE.md/AGENTS.md.
 
 **Task 022 (2026-12-07):** smart rendering — rekomendacja B (eksperyment): oszczędność rozmiaru ≈ 41 % na długich zakresach, ale całość 1,5–1,9× zapisu dokładnego; kandydat do osobnego zadania: tańsza walidacja w Rust (L-155). Bez zmian zachowane wymagania: inteligentne kolekcje, tagi, notatki, grupowanie, zaawansowane filtrowanie.
+
+- **Zgodność mediów po Task 024 (kandydaci, osobne zadania):** pomiar odtwarzania, seeku i UX klipów HEVC w oknie; zapis dokładny z HEVC (wymaga dowodu i NVENC); dowód punktów dostępu dla Matroska; ostrzeżenie o VFR przed zapisem; rzeczywiste nagrania HEVC za zgodą właściciela; Main10/HDR (konwersja tylko jawna); wykrywanie błędu dekodera źródła w eksporcie (L-170); automatyzacja edytora reguł w oknie (L-165).

@@ -21,7 +21,9 @@
     Check    -Scope <id> -Phase PreCommit|PrePush [-CommitMessageFile <file>]
                                                PreCommit: working tree == scope, staged set == scope.   PrePush: commits origin/main..HEAD touch exactly
                                                the scope files with exactly the recorded content, authorship/trailers/remote/history checked.
-    ContentHash                                prints the content hash of ALL non-ignored files (used by quality.ps1 to bind its evidence to a tree).
+    ContentHash                                prints ONE line: the SHA-256 (64 upper-case hex characters) of ALL non-ignored files of the working tree (used by
+                                               quality.ps1 to bind its evidence to a tree; callers must not pass -Root for their own repository, L-168).
+    CommitHash                                 the same hash computed from the content stored in HEAD (git blob ids): what PrePush binds the evidence to.
 
   Checks (both phases): authorized remote only; branch main; identity (local config / commit author+committer = Czekosabe + GitHub noreply, no
   Claude/Anthropic identity, no Co-authored-by or other attribution trailer); forbidden content absent from the scope (perf-results/, tools/, DLL/EXE/
@@ -39,7 +41,7 @@
   Overrides (-Root, -AuthorizedRemote, -OwnerName, -EvidencePath, -SkipGateRuns, -RemoteHead) exist for the scratch-repository tests only; EVERY action refuses them unless MF_PUB_TEST=1.
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare', 'Approve', 'Authorize', 'Check', 'ContentHash')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Approve', 'Authorize', 'Check', 'ContentHash', 'CommitHash')][string]$Action,
     [string]$Scope = '',
     [string[]]$Include = @(),
     [ValidateSet('PreCommit', 'PrePush')][string]$Phase = 'PreCommit',
@@ -57,6 +59,7 @@ $ErrorActionPreference = 'Stop'
 # Test-only overrides (scratch repositories): refused for EVERY action unless MF_PUB_TEST=1 (a guard against mistakes, not against someone who can set the variable)
 $overridden = @('Root', 'AuthorizedRemote', 'OwnerName', 'EvidencePath', 'SkipGateRuns', 'RemoteHead') | Where-Object { $PSBoundParameters.ContainsKey($_) }
 if ($overridden -and $env:MF_PUB_TEST -ne '1') { Write-Host "REFUSED: -$($overridden -join ', -') are test-only overrides (scratch repositories); the real check needs live values"; exit 2 }
+. (Join-Path $PSScriptRoot 'mf-evidence.ps1')   # Task 024 (L-168): ONE hash validator and the evidence-record validator shared with quality.ps1
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $Include = @($Include | ForEach-Object { $_ -split '[,;]' } | Where-Object { $_ })
@@ -84,7 +87,33 @@ function Get-MfHashOfFiles([string[]]$Paths) {
     $lines = foreach ($p in $sorted) { '{0}:{1}' -f $p, $(if ($map.ContainsKey($p)) { $map[$p] } else { 'DELETED' }) }
     Get-MfSha256Text ($lines -join "`n")
 }
-function Get-MfAllContentFiles { @(Invoke-MfPubGit @('ls-files', '-c', '-o', '--exclude-standard')) | Where-Object { $_ } | Sort-Object -Unique }
+function Get-MfZList([string[]]$GitArgs) {
+    # NUL-separated git output (no quoting of unusual file names, so no file is silently left out of a hash)
+    $o = @(& git -C $Root -c core.quotepath=false @GitArgs 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs -join ' ') failed: $($o -join ' ')" }
+    ((@($o) | ForEach-Object { "$_" }) -join '') -split "`0" | ForEach-Object { $_.Trim("`r", "`n") } | Where-Object { $_ }
+}
+function Get-MfAllContentFiles { @(Get-MfZList @('ls-files', '-z', '-c', '-o', '--exclude-standard')) | Sort-Object -Unique }
+# hash of ALL non-ignored files of the working tree (what the Strict gate ran on); validated, or it throws
+function Get-MfWorkingTreeHash {
+    $all = @(Get-MfAllContentFiles | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) })
+    $h = Get-MfHashOfFiles $all
+    if (-not (Test-MfSha256Hex $h)) { throw "internal error: the working-tree hash is not a SHA-256: $h" }
+    $h
+}
+# the same hash computed from the content actually stored in the HEAD commit (git blob ids), not from the working directory
+function Get-MfCommitTreeHash {
+    $map = @{}
+    foreach ($e in @(Get-MfZList @('ls-tree', '-r', '-z', 'HEAD'))) {
+        $m = [regex]::Match($e, '^(\d+) (\w+) ([0-9a-f]{40,64})\t(.+)$')
+        if (-not $m.Success) { throw "unparsable git ls-tree entry: $e" }
+        if ($m.Groups[2].Value -eq 'blob') { $map[$m.Groups[4].Value] = $m.Groups[3].Value }
+    }
+    $lines = foreach ($p in @($map.Keys | Sort-Object -Unique)) { '{0}:{1}' -f $p, $map[$p] }
+    $h = Get-MfSha256Text ($lines -join "`n")
+    if (-not (Test-MfSha256Hex $h)) { throw "internal error: the commit-tree hash is not a SHA-256: $h" }
+    $h
+}
 function Get-MfChangedFiles {
     $o = @(Invoke-MfPubGit @('status', '--porcelain', '--untracked-files=all')) | Where-Object { $_ }
     foreach ($l in $o) { $p = $l.Substring(3).Trim('"'); if ($p -match ' -> ') { $p = ($p -split ' -> ')[1] }; $p }
@@ -108,10 +137,8 @@ function Get-MfRemoteHead {
     ("$($o[0])" -split '\s+')[0]
 }
 
-if ($Action -eq 'ContentHash') {
-    $all = @(Get-MfAllContentFiles | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) })
-    Write-Output (Get-MfHashOfFiles $all); exit 0
-}
+if ($Action -eq 'ContentHash') { Write-Output (Get-MfWorkingTreeHash); exit 0 }
+if ($Action -eq 'CommitHash') { Write-Output (Get-MfCommitTreeHash); exit 0 }
 if (-not $Scope -or $Scope -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{1,60}$') { Write-Host 'ERROR: -Scope required (2-61 chars [A-Za-z0-9._-])'; exit 2 }
 $scopeFile = Join-Path $pubDir "$Scope.scope.json"
 $approvalFile = Join-Path $pubDir "$Scope.approval.json"
@@ -242,12 +269,29 @@ if (-not $SkipGateRuns) {
 }
 
 # Strict quality evidence for THIS tree
-$ev = $null
-if (Test-Path -LiteralPath $EvidencePath) { $ev = Get-Content -LiteralPath $EvidencePath -Raw | ConvertFrom-Json }
-$allHash = (& pwsh -NoProfile -File $PSCommandPath -Action ContentHash -Root $Root)
-$evOk = ($null -ne $ev) -and $ev.mode -eq 'full' -and $ev.strict -eq $true -and $ev.exit_code -eq 0 -and [int]$ev.fail -eq 0 -and [int]$ev.blocked -eq 0 -and [int]$ev.not_run -eq 0 -and $ev.content_hash_start -eq $ev.content_hash_end -and $ev.content_hash_end -eq $allHash
-$evDetail = if ($null -eq $ev) { "no evidence file ($([IO.Path]::GetFileName($EvidencePath)))" } else { "mode=$($ev.mode) strict=$($ev.strict) exit=$($ev.exit_code) fail=$($ev.fail) blocked=$($ev.blocked) not_run=$($ev.not_run); tree $(if ($ev.content_hash_end -eq $allHash) { 'identical' } else { 'CHANGED since the gate ran' })" }
-Add-MfPub 'P14 full -Strict quality gate PASSED on exactly this tree' $evOk $evDetail
+# Task 024 (L-168): the tree hashes are computed in this process by the same validated functions that `-Action ContentHash/CommitHash` print, never by
+# a nested call with a test-only -Root override; the evidence record must be complete, typed and unambiguous (Test-MfEvidenceAcceptable).
+$ev = $null; $evProblems = New-Object System.Collections.Generic.List[string]
+if (-not (Test-Path -LiteralPath $EvidencePath)) { $evProblems.Add("no evidence file ($([IO.Path]::GetFileName($EvidencePath)))") }
+else {
+    try { $ev = Get-Content -LiteralPath $EvidencePath -Raw | ConvertFrom-Json } catch { $evProblems.Add("evidence file is not valid JSON: $($_.Exception.Message)") }
+    if ($null -ne $ev) { foreach ($x in @(Test-MfEvidenceAcceptable $ev)) { $evProblems.Add($x) } }
+}
+$allHash = ''; $headHash = ''
+try { $allHash = Get-MfWorkingTreeHash } catch { $evProblems.Add("the working-tree hash could not be computed: $($_.Exception.Message)") }
+if ($Phase -eq 'PrePush') { try { $headHash = Get-MfCommitTreeHash } catch { $evProblems.Add("the HEAD commit-tree hash could not be computed: $($_.Exception.Message)") } }
+if ($null -ne $ev -and $evProblems.Count -eq 0) {
+    # binding: PreCommit - the evidence describes the working tree that is about to be committed; PrePush - it describes the content that is
+    # ACTUALLY STORED in HEAD (git blob ids) and the working tree must still be the same (not an accidentally matching directory)
+    if ($Phase -eq 'PreCommit') { if ($ev.content_hash_end -cne $allHash) { $evProblems.Add('the tree CHANGED since the gate ran (evidence hash differs from the working tree)') } }
+    else {
+        if ($ev.content_hash_end -cne $headHash) { $evProblems.Add('the evidence does NOT describe the content stored in HEAD (committed tree differs from the tree the gate ran on)') }
+        if ($ev.content_hash_end -cne $allHash) { $evProblems.Add('the working tree differs from the tree the gate ran on') }
+    }
+}
+$evOk = ($evProblems.Count -eq 0)
+$evDetail = if ($evOk) { "evidence schema $($ev.schema): mode=full strict, pass=$($ev.pass) fail=0 blocked=0 not_run=0; tree hash $($ev.content_hash_end.Substring(0, 12)) == $(if ($Phase -eq 'PrePush') { 'HEAD commit content and working tree' } else { 'working tree' }) (start == end)" } else { ($evProblems | Select-Object -First 4) -join '; ' }
+Add-MfPub 'P14 full -Strict quality gate PASSED on exactly this tree (typed evidence, SHA-256 start == end == tree)' $evOk $evDetail
 
 # the authorization for this scope hash: delegated (D-109) or the legacy owner-manual approval
 $apOk = $false; $apDetail = 'no authorization record'
@@ -280,7 +324,9 @@ elseif (Test-Path -LiteralPath $approvalFile) {
         if (-not $ap.coordinator_acceptance -or "$($ap.coordinator_acceptance)".Length -lt 10) { $bad += 'coordinator acceptance not named' }
         if (-not $ap.commit_message_sha256) { $bad += 'no commit message hash' }
         if ($ap.base_commit -ne $localTrack -and $Phase -eq 'PreCommit') { $bad += "base commit $("$($ap.base_commit)".Substring(0, [Math]::Min(7, "$($ap.base_commit)".Length))) is not the current origin/main" }
-        if ($ap.content_hash -ne $allHash) { $bad += 'the tree content differs from the authorized content hash' }
+        if (-not (Test-MfSha256Hex $ap.content_hash)) { $bad += 'the record has no valid content hash' }
+        elseif ($Phase -eq 'PrePush') { if ($ap.content_hash -cne $headHash) { $bad += 'the content stored in HEAD differs from the authorized content hash' } }
+        elseif ($ap.content_hash -cne $allHash) { $bad += 'the tree content differs from the authorized content hash' }
         if ($Phase -eq 'PreCommit' -and -not $msgText) { $bad += 'a PreCommit check against a delegated record needs -CommitMessageFile (the exact message)' }
         if ($msgText -and (Get-MfSha256Text $msgText) -ne $ap.commit_message_sha256) { $bad += 'proposed commit message differs from the authorized one' }
         if ($Phase -eq 'PrePush') {

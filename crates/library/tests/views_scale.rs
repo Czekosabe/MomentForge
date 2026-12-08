@@ -216,12 +216,28 @@ fn run_scale(n: i64, limit_ms: f64) {
     }
 }
 
+// Task 024 (L-169): correctness and timing are separate tests (see org_scale.rs for the measurements): the correctness tests run in every `cargo test`
+// without a time limit, the timing tests keep the unchanged limits and are run by the required gate Q-22 (scripts/timing-gate.ps1), sequentially.
+const UNTIMED: f64 = f64::MAX;
+
 #[test]
-fn view_changes_on_1000_records_are_index_operations() {
+fn view_changes_on_1000_records_are_correct() {
+    run_scale(1_000, UNTIMED);
+}
+
+#[test]
+fn view_changes_on_50000_records_are_correct() {
+    run_scale(50_000, UNTIMED);
+}
+
+#[test]
+#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]
+fn view_changes_on_1000_records_meet_the_time_limit() {
     run_scale(1_000, 150.0);
 }
 
 #[test]
-fn view_changes_on_50000_records_are_index_operations() {
+#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]
+fn view_changes_on_50000_records_meet_the_time_limit() {
     run_scale(50_000, 400.0);
 }

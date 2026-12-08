@@ -943,6 +943,12 @@ pub(crate) struct ClipStmts<'t> {
     /// tags are new in schema 5, so the pre-Task-011 `fp1` re-add-at-path case has nothing to move).
     rekey_tags: rusqlite::Statement<'t>,
     rekey_collections: rusqlite::Statement<'t>,
+    // L-166(a): what could not move because the target identity already holds the same tag / membership is a DUPLICATE of it (the old identity is provably
+    // the same file here): the earlier `added_ms` is kept on the target, then the duplicate is removed, all inside the scan transaction
+    merge_tags_ms: rusqlite::Statement<'t>,
+    merge_tags_del: rusqlite::Statement<'t>,
+    merge_colls_ms: rusqlite::Statement<'t>,
+    merge_colls_del: rusqlite::Statement<'t>,
 }
 
 impl<'t> ClipStmts<'t> {
@@ -993,6 +999,20 @@ impl<'t> ClipStmts<'t> {
             rekey_tags: tx.prepare("UPDATE OR IGNORE clip_tags SET identity = ?2 WHERE identity = ?1")?,
             rekey_collections: tx
                 .prepare("UPDATE OR IGNORE collection_clips SET identity = ?2 WHERE identity = ?1")?,
+            merge_tags_ms: tx.prepare(
+                "UPDATE clip_tags SET added_ms = MIN(added_ms, (SELECT o.added_ms FROM clip_tags o WHERE o.identity = ?1 AND o.tag_id = clip_tags.tag_id))
+                 WHERE identity = ?2 AND tag_id IN (SELECT tag_id FROM clip_tags WHERE identity = ?1)",
+            )?,
+            merge_tags_del: tx.prepare(
+                "DELETE FROM clip_tags WHERE identity = ?1 AND tag_id IN (SELECT tag_id FROM clip_tags WHERE identity = ?2)",
+            )?,
+            merge_colls_ms: tx.prepare(
+                "UPDATE collection_clips SET added_ms = MIN(added_ms, (SELECT o.added_ms FROM collection_clips o WHERE o.identity = ?1 AND o.collection_id = collection_clips.collection_id))
+                 WHERE identity = ?2 AND collection_id IN (SELECT collection_id FROM collection_clips WHERE identity = ?1)",
+            )?,
+            merge_colls_del: tx.prepare(
+                "DELETE FROM collection_clips WHERE identity = ?1 AND collection_id IN (SELECT collection_id FROM collection_clips WHERE identity = ?2)",
+            )?,
         })
     }
 
@@ -1071,6 +1091,12 @@ impl<'t> ClipStmts<'t> {
         {
             self.rekey_tags.execute(params![prev, w.identity])?;
             self.rekey_collections.execute(params![prev, w.identity])?;
+            // what stayed under the old identity is an exact duplicate of what the new identity already has: merge it (earlier `added_ms` wins),
+            // never leave an invisible orphan (L-166a); `user_data` (note, game) is NOT merged: two different values are never decided here
+            self.merge_tags_ms.execute(params![prev, w.identity])?;
+            self.merge_tags_del.execute(params![prev, w.identity])?;
+            self.merge_colls_ms.execute(params![prev, w.identity])?;
+            self.merge_colls_del.execute(params![prev, w.identity])?;
             self.rekey_user.execute(params![prev, w.identity])?;
         }
         // a file that is new to the library (folder re-added) but whose pre-Task-011 fingerprint still owns user data at this very path

@@ -174,6 +174,11 @@ Od Phase 02-A kod produktowy leży w `crates/` obok eksperymentalnego `poc/`. Do
 * **GATE-R01** (stabilność Q-10): `run-task014-gate.ps1`; przyczyna niestabilności = ponowne użycie PID (test identyfikuje proces parą pid + czas utworzenia).
 * **Oficjalny przebieg = zamrożona generacja** (§4a): nie wolno użyć ani zastąpić artefaktów poprzedniej generacji.
 
+## 14. Task 024 — bramka testów czasowych Q-22 i wiązanie dowodu Strict z drzewem
+
+* **Q-22** (`scripts/timing-gate.ps1`, [ADR 0056](adr/0056-hevc-source-and-evidence-integrity.md), L-169): testy czasowe (`*_meet_the_time_limit`, `#[ignore]` w równoległym `cargo test`) są uruchamiane **sekwencyjnie** w debug (a w trybie full także w release), z zmierzonym obciążeniem maszyny. Werdykt: PASS; FAIL na cichej maszynie; BLOCKED na zajętej (kod 2); FAIL, gdy nie uruchomiono żadnego testu. **Bez automatycznego powtarzania do skutku**, limity (150/400 ms, zbiorczo 5 s) bez zmian. Testy poprawności (bez limitu czasu) działają w każdym `cargo test`. Testy zachowania reguły werdyktu: TIM-1…4 w `scripts/test-gates.ps1`.
+* **Dowód Strict związany z drzewem** (L-168): `scripts/mf-evidence.ps1` waliduje skrót (jedna linia, 64 znaki hex, kod wyjścia) i pola dowodu schema 2; `check-publication.ps1` (`Authorize`/`PreCommit`/`PrePush`) odrzuca dowód dla innego drzewa lub innej treści commita. Testy PUB-39…59 w `scripts/test-publication.ps1`; test zachowania parametru `-CommitDelta` (D11) w `test-gates.ps1`.
+
 ## 13. Task 015 — strażnik zasobów RES-01 (Q-21), zamrożone generacje i pomiary eksportu
 
 * **RES-01 / Q-21** (`scripts/resource-guard.ps1`, [ADR 0038](adr/0038-resource-guard-res01.md)): przed kosztownymi operacjami sprawdza dostępną pamięć, commit i wolny dysk wg **kryteriów zarejestrowanych z góry** (start: ≥ 8192 MB dostępnej pamięci, commit ≤ 75 %, wolny dysk; przerwanie: < 2560 MB lub commit > 92 %). `quality.ps1` (tryby full/measure = ciężkie, quick = lekkie) i `test-gates.ps1` wywołują precheck automatycznie (`BLOCKED`, kod 2, gdy zasobów brakuje — bez uruchamiania czegokolwiek); `-Action Run` uruchamia proces potomny, sprawdza zasoby co 2 s i przerywa **wyłącznie własne drzewo** (PID + czas utworzenia). Testy: `scripts/test-resource-guard.ps1` (12 przypadków, 12/12 PASS). Dziennik: `perf-results/task015/guard/resource-guard.jsonl` (poza Git).

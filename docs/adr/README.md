@@ -68,3 +68,4 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0053](0053-experimental-smart-render-and-access-proof.md) | Dowód punktów dostępu z tablic próbek i eksperymentalny moduł smart-render (D-123…D-126) | **Przyjęty jako eksperyment** (Task 021) |
 | [0054](0054-safe-exact-seek-and-smart-render-publication.md) | Bezpieczny dokładny seek i kontrakt publikacji smart rendering (D-127…D-130) | **Przyjęty** (Task 022; smart rendering nadal eksperyment) |
 | [0055](0055-clip-organization-and-smart-collections.md) | Organizacja klipów, kolekcje inteligentne i grupowanie (D-131…D-137) | **Przyjęty** (Task 023) |
+| [0056](0056-hevc-source-and-evidence-integrity.md) | HEVC jako źródło edycji, integralność dowodu publikacji, rozdzielenie poprawności od czasu (D-139…D-143) | **Przyjęty** (Task 024) |

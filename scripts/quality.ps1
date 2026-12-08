@@ -58,8 +58,14 @@ $LogoRel = 'assets/branding/Logo MomentForge.png'
 $ExpectedIconSha256 = '6C3D3FBF2EEB7FD6337CBFD931293F911D2E83C8072E6D86AD280939D530D19B'   # Task 019: the official application icon symbol (read only)
 $IconRel = 'assets/branding/ikona momentforge.png'
 $results = [System.Collections.Generic.List[object]]::new()
-# Task 014: repository content hash at the START of the run (evidence is valid only if the tree is unchanged at the end)
-$mfHashStart = if (Test-Path -LiteralPath (Join-Path $Root '.git')) { & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-publication.ps1') -Action ContentHash -Root $Root } else { '' }
+# Task 014: repository content hash at the START of the run (evidence is valid only if the tree is unchanged at the end).
+# Task 024 (L-168): obtained and VALIDATED by scripts/mf-evidence.ps1 (exit code, exactly one 64-hex SHA-256); -Root is never passed for this repository
+# (the checker refuses test-only overrides, and its REFUSED sentence used to be stored as the "hash" in commits 16-20). A failure is recorded, not stored.
+. (Join-Path $PSScriptRoot 'mf-evidence.ps1')
+$mfChecker = Join-Path $PSScriptRoot 'check-publication.ps1'
+$mfIsGit = Test-Path -LiteralPath (Join-Path $Root '.git')
+$mfHashStart = ''; $mfHashProblem = ''
+if ($mfIsGit) { try { $mfHashStart = Get-MfContentHashViaChecker -Root $Root -CheckerPath $mfChecker } catch { $mfHashProblem = "at start: $($_.Exception.Message)" } }
 
 function Add-Check {
     param([string]$Id, [string]$Name, [bool]$InMode, [bool]$Required, [scriptblock]$Body, [string]$Cmd = '')
@@ -317,6 +323,18 @@ Add-Check 'Q-20' 'no GitHub Actions workflows, update bots or external CI/CD con
     if ($LASTEXITCODE -eq 0) { @{ Status = 'PASS'; Detail = (Tail $o 1) } } else { @{ Status = 'FAIL'; Detail = (Tail $o 2) } }
 } 'scripts/check-no-workflows.ps1'
 
+# ---- Q-22 controlled timing tests (Task 024, L-169) -------------------------------------------------------------------
+# The timing tests of the library (p95 limits unchanged) are #[ignore]d in the parallel `cargo test` (Q-07/Q-10 run their correctness twins) and run HERE
+# one at a time with the machine load measured: a miss on a quiet machine is FAIL, on a busy one BLOCKED (inconclusive), never auto-repeated.
+Add-Check 'Q-22' 'controlled timing tests: sequential, machine load measured (scripts/timing-gate.ps1; debug, plus release in full)' $codeModes $true {
+    if (-not $cargoOk) { return Blocked-NoCargo }
+    $targs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'timing-gate.ps1'), '-Root', $Root)
+    if ($full) { $targs += '-Release' }
+    $o = & pwsh @targs 2>&1 | Out-String; $c = $LASTEXITCODE
+    $d = (($o -split "`r?`n" | Where-Object { $_ -match '^TIMING' }) -join ' | ')
+    if (-not $d) { $d = Tail $o 3 }
+    switch ($c) { 0 { @{ Status = 'PASS'; Detail = $d } } 2 { @{ Status = 'BLOCKED'; Detail = "inconclusive, the machine was busy: $d" } } default { @{ Status = 'FAIL'; Detail = $d } } }
+} 'scripts/timing-gate.ps1'
 # ---- Q-17 no leftover test processes ------------------------------------------------------------------------------
 Add-Check 'Q-17' 'no leftover test processes (mf-target / mf-harness / mf-source / mf-capture / mf-worker(-dgpu) / mf-supervisor / mf-encode(-dgpu))' $true $true {
     $left = @(Get-Process -Name 'mf-target', 'mf-harness', 'mf-source', 'mf-capture', 'mf-worker', 'mf-worker-dgpu', 'mf-supervisor', 'mf-fake-worker', 'mf-encode', 'mf-encode-dgpu' -ErrorAction SilentlyContinue)
@@ -337,16 +355,25 @@ Write-Host ("SUMMARY: PASS={0} FAIL={1} BLOCKED={2} NOT RUN={3} N/A={4} | requir
 if ($Json) { $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Json -Encoding utf8 }
 # Task 014 (PUB-R01): evidence of THIS run bound to the content of the repository (read by scripts/check-publication.ps1)
 $mfEvidenceCode = if ($fail -gt 0) { 1 } elseif (@($results | Where-Object { $_.Status -ne 'N/A' }).Count -eq 0) { 2 } elseif ($bad -gt 0) { 2 } else { 0 }
-if (Test-Path -LiteralPath (Join-Path $Root '.git')) {
-    $mfHashEnd = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-publication.ps1') -Action ContentHash -Root $Root
-    $mfEvidenceDir = Join-Path $Root 'perf-results'
-    New-Item -ItemType Directory -Path $mfEvidenceDir -Force | Out-Null
+$mfIntegrityFail = $false
+if ($mfIsGit) {
+    $mfHashEnd = ''
+    try { $mfHashEnd = Get-MfContentHashViaChecker -Root $Root -CheckerPath $mfChecker } catch { $mfHashProblem = (($mfHashProblem, "at end: $($_.Exception.Message)") | Where-Object { $_ }) -join '; ' }
+    $mfIntegrity = if ($mfHashProblem) { "tree hash unavailable ($mfHashProblem)" } elseif ($mfHashStart -cne $mfHashEnd) { 'the tree CHANGED while the gate was running (start hash differs from end hash)' } else { 'ok' }
+    if ($mfIntegrity -ne 'ok') {
+        # evidence that cannot be bound to an unchanged tree is never a valid PASS: the record says exit_code 1 and this run exits 1
+        $mfIntegrityFail = $true; $mfEvidenceCode = 1
+        Write-Host "[EVIDENCE] FAIL  quality evidence is NOT valid: $mfIntegrity"
+    }
     $mfEvidenceName = "last-quality-$Mode$(if ($Strict) { '-strict' }).json"
-    [pscustomobject]@{ mode = $Mode; strict = $Strict.IsPresent; finished = (Get-Date).ToString('o'); exit_code = $mfEvidenceCode; pass = (& $count 'PASS'); fail = $fail; blocked = (& $count 'BLOCKED'); not_run = (& $count 'NOT RUN'); na = (& $count 'N/A'); content_hash_start = $mfHashStart; content_hash_end = $mfHashEnd } |
-        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $mfEvidenceDir $mfEvidenceName) -Encoding utf8
+    $mfHead = "$(& git -C $Root rev-parse HEAD 2>$null | Select-Object -First 1)"
+    $mfRecord = New-MfEvidenceRecord -Mode $Mode -Strict ([bool]$Strict.IsPresent) -ExitCode $mfEvidenceCode -Pass (& $count 'PASS') -Fail $fail -Blocked (& $count 'BLOCKED') -NotRun (& $count 'NOT RUN') -Na (& $count 'N/A') `
+        -HashStart $mfHashStart -HashEnd $mfHashEnd -Only $Only -Skip $Skip -CommitDelta $CommitDelta -Integrity $mfIntegrity -Head $mfHead `
+        -Checks @($results | ForEach-Object { [ordered]@{ id = $_.Id; status = $_.Status } })
+    Save-MfEvidenceRecord -Record $mfRecord -Path (Join-Path (Join-Path $Root 'perf-results') $mfEvidenceName)
 }
 $executed = @($results | Where-Object { $_.Status -ne 'N/A' }).Count
-if ($fail -gt 0) { exit 1 }
+if ($fail -gt 0 -or $mfIntegrityFail) { exit 1 }
 if ($executed -eq 0) { Write-Host 'NO CHECK WAS EXECUTED (unknown ids in -Only?) - this is NOT a pass.'; exit 2 }
 if ($bad -gt 0) { exit 2 }
 exit 0

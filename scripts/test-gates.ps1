@@ -45,7 +45,10 @@ function New-Copy([string]$name) {
     return $dst
 }
 
-function Invoke-Quality([string]$copy, [string[]]$qargs) {
+# Task 024 (D11 by behaviour): every nested quality.ps1 / check-docs.ps1 call records the argument list it was really started with, per control id.
+$script:MfInvocations = [System.Collections.Generic.List[object]]::new()
+function Invoke-Quality([string]$copy, [string[]]$qargs, [string]$Tag = '') {
+    $script:MfInvocations.Add([pscustomobject]@{ tag = $Tag; tool = 'quality'; args = @($qargs) })
     $out = & pwsh -NoProfile -File (Join-Path $copy 'scripts/quality.ps1') -Root $copy @qargs 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Out = $out }
 }
@@ -86,7 +89,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 # ---------- positive control: the pristine tree must pass the quick gate ----------
 $copy = New-Copy 'P0'
 try {
-    $r = Invoke-Quality $copy @('-Mode', 'quick', '-CommitDelta', "$CommitDelta")
+    $r = Invoke-Quality $copy @('-Mode', 'quick', '-CommitDelta', "$CommitDelta") 'P0'
     $ok = $r.Code -eq 0
     $rows.Add([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[P0] {0,-4} positive control (pristine copy, quick gate) -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code)
@@ -103,7 +106,7 @@ Test-Case 'N6' 'documentation error (broken anchor)' 'Q-01' 'FAIL' 1 { param($c)
 Test-Case 'N7' 'official logo modified' 'Q-03' 'FAIL' 1 { param($c) [System.IO.File]::AppendAllText((Join-Path $c 'assets/branding/Logo MomentForge.png'), 'x') } @('-Only', 'Q-03')
 Test-Case 'N7b' 'official application icon modified' 'Q-03' 'FAIL' 1 { param($c) [System.IO.File]::AppendAllText((Join-Path $c 'assets/branding/ikona momentforge.png'), 'x') } @('-Only', 'Q-03')
 Test-Case 'N8' 'external dependency missing from the register' 'Q-12' 'FAIL' 1 { param($c) $p = Join-Path $c 'docs/DEPENDENCIES.md'; Set-Content -LiteralPath $p -Value ((Get-Content -LiteralPath $p) | Where-Object { $_ -notmatch '^\|\s*`?windows-link`?\s*\|' }) -Encoding utf8 } @('-Only', 'Q-12')
-Test-Case 'N9' 'mandatory tool missing (no Rust toolchain for this user profile)' 'Q-06' 'BLOCKED' 2 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $c '_emptyhome') | Out-Null } @('-Only', 'Q-06') @{ USERPROFILE = (Join-Path $work 'N9\_emptyhome'); PATH = (($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' -and $_ -notmatch 'rustup' }) -join ';') }
+Test-Case 'N9' 'mandatory tool missing (no Rust toolchain for this user profile)' 'Q-06' 'BLOCKED' 2 { param($c) New-Item -ItemType Directory -Force -Path (Join-Path $work '_emptyhome-N9') | Out-Null } @('-Only', 'Q-06') @{ USERPROFILE = (Join-Path $work '_emptyhome-N9'); PATH = (($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' -and $_ -notmatch 'rustup' }) -join ';') }
 Test-Case 'N10' 'mandatory check explicitly not executed (-Skip)' 'Q-07' 'NOT RUN' 2 { param($c) } @('-Only', 'Q-07', '-Skip', 'Q-07')
 # Task 003: Q-13/Q-14 are REQUIRED in full mode (they were advisory in P01-0, expectation was exit 0). A missing auditor is BLOCKED and the gate exits 2.
 Test-Case 'N11' 'supply-chain tool not installed must NOT count as a pass (required since Task 003)' 'Q-13' 'BLOCKED' 2 { param($c) } @('-Mode', 'full', '-Only', 'Q-13')
@@ -169,6 +172,7 @@ if (Test-Path -LiteralPath $harness) {
 # ---------- documentation gate behaviour AFTER Rust code exists (task 4.4) ----------
 $cd = Join-Path $Root 'scripts/check-docs.ps1'
 function Test-Docs([string]$id, [string]$desc, [string]$root, [string[]]$dargs, [int]$expectExit, [string]$expectLine) {
+    $script:MfInvocations.Add([pscustomobject]@{ tag = $id; tool = 'check-docs'; args = @($dargs) })
     $out = & pwsh -NoProfile -File $cd -Root $root @dargs 2>&1 | Out-String
     $code = $LASTEXITCODE
     $ok = ($code -eq $expectExit) -and ($out -match [regex]::Escape($expectLine))
@@ -204,14 +208,25 @@ try {
     Test-Docs 'D10' 'DOC-07: a delta other than 0/1 is refused (no loophole)' $copy @('-Mode', 'Current', '-CommitDelta', '2') 1 'CommitDelta'
 } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
 
-# D11 (Task 021): the positive controls on the REAL tree must forward -CommitDelta (Task 019 and 020: P0/D1 failed before the guarded commit only because they ran with delta 0
-# while PROJECT_STATE declared actual+1). A static guard on this script itself: a future edit that drops the forwarding fails here.
-$selfText = Get-Content -LiteralPath $PSCommandPath -Raw -Encoding utf8
-$fwd = ([regex]::Matches($selfText, '''-CommitDelta'', "\$CommitDelta"')).Count
-$okD11 = $fwd -ge 2 -and $selfText.Contains('[ValidateRange(0, 1)][int]$CommitDelta')
-$rows.Add([pscustomobject]@{ id = 'D11'; defect = 'positive controls P0 and D1 forward -CommitDelta'; check = 'test-gates'; expected = '>= 2 forwardings'; observed = "$fwd forwardings"; result = $(if ($okD11) { 'PASS' } else { 'FAIL' }) })
-Write-Host ('[D11] {0,-4} positive controls P0 and D1 forward -CommitDelta ({1} forwardings)' -f $(if ($okD11) { 'PASS' } else { 'FAIL' }), $fwd)
-
+# D11 (Task 021, rewritten in Task 024 as a test of BEHAVIOUR): the positive controls on the REAL tree (P0 = quick gate, D1 = docs gate) must be STARTED with
+# -CommitDelta equal to this run's parameter (Tasks 019/020: they failed before the guarded commit only because they ran with delta 0 while PROJECT_STATE
+# declared actual+1). The previous version searched the text of this script, which proves neither that the arguments reach the tools nor that the value is
+# right; this one inspects the argument lists the two controls were really started with (recorded by Invoke-Quality / Test-Docs above) and applies the
+# same rule to a deliberately broken control list, so the check itself is shown to be able to fail.
+function Get-MfForwardedDelta([object[]]$Log, [string]$Tag) {
+    $e = @($Log | Where-Object { $_.tag -eq $Tag })
+    if ($e.Count -ne 1) { return "no single invocation recorded for $Tag ($($e.Count))" }
+    $a = @($e[0].args); $i = [Array]::IndexOf($a, '-CommitDelta')
+    if ($i -lt 0 -or $i + 1 -ge $a.Count) { return "$Tag was started without -CommitDelta" }
+    $a[$i + 1]
+}
+$fwdP0 = Get-MfForwardedDelta $script:MfInvocations 'P0'
+$fwdD1 = Get-MfForwardedDelta $script:MfInvocations 'D1'
+$brokenLog = @([pscustomobject]@{ tag = 'P0'; tool = 'quality'; args = @('-Mode', 'quick') }, [pscustomobject]@{ tag = 'D1'; tool = 'check-docs'; args = @('-Mode', 'Current', '-CommitDelta', '0') })
+$canFail = ((Get-MfForwardedDelta $brokenLog 'P0') -like '*without -CommitDelta') -and ((Get-MfForwardedDelta $brokenLog 'D1') -eq '0')
+$okD11 = ("$fwdP0" -eq "$CommitDelta") -and ("$fwdD1" -eq "$CommitDelta") -and $canFail
+$rows.Add([pscustomobject]@{ id = 'D11'; defect = 'positive controls P0 and D1 are started with -CommitDelta = the run parameter (behaviour)'; check = 'test-gates'; expected = "P0 and D1 started with -CommitDelta $CommitDelta; the rule rejects a control started without it"; observed = "P0: $fwdP0; D1: $fwdD1; rule can fail: $canFail"; result = $(if ($okD11) { 'PASS' } else { 'FAIL' }) })
+Write-Host ('[D11] {0,-4} positive controls P0 and D1 were started with -CommitDelta {1} (observed P0={2}, D1={3}; the rule rejects a control without it: {4})' -f $(if ($okD11) { 'PASS' } else { 'FAIL' }), $CommitDelta, $fwdP0, $fwdD1, $canFail)
 # ---------- Q-16 / measurement orchestrator (Task 004, P010R-08 closure) ----------
 . (Join-Path $Root 'scripts/measure-lib.ps1')
 function Test-Fn([string]$id, [string]$desc, [scriptblock]$body) {
@@ -222,6 +237,13 @@ function Test-Fn([string]$id, [string]$desc, [scriptblock]$body) {
 $cargoOut = "running 3 tests`ntest win::tests::alpha ... ok`ntest analysis::tests::beta ... ok`ntest gamma_test ... ok`n`ntest result: ok. 3 passed; 0 failed; 0 ignored`n`nrunning 1 test`ntest delta ... ok`ntest result: ok. 1 passed; 0 failed`n"
 Test-Fn 'N27' 'test-name matcher: names with module prefixes and without are found; counts are summed' { ((Get-MissingNamedTests $cargoOut @('alpha', 'beta', 'gamma_test', 'delta')).Count -eq 0) -and ((Get-PassedTestCount $cargoOut) -eq 4) }
 Test-Fn 'N28' 'test-name matcher: a test that never ran is reported missing' { (Get-MissingNamedTests $cargoOut @('alpha', 'never_ran')) -contains 'never_ran' }
+# Q-22 (Task 024, L-169): the verdict rule of the controlled timing step. The rule must be able to FAIL (quiet machine, limit missed), to be INCONCLUSIVE
+# (busy machine, limit missed) and must never turn "no test ran" into a pass; a pass on a loaded machine stays a pass (it only means the limit was met anyway).
+. (Join-Path $PSScriptRoot 'timing-gate.ps1')
+Test-Fn 'TIM-1' 'timing verdict: limits met -> PASS, also on a busy machine' { ((Get-MfTimingVerdict -Passed $true -TestsRun 4 -MeanCpuPct 5) -eq 'PASS') -and ((Get-MfTimingVerdict -Passed $true -TestsRun 4 -MeanCpuPct 95) -eq 'PASS') }
+Test-Fn 'TIM-2' 'timing verdict: limit missed on a QUIET machine -> FAIL (a real regression is never excused)' { ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 10) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 40) -eq 'FAIL') }
+Test-Fn 'TIM-3' 'timing verdict: limit missed on a BUSY machine -> BLOCKED (inconclusive, neither PASS nor FAIL)' { ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 40.1) -eq 'BLOCKED') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 100) -eq 'BLOCKED') }
+Test-Fn 'TIM-4' 'timing verdict: no test ran (exit 0 or not, quiet or busy) -> FAIL, never PASS' { ((Get-MfTimingVerdict -Passed $true -TestsRun 0 -MeanCpuPct 5) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 0 -MeanCpuPct 99) -eq 'FAIL') }
 Test-Fn 'N29' 'test-name matcher: FAILED / ignored / longer-name / other-suffix lines never count as ok' {
     $o = "test a ... FAILED`ntest b ... ignored`ntest c_longer ... ok`ntest d::notmatching_d ... ok`n"
     (Get-MissingNamedTests $o @('a', 'b', 'c', 'd')).Count -eq 4

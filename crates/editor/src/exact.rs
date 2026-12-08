@@ -145,7 +145,7 @@ impl std::fmt::Display for Unsupported {
         match self {
             Unsupported::SourceCodec(c) => write!(
                 f,
-                "exact save supports H.264 sources in this version; this file is {c} (use the fast save, or wait for HEVC support)"
+                "exact save supports H.264 sources in this version; this file is {c} (not verified for the exact save: use the export, which re-encodes HEVC to H.264 or HEVC, or the fast save)"
             ),
             Unsupported::Container(c) => {
                 write!(f, "exact save does not support the container '{c}'")
@@ -268,6 +268,37 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a.max(1) } else { gcd(b, a % b) }
 }
 
+/// The audio filters that cut one track to one range, put it at the segment's start, fill the gaps with silence and force the exact length.
+///
+/// The filter graph of an audio input runs in sample ticks (1/sample rate), so a time base that IS a sample rate (MP4: 1/48000) gives exact integer cuts
+/// (`start_pts`, in samples). A coarse base (Matroska: 1/1000, milliseconds) is NOT the filter's base: the same numbers would be read as samples and cut
+/// 48 times too early, leaving a fraction of a second of audio (Task 024: every export from a Matroska source failed its own audio check). For a coarse
+/// base the cut is stated in seconds (`start`/`end`, `PTS-<s>/TB`), which the filters convert with the real base; nothing else changes.
+fn audio_cut(
+    abase: TimeBase,
+    start: Time,
+    end: Time,
+    dur: Time,
+    gain: &str,
+) -> Result<String, String> {
+    if abase.den() >= 8000 {
+        let a0 = ticks(start, abase, Rounding::Nearest)?;
+        let a1 = ticks(end, abase, Rounding::Nearest)?;
+        let len = ticks(dur, abase, Rounding::Nearest)?;
+        return Ok(format!(
+            "atrim=start_pts={a0}:end_pts={a1},asetpts=PTS-{a0},aresample=async=1:first_pts=0,apad,atrim=end_pts={len}{gain},asetpts=N/SR/TB"
+        ));
+    }
+    let nano = TimeBase::new(1, 1_000_000_000).map_err(|e| e.to_string())?;
+    let secs = |t: Time| -> Result<String, String> {
+        let n = ticks(t, nano, Rounding::Nearest)?.max(0);
+        Ok(format!("{}.{:09}", n / 1_000_000_000, n % 1_000_000_000))
+    };
+    let (s0, s1, len) = (secs(start)?, secs(end)?, secs(dur)?);
+    Ok(format!(
+        "atrim=start={s0}:end={s1},asetpts=PTS-{s0}/TB,aresample=async=1:first_pts=0,apad,atrim=end={len}{gain},asetpts=N/SR/TB"
+    ))
+}
 /// The filter graph of one output file (see the module documentation). Pure: no I/O.
 ///
 /// Video: every segment is cut by `trim` and moved to its planned place on the output timeline (`setpts`), then the segments are merged by `interleave`
@@ -336,22 +367,18 @@ pub fn filter_graph(
                     })
                 })
                 .ok_or("unknown audio time base")?;
-            let a0 = ticks(seg.start, abase, Rounding::Nearest)?;
-            let a1 = ticks(seg.end, abase, Rounding::Nearest)?;
-            let len = ticks(dur, abase, Rounding::Nearest)?;
             let gain = if (track.gain - 1.0).abs() > f32::EPSILON {
                 format!(",volume={:.6}", track.gain)
             } else {
                 String::new()
             };
+            let cut = audio_cut(abase, seg.start, seg.end, dur, &gain)?;
             let label = if n == 1 {
                 format!("aout{k}")
             } else {
                 format!("a{i}_{k}")
             };
-            g.push_str(&format!(
-                "[{i}:{si}]atrim=start_pts={a0}:end_pts={a1},asetpts=PTS-{a0},aresample=async=1:first_pts=0,apad,atrim=end_pts={len}{gain},asetpts=N/SR/TB[{label}];\n"
-            ));
+            g.push_str(&format!("[{i}:{si}]{cut}[{label}];\n"));
         }
     }
     if n > 1 {
@@ -1113,6 +1140,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bad);
     }
 
+    /// Task 024: the audio cut of a Matroska source (millisecond time base) must not be read as samples.
+    #[test]
+    fn the_audio_cut_of_a_millisecond_time_base_is_stated_in_seconds_and_a_sample_base_is_unchanged()
+     {
+        let ms = TimeBase::new(1, 1000).unwrap();
+        let g = audio_cut(
+            ms,
+            Time::from_millis(2033),
+            Time::from_millis(6033),
+            Time::from_millis(4000),
+            "",
+        )
+        .unwrap();
+        assert!(
+            g.starts_with("atrim=start=2.033000000:end=6.033000000,asetpts=PTS-2.033000000/TB,"),
+            "{g}"
+        );
+        assert!(
+            g.contains("apad,atrim=end=4.000000000,asetpts=N/SR/TB"),
+            "{g}"
+        );
+        assert!(
+            !g.contains("start_pts"),
+            "no tick numbers of the wrong base: {g}"
+        );
+        let sr = TimeBase::new(1, 48_000).unwrap();
+        let g = audio_cut(
+            sr,
+            Time::from_millis(2000),
+            Time::from_millis(6000),
+            Time::from_millis(4000),
+            ",volume=0.500000",
+        )
+        .unwrap();
+        assert_eq!(
+            g,
+            "atrim=start_pts=96000:end_pts=288000,asetpts=PTS-96000,aresample=async=1:first_pts=0,apad,atrim=end_pts=192000,volume=0.500000,asetpts=N/SR/TB"
+        );
+    }
     #[test]
     fn the_decode_check_counts_pictures_without_changing_them() {
         // Task 017-S (L-109): the check reports the number of pictures the DECODER produced; no picture may be repeated or dropped on the way to the null muxer

@@ -21,7 +21,7 @@
 | 08 | Performance & Reliability | 02–07 | NOT STARTED |
 | 09 | Release & Integrations | 08 | NOT STARTED |
 
-*Stan bieżący (2026-12-07):* kolumna „Status” dla faz 01–02 zawiera wpisy historyczne z czasu ich realizacji. Poza numeracją faz rozwijano bibliotekę i edytor (Task 017–023: UX, praktyczna walidacja, smart rendering jako eksperyment, **organizacja biblioteki — tagi, notatki, kolekcje ręczne i inteligentne, grupowanie, operacje zbiorcze; Task 023, [raport](phases/ADVANCED_LIBRARY_ORGANIZATION.md)**). Nagrywanie (06), Instant Replay (07), Game Discovery i instalator pozostają niezaczęte i wymagają osobnych zadań.
+*Stan bieżący (2026-12-07):* kolumna „Status” dla faz 01–02 zawiera wpisy historyczne z czasu ich realizacji. Poza numeracją faz rozwijano bibliotekę i edytor (Task 017–024: UX, praktyczna walidacja, smart rendering jako eksperyment, **organizacja biblioteki — tagi, notatki, kolekcje ręczne i inteligentne, grupowanie, operacje zbiorcze; Task 023, [raport](phases/ADVANCED_LIBRARY_ORGANIZATION.md)**). Nagrywanie (06), Instant Replay (07), Game Discovery i instalator pozostają niezaczęte i wymagają osobnych zadań.
 
 ---
 

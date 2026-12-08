@@ -376,10 +376,11 @@ pub fn validate(
 
     // source: no implicit colour conversion, no silent codec change
     let v = &source.video;
-    if v.codec != "h264" {
+    // H.264 since Task 014; HEVC (Main, 8-bit, SDR, 4:2:0 - the checks below stay in force) since Task 024 (HEVC-EXP-R)
+    if !matches!(v.codec.as_str(), "h264" | "hevc") {
         problems.push(Problem::SourceNotSupported {
             why: format!(
-                "wideo źródłowe to {} (eksport w tej wersji obsługuje źródła H.264; zapis szybki działa dla innych kodeków)",
+                "wideo źródłowe to {} (eksport w tej wersji obsługuje źródła H.264 i HEVC; zapis szybki działa dla innych kodeków)",
                 v.codec
             ),
         });
@@ -694,11 +695,43 @@ mod tests {
             (|s: &mut Source| s.video.hdr = true) as fn(&mut Source),
             |s| s.video.bit_depth = 10,
             |s| s.video.chroma_420 = false,
-            |s| s.video.codec = "hevc".into(),
+            |s| s.video.codec = "av1".into(),
+            |s| s.video.codec = "vp9".into(),
         ] {
             let mut s = src();
             mutate(&mut s);
             let err = validate(&ExportRequest::default(), &s, &all_verified()).unwrap_err();
+            assert!(
+                err.iter()
+                    .any(|p| matches!(p, Problem::SourceNotSupported { .. })),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// Task 024: an 8-bit SDR 4:2:0 HEVC source is exported like an H.264 one (to H.264 or HEVC); the colour checks apply to it unchanged.
+    #[test]
+    fn a_plain_hevc_source_is_accepted_and_its_colour_limits_stay() {
+        let mut s = src();
+        s.video.codec = "hevc".into();
+        for codec in [
+            crate::request::VideoCodec::H264,
+            crate::request::VideoCodec::Hevc,
+        ] {
+            let r = ExportRequest {
+                video_codec: codec,
+                ..ExportRequest::default()
+            };
+            assert!(validate(&r, &s, &all_verified()).is_ok(), "{codec:?}");
+        }
+        for mutate in [
+            (|s: &mut Source| s.video.hdr = true) as fn(&mut Source),
+            |s| s.video.bit_depth = 10,
+            |s| s.video.chroma_420 = false,
+        ] {
+            let mut bad = s.clone();
+            mutate(&mut bad);
+            let err = validate(&ExportRequest::default(), &bad, &all_verified()).unwrap_err();
             assert!(
                 err.iter()
                     .any(|p| matches!(p, Problem::SourceNotSupported { .. })),

@@ -140,6 +140,19 @@ pub struct CondDraft {
     pub text: String,
     /// Chosen tag ids / the collection id.
     pub ids: Vec<i64>,
+    /// L-166(b): the EXACT stored number of a numeric condition loaded from a saved rule, with the property and the text the editor showed for it. The
+    /// editor shows a size in MiB with three decimals (`10 000 000 B` is `9.537`), so re-reading the shown text would silently change the meaning of a
+    /// rule that is opened and saved again without a change; while property and text are untouched the exact number is kept.
+    orig: ExactValue,
+}
+
+/// The bookkeeping of [CondDraft::orig]; it is NOT part of what a draft is equal to (two drafts that look the same are the same draft).
+#[derive(Clone, Debug, Default)]
+struct ExactValue(Option<(Field, String, i64)>);
+impl PartialEq for ExactValue {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl CondDraft {
@@ -150,10 +163,17 @@ impl CondDraft {
             op: usize::from(matches!(field, Field::Name | Field::Note)),
             text: String::new(),
             ids: Vec::new(),
+            orig: ExactValue(None),
         }
     }
 
     fn num(&self) -> Result<i64, String> {
+        if let Some((f, shown, exact)) = &self.orig.0
+            && *f == self.field
+            && *shown == self.text
+        {
+            return Ok(*exact);
+        }
         let t = self.text.trim().replace(',', ".");
         let v: f64 = t
             .parse()
@@ -302,6 +322,7 @@ impl CondDraft {
                     _ => *v as f64,
                 };
                 d.text = trim_num(shown);
+                d.orig = ExactValue(Some((d.field, d.text.clone(), *v)));
             }
             Cond::Date(p, s) => {
                 d.field = match p {
@@ -897,6 +918,97 @@ mod tests {
         };
         let r = d.to_rule().expect("rule");
         assert_eq!(Draft::from_rule(&r).expect("back"), d);
+    }
+
+    /// ORG-RULE-ROUNDTRIP-R (L-166b): a saved numeric rule that is opened and saved again WITHOUT being edited keeps its exact stored number, whatever unit
+    /// it was written in (bytes, decimal MB, MiB); an edit replaces it by the typed value.
+    #[test]
+    fn an_untouched_numeric_rule_keeps_its_exact_value_in_bytes_mb_and_mib() {
+        let mib = 1_048_576_i64;
+        let values: [i64; 12] = [
+            0,
+            1,
+            1_048_575,   // one byte below 1 MiB
+            mib,         // 1 MiB
+            1_048_577,   // one byte above
+            10_000_000,  // 10 MB written in bytes: 9.5367... MiB, shown as 9.537
+            25_000_000,  // 25 MB
+            26_214_400,  // 25 MiB exactly
+            100_000_000, // 100 MB
+            100 * mib,
+            4_294_967_296,  // 4 GiB
+            10_000_000_000, // 10 GB
+        ];
+        for v in values {
+            for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Eq, CmpOp::Ge, CmpOp::Gt] {
+                let rule = Rule::All(vec![Rule::Cond(Cond::Num(NumProp::Size, op, v))]); // the editor's canonical top level is an AND list
+                let draft = Draft::from_rule(&rule).expect("opens in the editor");
+                assert_eq!(
+                    draft.to_rule().expect("saves"),
+                    rule,
+                    "size {op:?} {v} B must survive open + save unchanged"
+                );
+            }
+        }
+        // durations (ms) and frame rates (milli-fps) are scaled the same way and are protected the same way
+        for rule in [
+            Rule::Cond(Cond::Num(NumProp::Duration, CmpOp::Ge, 1_234)),
+            Rule::Cond(Cond::Num(NumProp::Duration, CmpOp::Le, 59_999)),
+            Rule::Cond(Cond::Num(NumProp::Fps, CmpOp::Eq, 29_970)),
+            Rule::Cond(Cond::Num(NumProp::Fps, CmpOp::Ge, 59_940)),
+            Rule::Cond(Cond::Num(NumProp::Width, CmpOp::Ge, 1_920)),
+        ] {
+            let rule = Rule::All(vec![rule]);
+            assert_eq!(
+                Draft::from_rule(&rule)
+                    .expect("opens")
+                    .to_rule()
+                    .expect("saves"),
+                rule
+            );
+        }
+        // an edit REPLACES the stored number: typing the shown text again with another value, or changing the property, never resurrects the old one
+        let rule = Rule::All(vec![Rule::Cond(Cond::Num(
+            NumProp::Size,
+            CmpOp::Le,
+            10_000_000,
+        ))]);
+        let mut draft = Draft::from_rule(&rule).expect("opens");
+        let Item::Leaf(leaf) = &mut draft.items[0] else {
+            panic!("one condition")
+        };
+        assert_eq!(
+            leaf.text, "9.537",
+            "the editor shows MiB with three decimals"
+        );
+        leaf.text = "10".into();
+        assert_eq!(
+            draft.to_rule().expect("saves"),
+            Rule::All(vec![Rule::Cond(Cond::Num(
+                NumProp::Size,
+                CmpOp::Le,
+                10 * mib
+            ))])
+        );
+        let mut draft = Draft::from_rule(&rule).expect("opens");
+        let Item::Leaf(leaf) = &mut draft.items[0] else {
+            panic!("one condition")
+        };
+        leaf.field = Field::Duration; // the same text now means seconds, not MiB
+        assert_eq!(
+            draft.to_rule().expect("saves"),
+            Rule::All(vec![Rule::Cond(Cond::Num(
+                NumProp::Duration,
+                CmpOp::Le,
+                9_537
+            ))])
+        );
+        // and the boundary that motivated the fix: the rounded value would have admitted a file of 10 000 269 B
+        let rounded = 9.537_f64 * 1_048_576.0;
+        assert!(
+            rounded.round() as i64 > 10_000_000,
+            "the old behaviour widened the rule"
+        );
     }
 
     #[test]

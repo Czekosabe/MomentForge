@@ -171,7 +171,7 @@ Zasada Task 014: **kryteria zarejestrowane przed pomiarem** (w nagłówku skrypt
 | EDIT-25 duże źródło 4,76 GiB | `make-task014-large.ps1`, `run-task014-large.ps1` | 25a–d PASS, 25e FAIL (błąd kryterium, L-90) |
 | GATE-R01 stabilność Q-10 | `run-task014-gate.ps1` | A 5/5, B 2/2 PASS (po 2 powtórzonych przebiegach B z błędem oceny, L-90) |
 | FFI-R01 ABI/ładowanie | `check-ffmpeg-native.ps1` (+ `check-ffmpeg-offsets.ps1`) | PASS, WARN ACL folderu DLL |
-| PUB-R01 kontrola publikacji | `test-publication.ps1` (38 przypadków, w tym delegowana autoryzacja D-109), `check-publication.ps1` | PASS |
+| PUB-R01 kontrola publikacji | `test-publication.ps1` (59 przypadków, w tym delegowana autoryzacja D-109 i wiązanie dowodu z drzewem, Task 024), `check-publication.ps1` | PASS |
 | Zamrożone generacje | `test-freeze.ps1`, `freeze-measurement.ps1 -Action Check` | PASS |
 | Testy jednostkowe | `cargo test` | `edit-core` 90, `proc-job` 4 + 7, `editor` 11 + testy ignorowane z prawdziwym FFmpeg (`exact_verify`: odrzucenie obciętego/pustego/zepsutego/innego pliku — EDIT-23b) |
 

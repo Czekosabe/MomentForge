@@ -689,6 +689,115 @@ fn tags_follow_a_legacy_identity_to_its_fingerprint_like_other_user_data() {
     assert_eq!(lib.orphaned_organization_count().expect("o"), (0, 0));
 }
 
+// ---- ORG-ID-R (Task 024, L-166a) -----------------------------------------------------------------------------------------------------------
+
+#[test]
+fn promoting_to_an_identity_that_already_has_the_same_tag_and_membership_merges_and_leaves_no_orphan()
+ {
+    let t = TestDir::new("org-merge");
+    let root = t.join("media");
+    media(&root, &[("clip0.mp4", 60)]);
+    let db = t.join("data").join("library.db");
+    common::seed_v1_database(&db, &root, 1, &[], &[]);
+    let mut lib = Library::open(&db).expect("migrate");
+    let c0 = row_named(&db, "clip0.mp4");
+    assert!(c0.identity.starts_with("legacy-"), "{}", c0.identity);
+    let path = root.join("clip0.mp4");
+    let size = std::fs::metadata(&path).expect("size").len();
+    let target = library::identity::fingerprint(&path, size).expect("fingerprint");
+    let shared = lib.get_or_create_tag("Shared").expect("tag");
+    let only_old = lib.get_or_create_tag("OnlyOld").expect("tag");
+    let only_new = lib.get_or_create_tag("OnlyNew").expect("tag");
+    let col = lib.create_collection("Shared col").expect("col");
+    // the legacy identity: Shared + OnlyOld + the collection
+    lib.assign_tag(&[c0.id], shared.id, true).expect("assign");
+    lib.assign_tag(&[c0.id], only_old.id, true).expect("assign");
+    lib.collection_members(col.id, &[c0.id], true)
+        .expect("member");
+    // the target identity (another copy of the same file): Shared (added LATER than on the legacy side), OnlyNew and the same collection
+    let conn = Connection::open(&db).expect("raw");
+    let old_added: i64 = conn
+        .query_row(
+            "SELECT added_ms FROM clip_tags WHERE identity = ?1 AND tag_id = ?2",
+            params![c0.identity, shared.id],
+            |r| r.get(0),
+        )
+        .expect("old added");
+    let old_col_added: i64 = conn
+        .query_row(
+            "SELECT added_ms FROM collection_clips WHERE identity = ?1 AND collection_id = ?2",
+            params![c0.identity, col.id],
+            |r| r.get(0),
+        )
+        .expect("old membership");
+    for (tag, added) in [
+        (shared.id, old_added + 5_000_000),
+        (only_new.id, old_added + 1),
+    ] {
+        conn.execute(
+            "INSERT INTO clip_tags(identity, tag_id, added_ms) VALUES(?1, ?2, ?3)",
+            params![target, tag, added],
+        )
+        .expect("target tag");
+    }
+    conn.execute(
+        "INSERT INTO collection_clips(collection_id, identity, added_ms) VALUES(?1, ?2, ?3)",
+        params![col.id, target, old_col_added + 7_000_000],
+    )
+    .expect("target member");
+    drop(conn);
+    let f = lib.list_folders().expect("folders").remove(0);
+    scan(&mut lib, f.id);
+    let after = row_named(&db, "clip0.mp4");
+    assert_eq!(
+        after.identity, target,
+        "the scan promoted the clip to the fingerprint the test computed"
+    );
+    // nothing stays under the old identity, nothing is lost, nothing is duplicated
+    assert_eq!(lib.orphaned_organization_count().expect("orphans"), (0, 0));
+    let conn = Connection::open(&db).expect("raw");
+    let old_rows: i64 = conn.query_row("SELECT (SELECT COUNT(*) FROM clip_tags WHERE identity = ?1) + (SELECT COUNT(*) FROM collection_clips WHERE identity = ?1)", [&c0.identity], |r| r.get(0)).expect("count");
+    assert_eq!(old_rows, 0, "no row left under the old identity");
+    let mut tags: Vec<i64> = conn
+        .prepare("SELECT tag_id FROM clip_tags WHERE identity = ?1 ORDER BY tag_id")
+        .expect("p")
+        .query_map([&target], |r| r.get(0))
+        .expect("q")
+        .map(|r| r.expect("row"))
+        .collect();
+    tags.sort_unstable();
+    let mut want = vec![shared.id, only_old.id, only_new.id];
+    want.sort_unstable();
+    assert_eq!(tags, want, "the union of both tag sets, each once");
+    let merged_added: i64 = conn
+        .query_row(
+            "SELECT added_ms FROM clip_tags WHERE identity = ?1 AND tag_id = ?2",
+            params![target, shared.id],
+            |r| r.get(0),
+        )
+        .expect("merged");
+    assert_eq!(merged_added, old_added, "the earlier assignment time wins");
+    let col_added: i64 = conn
+        .query_row(
+            "SELECT added_ms FROM collection_clips WHERE identity = ?1 AND collection_id = ?2",
+            params![target, col.id],
+            |r| r.get(0),
+        )
+        .expect("col");
+    assert_eq!(
+        col_added, old_col_added,
+        "the collection membership keeps the earlier time too"
+    );
+    // and the clip is still found through each of its tags
+    for tg in [shared.id, only_old.id, only_new.id] {
+        let q = ClipQuery {
+            tag: Some(tg),
+            ..ClipQuery::default()
+        };
+        assert_eq!(names(&db, &q), s(&["clip0.mp4"]));
+    }
+}
+
 // ---- FILTER-LOGIC-01 ------------------------------------------------------------------------------------------------------------------------
 
 #[test]

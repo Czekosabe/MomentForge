@@ -1,6 +1,6 @@
 # Task 023 — Smart Collections, Clip Organization & Advanced Library
 
-> Raport fazy. Status zadania: **wykonany lokalnie; publikacja jako commit 20 po zaliczeniu bramek (D-109, ADR 0052)**. Kryteria w §3 zarejestrowano przed przebiegami pomiarowymi i oficjalnymi; nie zmieniano progów (zmiana metody jednego pomiaru: D-138, jawnie).
+> Raport fazy. Status zadania: **wykonany lokalnie; opublikowany jako commit 20 `4fcca4e` po zaliczeniu bramek (D-109, ADR 0052)**. Kryteria w §3 zarejestrowano przed przebiegami pomiarowymi i oficjalnymi; nie zmieniano progów (zmiana metody jednego pomiaru: D-138, jawnie).
 > Zasady: `CLAUDE.md`, `AGENTS.md`; poprzednik: [SMART_EVALUATION_SAFE_PLAYBACK.md](SMART_EVALUATION_SAFE_PLAYBACK.md) (Task 022). Nie rozpoczęto nagrywania, Game Discovery, Instant Replay, instalatora ani przebudowy backendów multimedialnych.
 
 ## 1. Stan początkowy
@@ -46,7 +46,7 @@ Wspólne warunki: ≥ 25 GiB wolnego miejsca, strażnik zasobów, limit 20 min n
 ## 4. Punkt 1 raportu — stan Git i publikacji
 
 * Start: `main` = `origin/main` = `a3d701c` (commit 19), migawka `chk-task023-start-20261207`. Zakres: 16 plików zmienionych i 9 nowych w `crates/`, `scripts/`, `docs/` (lista w `git status` przed commitem; w commit nie trafiają `perf-results/`, `target/` ani dane prywatne).
-* Publikacja: jeden commit 20 `feat(library): add smart collections, tags and advanced clip organization` po zaliczeniu bramek (§14), autor Czekosabe (adres noreply), bez trailerów, bez GitHub Actions, bez przepisywania historii. Stan po publikacji: sekcja „Stan publikacji” w [PROJECT_STATE](../PROJECT_STATE.md).
+* Publikacja (wykonana: `4fcca4e`): jeden commit 20 `feat(library): add smart collections, tags and advanced clip organization` po zaliczeniu bramek (§14), autor Czekosabe (adres noreply), bez trailerów, bez GitHub Actions, bez przepisywania historii. Stan po publikacji: sekcja „Stan publikacji” w [PROJECT_STATE](../PROJECT_STATE.md).
 
 ## 5. Punkt 2 — model danych i migracja
 
