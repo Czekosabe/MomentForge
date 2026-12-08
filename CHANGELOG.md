@@ -3,6 +3,13 @@
 Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na górze. Wersjonowanie produktu rozpocznie się wraz z pierwszym wydaniem (brak wydań).
 
 ## [Unreleased]
+### 2026-12-08 — Task 025, Game Discovery (silnik wykrywania gier; commit 23)
+- Dodano crate `crates/game-discovery` (biblioteka `game_discovery`, CLI `mf-gamedisc`, narzędzie testowe `mf-fakewin`): migawka procesów i okien (jedyny moduł z `unsafe`: `win.rs`), klasyfikator z dowodami (launcher ≠ gra ≠ proces pomocniczy; Minecraft Java po środowisku, klasie okna i tytule), reguły użytkownika z absolutnym `block` i plikiem `format=mf-game-rules/1`, adaptery zainstalowanych gier Steam i Epic (pozostałe launchery `Unsupported`), tracker sesji (tożsamość = PID + czas utworzenia, ponowne użycie PID, histereza, przypięcie, `Ambiguous`, brak powrotu do pulpitu). Zero nowych pakietów (`windows-sys 0.61.2`).
+- Dodano ADR 0057, D-144…D-148, L-184…L-189, `scripts/measure-task025-discovery.ps1`, raport `docs/phases/GAME_DISCOVERY.md`, wpisy w ARCHITECTURE, DEPENDENCIES, RESEARCH, TESTING, PERFORMANCE, UNSAFE_INVENTORY.
+- Wejściowa bramka: `test-publication.ps1` 82/82 PASS (L-183 rozstrzygnięte). Przegląd niezależny: 4 istotne wady naprawione (zminimalizowane okno, wybór reprezentanta grupy, propagacja `block`, trwała niekompletna migawka) i dalsze drobne; test mutacyjny 20/20.
+- Dodano `docs/MANUAL_GAME_DETECTION_TEST.md` (instrukcja pasywnej obserwacji prawdziwej gry; test NIE wykonany) i D-149 (warunek wejściowy). README zaktualizowane (stan publiczny).
+- Poza zakresem (nie zaczęte): nagrywanie, przechwytywanie, integracja z oknem biblioteki/zasobnikiem/autostartem, Instant Replay.
+
 ### 2026-12-08 — Task 024, remediacja po przeglądzie i weryfikacja końcowa (commit 22; L-178 otwarte)
 - Dodano: `scripts/mf-evidence.ps1` (walidator dowodu publikacji, kontrolowane odmowy), `scripts/test-evidence-validator.ps1`, `scripts/test-evidence-mutations.ps1`, `scripts/test-hash-large-tree.ps1`, `scripts/test-hevc-harness-only.ps1`, `scripts/mf-docs-guard.ps1` (DOC-09), `scripts/ui-guard-lib.ps1`, `scripts/run-task024-window.ps1`, `scripts/run-task024-window-editor.ps1`; rozszerzono `check-publication.ps1`, `test-publication.ps1` (81 przypadków), `make-task024-hevc-media.ps1`, `mf-media-check.ps1`, `run-task024-hevc.ps1` (HEVC-AUD-R2, HEVC-EDGE-R), `timing-gate.ps1`/`quality.ps1` (kompletność Q-22), `test-gates.ps1` (TIM-5…16, DG-1…6), `check-docs.ps1`; `crates/edit-core/src/gop.rs`: 3 testy HEVC.
 - Naprawiono: zawieszenie `check-publication.ps1` przy dużej liczbie plików (potok stdin), nieuruchamiany test N29, uszkodzony akapit i wiersz statusu w `docs/PROJECT_STATE.md`, błędne liczby i ścieżki w raporcie fazy.

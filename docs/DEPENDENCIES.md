@@ -449,3 +449,9 @@ Brak nowych zależności zewnętrznych (Cargo.lock bez nowych pakietów względe
 **Task 017-U (2026-12-06):** bez nowego pakietu. Crate `windows` 0.62.2 (już w drzewie) w `crates/library-app` z trzema dodatkowymi flagami funkcji (`Win32_Security`, `Win32_Storage_FileSystem`, `Win32_System_IO`) dla obserwacji folderów (`fswatch.rs`, [ADR 0050](adr/0050-autosave-and-folder-watcher.md), D-102); `Cargo.lock` bez zmian pakietów.
 
 **Task 017-V (2026-12-06):** bez nowego pakietu; do `crates/library-app` dodana jedna flaga funkcji crate'a `windows` 0.62.2 (już w drzewie): `Win32_System_Threading` (zdarzenia `CreateEventW`/`SetEvent`/`WaitForMultipleObjects` dla nakładkowych powiadomień o katalogu, [ADR 0051](adr/0051-armed-overlapped-folder-watch.md)); `Cargo.lock` bez zmian pakietów.
+
+## Task 025 (Game Discovery) — zmiany zależności
+
+* **Zero nowych pakietów zewnętrznych.** Nowy crate `crates/game-discovery` (biblioteka `game_discovery`, pliki binarne `mf-gamedisc` i `mf-fakewin`) zależy wyłącznie od `windows-sys 0.61.2`, który był już zablokowany w `Cargo.lock` (używany m.in. przez `audio-win`, `proc-job`); `Cargo.lock` zmienił się tylko o wpis lokalnego crate'a.
+* Cechy `windows-sys` użyte przez crate: `Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_System_Diagnostics_ToolHelp`, `Win32_System_LibraryLoader`, `Win32_System_Registry`, `Win32_System_Threading`, `Win32_UI_WindowsAndMessaging` — wyłącznie odczyt (lista procesów, czas utworzenia i ścieżka obrazu przez uchwyt z `PROCESS_QUERY_LIMITED_INFORMATION`, lista okien, atrybut DWM „cloaked”, prostokąt monitora, ścieżka sklepu z rejestru HKCU/HKLM). Brak zależności od sieci, JSON/VDF z zewnątrz (własne małe parsery z limitami), `serde`, `regex` ani bibliotek natywnych poza systemem.
+* Komponenty natywne: brak. Nic nie jest publikowane poza źródłami.

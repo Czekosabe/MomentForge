@@ -362,3 +362,16 @@ Wskazane przez koordynatora jako materiał do badania **przed** implementacją P
 | Dziennik USN / `FSCTL_ENUM_USN_DATA` (Microsoft Learn: learn.microsoft.com/windows/win32/fileio/change-journals) | opcjonalne szybkie indeksowanie NTFS; uprawnienia, koszt | do zbadania |
 
 Reguły przyszłej implementacji: [ADR 0039](adr/0039-game-discovery-and-source-selection-plan.md); wymagania: [REQUIREMENTS.md §U](REQUIREMENTS.md).
+
+## Task 025 (2026-12-08) — rozliczenie REQ-GDI-07 dla zakresu Game Discovery (silnik wykrywania, bez nagrywania)
+
+**Co zrobiono:** formaty lokalnych manifestów sprawdzono **empirycznie na rzeczywistej instalacji** tej maszyny (nie z pamięci i nie z dokumentacji): Steam — `steamapps\libraryfolders.vdf` (kilka bibliotek na różnych dyskach) i `steamapps\appmanifest_<id>.acf` (`appid`, `name`, `installdir`; folder gry w `<biblioteka>\steamapps\common\<installdir>`); Epic Games — `ProgramData\Epic\EpicGamesLauncher\Data\Manifests\*.item` (JSON: `DisplayName`, `InstallLocation`, `LaunchExecutable`, `AppName`, `AppCategories`, `bIsIncompleteInstall`). Wynik odczytu i liczby: [raport Task 025](phases/GAME_DISCOVERY.md) §6 (bez nazw gier i ścieżek — dane prywatne).
+
+**Czego NIE zrobiono (pozostaje otwarte, REQ-GDI-07 niezamknięte w całości):** nie przeczytano w całości źródeł z tabeli Task 015 (Playnite, Everyfind, goz, Anything, dokumentacja Steam, strona `SetWinEventHook`, Windows Graphics Capture, dziennik USN). Wnioski poniżej to `[WIEDZA-WŁASNA]` i **pomiar własnego kosztu**, nie lektura źródeł.
+
+| Porównanie (REQ-GDI-07) | Wniosek Task 025 | Podstawa |
+|---|---|---|
+| Odczyt manifestów launcherów | **przyjęty** jako jedyna metoda „zainstalowanych gier” (Steam, Epic: formaty zweryfikowane); pozostałe launchery zgłaszane jako `Unsupported` | empirycznie na instalacji; ADR 0057 |
+| Zdarzenia systemowe (`SetWinEventHook`, WINEVENT_OUTOFCONTEXT) | **odłożone**: odpytywanie migawką co 1 s kosztuje ≈ ułamek procenta jednego rdzenia (pomiar DISC-IDLE-01, [raport](phases/GAME_DISCOVERY.md) §8), a haki zdarzeń wymagają wątku z pętlą komunikatów i nie zmieniają tożsamości ani klasyfikacji; zamiana na zdarzenia tylko, gdy pomiar pokaże potrzebę | `[WIEDZA-WŁASNA]` o API + pomiar odpytywania |
+| Ograniczony skan katalogów | **nie zaimplementowany** (brak potrzeby: manifesty + ręczne reguły); ścieżka dodawania gier ręcznie: `mf-gamedisc rules add --from-exe` | decyzja D-146 |
+| Szybkie indeksowanie NTFS (USN) | **nie użyte, nie badane**: nie jest potrzebne bez skanu dysku; pozostaje opcją przyszłą (ADR 0039 §2) | — |

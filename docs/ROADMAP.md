@@ -21,7 +21,7 @@
 | 08 | Performance & Reliability | 02–07 | NOT STARTED |
 | 09 | Release & Integrations | 08 | NOT STARTED |
 
-*Stan bieżący (2026-12-07):* kolumna „Status” dla faz 01–02 zawiera wpisy historyczne z czasu ich realizacji. Poza numeracją faz rozwijano bibliotekę i edytor (Task 017–024: UX, praktyczna walidacja, smart rendering jako eksperyment, **organizacja biblioteki — tagi, notatki, kolekcje ręczne i inteligentne, grupowanie, operacje zbiorcze; Task 023, [raport](phases/ADVANCED_LIBRARY_ORGANIZATION.md)**). Nagrywanie (06), Instant Replay (07), Game Discovery i instalator pozostają niezaczęte i wymagają osobnych zadań.
+*Stan bieżący (2026-12-07):* kolumna „Status” dla faz 01–02 zawiera wpisy historyczne z czasu ich realizacji. Poza numeracją faz rozwijano bibliotekę i edytor (Task 017–024: UX, praktyczna walidacja, smart rendering jako eksperyment, **organizacja biblioteki — tagi, notatki, kolekcje ręczne i inteligentne, grupowanie, operacje zbiorcze; Task 023, [raport](phases/ADVANCED_LIBRARY_ORGANIZATION.md)**). **Game Discovery — silnik wykrywania gier (klasyfikacja z dowodów, tożsamość procesu, reguły i blacklista, tracker sesji i wybór źródła; Task 025, [raport](phases/GAME_DISCOVERY.md), ADR 0057) opublikowany jako samodzielny crate z CLI (commit 23), bez integracji z UI i bez nagrywania; rzeczywisty test gry ([instrukcja](MANUAL_GAME_DETECTION_TEST.md)) jest warunkiem wejściowym przed integracją z nagrywaniem (D-149).** Nagrywanie (06; konsument wyboru źródła z Game Discovery), Instant Replay (07), integracja wykrywania z oknem biblioteki/zasobnikiem/autostartem i instalator pozostają niezaczęte i wymagają osobnych zadań.
 
 ---
 
