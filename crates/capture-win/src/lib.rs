@@ -1,0 +1,72 @@
+//! Window capture for the MomentForge recording path (Task 027, Phase 06-B).
+//!
+//! * [`identity`] - proves that a window is the one we were told about (process id + process creation time + window handle + a random nonce in the
+//!   title) and watches that identity while recording. Nothing is captured for a window that does not pass.
+//! * [`wgc`] - Windows.Graphics.Capture of exactly that window (`CreateForWindow`), as a [`recording_core::feed::FrameFeed`].
+//!
+//! Source rules (docs/phases/PHASE_06B_PROPOSAL.md, order of Task 027): only a window of a MomentForge test process; never a monitor, the desktop, another
+//! application or a game; no fallback to anything else when the window is lost; no audio. The recording itself (queue, fixed rate, session state machine,
+//! encoder helper, manifest) is the unchanged `recording-core`, which stays free of `unsafe`.
+//!
+//! `unsafe` is confined to the two modules above (and to the test window binary); every block has a `SAFETY` comment and is listed in
+//! `docs/UNSAFE_INVENTORY.md`. The static source rule is checked by `tests/source_rule.rs`.
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+pub mod identity;
+pub mod wgc;
+
+/// Parses `--key value` pairs of a tool's command line.
+pub fn arg_value(args: &[String], key: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
+}
+
+/// The report of a recording as one line of JSON (no dependencies: the fields are numbers, booleans and short texts).
+pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
+    let opt = |v: Option<i32>| v.map_or("null".to_string(), |c| c.to_string());
+    format!(
+        concat!(
+            "{{\"finalized\":{},\"complete\":{},\"state\":\"{:?}\",\"stop_reason\":{},\"frames_planned\":{},\"frames_written\":{},",
+            "\"frames_offered\":{},\"frames_skipped\":{},\"frames_duplicated\":{},\"frames_dropped_in_queue\":{},\"frames_superseded\":{},",
+            "\"warmup_discarded\":{},\"arm_ms\":{},\"queue_high_water\":{},\"queue_dropped\":{},",
+            "\"feed_delivered\":{},\"feed_coalesced\":{},\"feed_dropped_at_source\":{},\"feed_wrong_size\":{},\"feed_discarded_while_lost\":{},\"feed_copies\":{},",
+            "\"feed_copy_us_sum\":{},\"feed_copy_us_max\":{},\"feed_max_in_flight\":{},",
+            "\"losses\":{},\"resumes\":{},\"rejected_rebinds\":{},\"encoder_exit\":{},\"mux_exit\":{},\"final_bytes\":{},\"wall_ms\":{},\"fault\":{}}}"
+        ),
+        r.finalized,
+        r.complete(),
+        r.final_state,
+        r.stop_reason
+            .map_or("null".to_string(), |s| format!("\"{s:?}\"")),
+        r.frames_planned,
+        r.frames_written,
+        r.frames_offered,
+        r.frames_skipped,
+        r.frames_duplicated,
+        r.frames_dropped_in_queue,
+        r.frames_superseded,
+        r.warmup_discarded,
+        r.arm_ms,
+        r.queue.high_water,
+        r.queue.dropped,
+        r.feed.delivered,
+        r.feed.coalesced,
+        r.feed.dropped_at_source,
+        r.feed.wrong_size,
+        r.feed.discarded_while_lost,
+        r.feed.copies,
+        r.feed.copy_us_sum,
+        r.feed.copy_us_max,
+        r.feed.max_in_flight,
+        r.source_stats.losses,
+        r.source_stats.resumes,
+        r.source_stats.rejected_rebinds,
+        opt(r.encoder_exit),
+        opt(r.mux_exit),
+        r.final_bytes,
+        r.wall_ms,
+        r.fault
+            .as_ref()
+            .map_or("null".to_string(), |f| format!("{f:?}")),
+    )
+}

@@ -16,7 +16,7 @@
 | 03 | Media Player | 02 (probe/media-core), 01-G | **WYKONANA jako checkpoint rozwojowy** (03-A, 03-A2, 03-B; Task 011–013; dopracowanie seeku w Task 020–022) — nie ukończony produkt |
 | 04 | Clip Editor | 03 | **WYKONANA jako checkpoint rozwojowy** (04-A zapis szybki, 04-B zapis dokładny; Task 013–014; UX w Task 017–019) |
 | 05 | Export Engine | 02, 04 | **WYKONANA jako checkpoint rozwojowy** (05-A silnik eksportu, 05-B domknięcie; Task 015–016) |
-| 06 | Recording Engine | 01 (wyniki PoC), 02 | **W TOKU — 06-A (fundament `recording-core`, źródła syntetyczne) wykonany jako kandydat rozwojowy (Task 026); przechwytywanie, audio, integracje: NOT STARTED** |
+| 06 | Recording Engine | 01 (wyniki PoC), 02 | **W TOKU — 06-A (fundament `recording-core`, źródła syntetyczne; Task 026, opublikowany) i 06-B (przechwytywanie jednego okna testowego przez WGC, Task 027, lokalnie, bez commita) wykonane jako kandydaci rozwojowi; audio, gry, Instant Replay, UI, integracje: NOT STARTED** |
 | 07 | Instant Replay | 06 | NOT STARTED |
 | 08 | Performance & Reliability | 02–07 | NOT STARTED |
 | 09 | Release & Integrations | 08 | NOT STARTED |
@@ -132,3 +132,5 @@
 - **Zakres:** dystrybucja Windows, instalator, wersjonowanie, kontrolowane aktualizacje, **powrót do poprzedniej stabilnej wersji**, opcjonalne integracje z portalami (Discord, YouTube) — wyłącznie opt-in.
 - **Zależności:** Phase 08; decyzja licencyjna aplikacji (ADR 0003).
 - **Akceptacja:** instalacja/aktualizacja/rollback przetestowane na czystym Windows; audyt licencji pakietu; brak telemetrii w buildzie (test sieciowy: brak połączeń bez opt-in).
+
+> **Stan (Task 027, 2026-12-09):** krok 06-B wykonany lokalnie: `crates/capture-win` + granica `FrameFeed`; nagranie okna własnego procesu testowego zweryfikowane (raport [WINDOW_CAPTURE_INTEGRATION](phases/WINDOW_CAPTURE_INTEGRATION.md)). Task 028 (wyłącznie na osobne polecenie): Capture Performance & 1080p60 Stabilization — najpierw ustalenie przyczyny L-205, potem stabilizacja i pomiar opóźnień etapów (zakres: [raport §11](phases/WINDOW_CAPTURE_INTEGRATION.md)); D-149 (rzeczywisty test gry) pozostaje warunkiem integracji wykrywania gier z nagrywaniem; **bez** audio i UI.

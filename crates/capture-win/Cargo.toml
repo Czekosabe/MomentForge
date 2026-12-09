@@ -1,0 +1,60 @@
+[package]
+name = "capture-win"
+description = "MomentForge window capture (Task 027, Phase 06-B): Windows.Graphics.Capture of ONE verified window of a MomentForge test process (CreateForWindow only; never a monitor, the desktop or another application) delivered to the recording core through its FrameFeed seam. The only crate of the recording path that contains unsafe code. Includes the test window, the recording worker and the end-to-end driver."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "capture_win"
+path = "src/lib.rs"
+
+[dependencies]
+recording-core = { path = "../recording-core", version = "0.0.0" }
+proc-job = { path = "../proc-job", version = "0.0.0" }
+# opening the finished file with the existing metadata probe of the library/player (a check of the driver only)
+media-core = { path = "../media-core", version = "0.0.0" }
+# Same versions as the rest of the workspace (already in Cargo.lock); only compile-time feature flags are added (docs/adr/0059-window-capture-wgc.md).
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true
+
+# TEST FIXTURE: our own animated window (frame index in the picture). Never started by the product.
+[[bin]]
+name = "mf-capwin"
+path = "src/bin/mf-capwin.rs"
+
+# The recording worker: verifies the target, captures it, records it through the recording core.
+[[bin]]
+name = "mf-rec-worker"
+path = "src/bin/mf-rec-worker.rs"
+
+# Test driver / supervisor: starts the fixture window and the worker (in a Job Object), verifies the result independently.
+[[bin]]
+name = "mf-cap-run"
+path = "src/bin/mf-cap-run.rs"

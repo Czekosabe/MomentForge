@@ -3,7 +3,7 @@
 # Production crates (per docs/ARCHITECTURE.md) do not exist yet and must not be created without an approved task.
 [workspace]
 resolver = "3"
-members = ["poc/toolchain-smoke", "poc/measurement-harness", "poc/capture-poc", "poc/playback-poc", "poc/smart-render", "poc/ui-poc", "crates/media-core", "crates/library", "crates/library-app", "crates/player", "crates/audio-win", "crates/player-mf", "crates/player-ffmpeg", "crates/edit-core", "crates/editor", "crates/proc-job", "crates/export-core", "crates/game-discovery", "crates/recording-core"]
+members = ["poc/toolchain-smoke", "poc/measurement-harness", "poc/capture-poc", "poc/playback-poc", "poc/smart-render", "poc/ui-poc", "crates/media-core", "crates/library", "crates/library-app", "crates/player", "crates/audio-win", "crates/player-mf", "crates/player-ffmpeg", "crates/edit-core", "crates/editor", "crates/proc-job", "crates/export-core", "crates/game-discovery", "crates/recording-core", "crates/capture-win"]
 
 [workspace.package]
 version = "0.0.0"

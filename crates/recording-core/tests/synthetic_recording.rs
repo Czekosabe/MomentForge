@@ -938,6 +938,108 @@ fn pictures_offered_after_the_loss_never_reach_the_file_even_when_they_are_alrea
     }
 }
 
+/// The CFR contract of the recorder, applied to the sequence of source pictures found in a RECOVERED file (L-204: the earlier, exact `0..n` check was
+/// too strict under machine load, and its first replacement too weak). Under load the source may skip pictures and the writer then repeats the previous
+/// picture once per missing slot, so a valid sequence is: starts at picture 0; never goes backwards; never exceeds what the source could produce; every
+/// missing picture number is matched by a repeat OF THE PICTURE BEFORE THE GAP, in that very place (the writer repeats the previous picture once per missing
+/// slot, so a gap of g missing numbers after picture p needs p to be shown at least g + 1 times in a row; an aggregate count would let an unrelated repeat
+/// elsewhere hide a gap); and there are no more repeats than
+/// the recorder reported (`repeats <= duplicated`: nothing is repeated that the recorder did not count). Returns the problems found (empty = valid).
+fn sequence_problems(seq: &[u32], source_frames: u32, duplicated: u64) -> Vec<String> {
+    let mut p = Vec::new();
+    if seq.first() != Some(&0) {
+        p.push(format!("does not start at picture 0: {:?}", seq.first()));
+    }
+    if seq.iter().any(|&i| i >= source_frames) {
+        p.push("a picture the source never produced".into());
+    }
+    let mut repeats = 0u64;
+    let mut run = 1u64; // how many times in a row the current picture has been shown
+    for w in seq.windows(2) {
+        match w[1].cmp(&w[0]) {
+            std::cmp::Ordering::Less => {
+                p.push(format!("out of order: {} after {}", w[1], w[0]));
+                run = 1;
+            }
+            std::cmp::Ordering::Equal => {
+                repeats += 1;
+                run += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let gap = u64::from(w[1] - w[0] - 1);
+                if gap > 0 && run < gap + 1 {
+                    p.push(format!(
+                        "{gap} pictures vanished after {} but it is shown only {run} time(s)",
+                        w[0]
+                    ));
+                }
+                run = 1;
+            }
+        }
+    }
+    if repeats > duplicated {
+        p.push(format!(
+            "{repeats} repeated pictures, the recorder counted {duplicated}"
+        ));
+    }
+    p
+}
+
+#[test]
+fn the_recovery_sequence_check_accepts_load_and_rejects_loss_reordering_and_uncounted_repeats() {
+    // valid: a clean prefix, and what machine load produces (skipped pictures, each slot repeated once)
+    assert!(sequence_problems(&[0, 1, 2, 3, 4], 150, 0).is_empty());
+    assert!(sequence_problems(&[0, 1, 2, 2, 2, 5, 6], 150, 2).is_empty());
+    assert!(
+        sequence_problems(&[0, 1, 2, 2], 150, 1).is_empty(),
+        "a cut in the middle of a fill"
+    );
+    // a gap without repeats = material vanished (the case the weak check missed)
+    assert!(!sequence_problems(&[0, 1, 5, 6], 150, 0).is_empty());
+    assert!(
+        !sequence_problems(&[0, 1, 5, 5, 6], 150, 3).is_empty(),
+        "3 missing, 1 repeat"
+    );
+    // reordering, a wrong start, a picture from nowhere, repeats the recorder never counted
+    assert!(
+        sequence_problems(&[0, 0, 2, 2, 2, 5], 150, 3).is_empty(),
+        "two gaps, each filled by its own picture"
+    );
+    assert!(
+        !sequence_problems(&[0, 0, 2, 4], 150, 9).is_empty(),
+        "a second gap is not filled by the repeats of the first"
+    );
+    assert!(!sequence_problems(&[0, 2, 1, 3], 150, 9).is_empty());
+    assert!(!sequence_problems(&[3, 4, 5], 150, 0).is_empty());
+    assert!(!sequence_problems(&[0, 1, 200], 150, 9).is_empty());
+    assert!(!sequence_problems(&[0, 1, 1, 2], 150, 0).is_empty());
+    assert!(!sequence_problems(&[], 150, 0).is_empty());
+    // each rule alone (no other rule may be the one that rejects the sequence)
+    assert!(
+        !sequence_problems(&[0, 1, 2, 1, 2], 150, 9).is_empty(),
+        "reordering without any gap"
+    );
+    assert!(
+        !sequence_problems(&[0, 1, 2], 2, 0).is_empty(),
+        "a picture beyond the source without any gap"
+    );
+    assert!(
+        !sequence_problems(&[0, 1, 3], 150, 9).is_empty(),
+        "exactly one more missing picture than repeats"
+    );
+    assert!(
+        sequence_problems(&[0, 1, 1, 3], 150, 1).is_empty(),
+        "one missing picture, the picture before it repeated once"
+    );
+    assert!(
+        !sequence_problems(&[0, 1, 3, 3], 150, 1).is_empty(),
+        "a repeat AFTER the gap does not fill it"
+    );
+    assert!(
+        !sequence_problems(&[0, 1, 3, 4, 4], 150, 1).is_empty(),
+        "an unrelated repeat elsewhere must not hide a gap"
+    );
+}
 #[test]
 fn recovery_after_a_crash_loses_only_the_unfinished_tail_and_never_invents_material() {
     let Some((ffmpeg, ffprobe)) = tools() else {
@@ -975,9 +1077,7 @@ fn recovery_after_a_crash_loses_only_the_unfinished_tail_and_never_invents_mater
             written - n,
             (written - n) as f64 / 30.0
         );
-        // never more than was written; nothing invented and nothing reordered. The exact sequence 0..n holds only while the (real-time) source keeps up: under
-        // machine load the source skips pictures or is late and the writer repeats the previous picture (counted gap filling), so the invariant is: every
-        // picture is a recognised source picture, the first is picture 0, the sequence never goes backwards and never exceeds what the source could produce.
+        // never more than was written; nothing invented, nothing reordered, no gap without its counted repeat (see `sequence_problems`)
         assert!(n <= written, "recovered {n} of {written}");
         assert!(
             v.indices.iter().all(Option::is_some),
@@ -985,18 +1085,10 @@ fn recovery_after_a_crash_loses_only_the_unfinished_tail_and_never_invents_mater
             v.indices
         );
         let seq: Vec<u32> = v.indices.iter().flatten().copied().collect();
-        assert_eq!(
-            seq.first(),
-            Some(&0),
-            "crash at {crash_at}: must start at picture 0"
-        );
+        let problems = sequence_problems(&seq, 150, r.frames_duplicated);
         assert!(
-            seq.windows(2).all(|w| w[0] <= w[1]),
-            "crash at {crash_at}: pictures out of order: {seq:?}"
-        );
-        assert!(
-            seq.iter().all(|&i| i < 150),
-            "crash at {crash_at}: a picture the source never produced: {seq:?}"
+            problems.is_empty(),
+            "crash at {crash_at}: {problems:?} in {seq:?}"
         );
         worst_lost = worst_lost.max(written - n);
     }
@@ -1005,4 +1097,307 @@ fn recovery_after_a_crash_loses_only_the_unfinished_tail_and_never_invents_mater
         "SYNTH|crash-tail|worst loss over the recoverable cases: {worst_lost} frames; unrecoverable cases: {unrecoverable}"
     );
     assert!(worst_lost <= 60, "lost {worst_lost} frames");
+}
+
+// ------------------------------------------------------------------ Task 027: a live source through the same recorder (the FrameFeed seam)
+
+mod live_feed {
+    use super::*;
+    use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
+    use recording_core::pipeline::run_live;
+    use recording_core::session::SourceBinding;
+    use recording_core::synthetic::fill_bgra;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    pub enum Script {
+        Lost,
+        Returned(SourceBinding),
+        End,
+    }
+
+    /// A picture source that behaves like an animating window: at `hz` it produces a picture carrying the number of its own clock tick.
+    pub struct TestFeed {
+        pub binding: SourceBinding,
+        pub hz: f64,
+        pub script: Vec<(u64, Script)>,
+        pub enabled: bool,
+        pool: Option<Arc<BufferPool>>,
+        started: Option<Instant>,
+        next_due_s: f64,
+        stats: FeedStats,
+        step: usize,
+    }
+
+    impl TestFeed {
+        pub fn new(binding: SourceBinding, hz: f64, script: Vec<(u64, Script)>) -> Self {
+            TestFeed {
+                binding,
+                hz,
+                script,
+                enabled: true,
+                pool: None,
+                started: None,
+                next_due_s: 0.0,
+                stats: FeedStats::default(),
+                step: 0,
+            }
+        }
+    }
+
+    impl FrameFeed for TestFeed {
+        fn binding(&self) -> SourceBinding {
+            self.binding
+        }
+        fn begin(&mut self, pool: Arc<BufferPool>) -> Result<(), recording_core::RecError> {
+            self.pool = Some(pool);
+            self.started = Some(Instant::now());
+            Ok(())
+        }
+        fn next(&mut self, timeout: Duration) -> FeedEvent {
+            let (Some(started), Some(pool)) = (self.started, self.pool.clone()) else {
+                return FeedEvent::End;
+            };
+            let deadline = Instant::now() + timeout;
+            loop {
+                let e = started.elapsed();
+                if let Some((at_ms, _)) = self.script.get(self.step)
+                    && e >= Duration::from_millis(*at_ms)
+                {
+                    let ev = match &self.script[self.step].1 {
+                        Script::Lost => {
+                            self.enabled = false;
+                            FeedEvent::Lost
+                        }
+                        Script::Returned(b) => {
+                            self.enabled = true;
+                            FeedEvent::Returned(*b)
+                        }
+                        Script::End => FeedEvent::End,
+                    };
+                    self.step += 1;
+                    return ev;
+                }
+                let es = e.as_secs_f64();
+                if self.enabled && es >= self.next_due_s {
+                    let n = (es * self.hz).floor() as u32;
+                    self.next_due_s = f64::from(n + 1) / self.hz;
+                    let mut buf = pool.take();
+                    fill_bgra(&mut buf, 640, 360, n);
+                    self.stats.delivered += 1;
+                    self.stats.copies += 1;
+                    return FeedEvent::Picture {
+                        data: buf,
+                        at: None,
+                    };
+                }
+                if Instant::now() >= deadline {
+                    return FeedEvent::Idle;
+                }
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+        fn stats(&self) -> FeedStats {
+            self.stats
+        }
+    }
+
+    pub fn binding() -> SourceBinding {
+        SourceBinding {
+            pid: 4242,
+            created: 1_000_000,
+            hwnd: 77,
+        }
+    }
+
+    pub fn live_cfg(ffmpeg: &Path, dir: &Path, frames: u64) -> SyntheticConfig {
+        let mut c = cfg(ffmpeg, dir, VideoEncoderKind::OpenH264, frames, 0);
+        c.paced = true;
+        c.queue_capacity = 4;
+        c
+    }
+
+    pub fn run(c: &SyntheticConfig, feed: TestFeed) -> SyntheticReport {
+        run_live(c, Box::new(feed)).unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
+#[test]
+fn a_live_source_is_recorded_by_the_same_recorder_and_every_stage_is_accounted_for() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|live-feed|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let s = Scratch::new("live-clean");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 90);
+    let r = live_feed::run(
+        &c,
+        live_feed::TestFeed::new(live_feed::binding(), 30.0, vec![]),
+    );
+    assert_clean(&r);
+    assert_eq!(r.stop_reason, Some(StopReason::UserRequest));
+    assert_eq!(r.frames_written, 90, "the recording has its planned length");
+    // every output slot is either a picture of the source or a counted repeat
+    assert_eq!(
+        r.frames_written,
+        r.frames_offered - r.queue.dropped + r.frames_duplicated,
+        "slots = accepted pictures + repeats: {r:?}"
+    );
+    assert_eq!(
+        r.feed.delivered,
+        r.frames_offered + r.frames_superseded + r.warmup_discarded,
+        "every picture the source delivered is accounted for: {r:?}"
+    );
+    assert!(r.arm_ms < 15_000);
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(v.indices.len(), 90);
+    let seq: Vec<u32> = v
+        .indices
+        .iter()
+        .map(|i| i.expect("a picture without an index"))
+        .collect();
+    assert!(
+        seq.windows(2).all(|w| w[0] <= w[1]),
+        "pictures out of order: {seq:?}"
+    );
+    assert_eq!(seq[0], 0);
+    let distinct = {
+        let mut d = seq.clone();
+        d.dedup();
+        d.len() as u64
+    };
+    assert_eq!(
+        distinct,
+        r.frames_written - r.frames_duplicated,
+        "the number of different pictures in the FILE equals the recorder's own count"
+    );
+}
+
+#[test]
+fn a_live_source_can_end_the_recording_early_and_the_file_has_exactly_that_length() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|live-end|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let s = Scratch::new("live-end");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 600);
+    let r = live_feed::run(
+        &c,
+        live_feed::TestFeed::new(
+            live_feed::binding(),
+            30.0,
+            vec![(1500, live_feed::Script::End)],
+        ),
+    );
+    assert_clean(&r);
+    assert_eq!(r.stop_reason, Some(StopReason::UserRequest));
+    assert_eq!(r.frames_planned, r.frames_written, "{r:?}");
+    assert!(
+        (20..=75).contains(&r.frames_written),
+        "about 1.5 s minus the start-up: {}",
+        r.frames_written
+    );
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(v.indices.len() as u64, r.frames_written);
+}
+
+#[test]
+fn a_live_source_that_is_lost_and_returns_is_resumed_and_one_that_is_replaced_is_refused() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|live-loss|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    // the same window comes back inside the grace period: resumed, the gap is a counted repeat
+    let s = Scratch::new("live-return");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 150);
+    let r = live_feed::run(
+        &c,
+        live_feed::TestFeed::new(
+            live_feed::binding(),
+            30.0,
+            vec![
+                (1800, live_feed::Script::Lost),
+                (2300, live_feed::Script::Returned(live_feed::binding())),
+            ],
+        ),
+    );
+    assert_clean(&r);
+    assert_eq!(r.source_stats.losses, 1);
+    assert_eq!(r.source_stats.resumes, 1, "{r:?}");
+    assert!(r.frames_duplicated >= 8, "the gap must be filled: {r:?}");
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(v.indices.len() as u64, r.frames_written);
+
+    // another window (same pid, other handle) shows up: refused, the recording ends with what existed
+    let s = Scratch::new("live-other");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 300);
+    let other = recording_core::session::SourceBinding {
+        hwnd: 78,
+        ..live_feed::binding()
+    };
+    let r = live_feed::run(
+        &c,
+        live_feed::TestFeed::new(
+            live_feed::binding(),
+            30.0,
+            vec![
+                (1800, live_feed::Script::Lost),
+                (2200, live_feed::Script::Returned(other)),
+            ],
+        ),
+    );
+    assert_eq!(r.stop_reason, Some(StopReason::SourceGone), "{r:?}");
+    assert_eq!(r.source_stats.rejected_rebinds, 1);
+    assert_eq!(r.source_stats.resumes, 0);
+    assert!(r.finalized);
+}
+
+#[test]
+fn a_source_lost_while_the_encoder_opens_is_not_recorded_as_a_frozen_picture() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|live-early-loss|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    // The source reports the loss 5 ms after it started: the recorder is still waiting for its encoder then (it does not read the source meanwhile).
+    // The report must not be swallowed: the grace period runs out, the recording ends with SourceGone and holds only what existed.
+    let s = Scratch::new("live-early-loss");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 300);
+    let r = live_feed::run(
+        &c,
+        live_feed::TestFeed::new(
+            live_feed::binding(),
+            30.0,
+            vec![(5, live_feed::Script::Lost)],
+        ),
+    );
+    assert_eq!(r.stop_reason, Some(StopReason::SourceGone), "{r:?}");
+    assert_eq!(r.source_stats.losses, 1, "{r:?}");
+    assert!(r.finalized, "{r:?}");
+    assert!(
+        r.frames_written < 300,
+        "a frozen picture must not fill the whole recording: {r:?}"
+    );
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(v.indices.len() as u64, r.frames_written);
+}
+
+#[test]
+fn a_live_source_must_be_paced_and_cannot_use_the_simulated_faults_of_the_synthetic_source() {
+    let Some((ffmpeg, _)) = tools() else {
+        println!("SYNTH|live-config|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let s = Scratch::new("live-config");
+    let mut c = live_feed::live_cfg(&ffmpeg, &s.0, 30);
+    c.paced = false;
+    let feed = live_feed::TestFeed::new(live_feed::binding(), 30.0, vec![]);
+    assert!(recording_core::pipeline::run_live(&c, Box::new(feed)).is_err());
+    let mut c = live_feed::live_cfg(&ffmpeg, &s.0, 30);
+    c.skip_frames = vec![3];
+    let feed = live_feed::TestFeed::new(live_feed::binding(), 30.0, vec![]);
+    assert!(recording_core::pipeline::run_live(&c, Box::new(feed)).is_err());
+    assert!(
+        !s.0.join("seg-000000.mp4.part").exists(),
+        "nothing is created for a refused configuration"
+    );
 }

@@ -13,6 +13,7 @@
 
 use crate::RecError;
 use crate::encode::{EncoderConfig, MuxSpec, VideoEncoder, VideoEncoderKind, mux_segment};
+use crate::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use crate::queue::{BoundedQueue, OverflowPolicy, PopResult, PushResult, QueueStats};
 use crate::segments::{LedgerLimits, SegmentLedger};
 use crate::session::{
@@ -24,7 +25,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -265,6 +266,16 @@ pub struct SyntheticReport {
     pub stop_reason: Option<StopReason>,
     pub source_stats: SourceStats,
     pub log_tail: String,
+    /// Live sources only: pictures that reached the recorder in the same output slot as a newer one (the CFR writer takes the newest of a slot).
+    pub frames_superseded: u64,
+    /// Live sources only: pictures taken from the source while the encoder was still opening (never part of the recording).
+    pub warmup_discarded: u64,
+    /// Live sources only: time from the start of capture to the moment the encoder was ready (the first picture is slot 0).
+    pub arm_ms: u64,
+    /// Live sources only: the counters of the source stage itself (zero for the built-in synthetic source).
+    pub feed: FeedStats,
+    /// The number of output slots the recording was planned for when it ended (live sources: where the stop request fell).
+    pub frames_planned: u64,
 }
 
 impl SyntheticReport {
@@ -308,6 +319,34 @@ fn apply_ctl(session: &mut Session, lost_ms: &mut Option<u64>, c: Ctl) {
 /// Runs one synthetic recording of one segment. See the module documentation.
 pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError> {
     cfg.validate()?;
+    run_inner(cfg, None)
+}
+
+/// Runs one recording of one segment from a LIVE source (Task 027): the same queue, writer, session, helper, remux and manifest as the synthetic
+/// recording; only the origin of the pictures differs. `cfg.total_frames` is the longest the recording may be (the feed can end it earlier by
+/// returning [`FeedEvent::End`]); `cfg.width`/`height` must equal the size of the pictures the feed delivers. The real-time policy always applies.
+pub fn run_live(
+    cfg: &SyntheticConfig,
+    feed: Box<dyn FrameFeed>,
+) -> Result<SyntheticReport, RecError> {
+    cfg.validate()?;
+    if !cfg.paced {
+        return Err(RecError(
+            "a live source is always recorded in real time (paced)".into(),
+        ));
+    }
+    if cfg.outage.is_some() || !cfg.skip_frames.is_empty() {
+        return Err(RecError(
+            "simulated outages and skipped frames belong to the synthetic source only".into(),
+        ));
+    }
+    run_inner(cfg, Some(feed))
+}
+
+fn run_inner(
+    cfg: &SyntheticConfig,
+    feed: Option<Box<dyn FrameFeed>>,
+) -> Result<SyntheticReport, RecError> {
     fs::create_dir_all(&cfg.out_dir)?;
     let own_files: Vec<PathBuf> = [cfg.part_path(), cfg.final_path(), cfg.manifest_path()]
         .into_iter()
@@ -325,10 +364,14 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
     let (mut pcm_files, created) = create_pcm_files(&cfg.pcm_paths(), cfg.audio_write_limit_bytes)?;
     let started = Instant::now();
     let me = proc_job::ProcessIdentity::current();
-    let source = SourceBinding {
-        pid: me.pid,
-        created: me.start,
-        hwnd: 1,
+    let live = feed.is_some();
+    let source = match &feed {
+        Some(f) => f.binding(),
+        None => SourceBinding {
+            pid: me.pid,
+            created: me.start,
+            hwnd: 1,
+        },
     };
     let other_source = SourceBinding { hwnd: 2, ..source };
     let timeline_ms = |frame: u64| cfg.fps.frame_start_ns(frame) / 1_000_000;
@@ -401,6 +444,9 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
     // simulated capture therefore starts only after the first picture was delivered AND the helper has written the header of the file;
     // otherwise the start-up delay would be paid in lost frames (found by the first measurement of Task 026: 34 frames of a 8 s recording).
     let encoder_ready = Arc::new(AtomicBool::new(!cfg.paced));
+    // the number of output slots the recording is planned for: the cap, unless a live source ends it earlier
+    let planned = Arc::new(AtomicU64::new(cfg.total_frames));
+    let pool = BufferPool::new(cfg.queue_capacity + 4, cfg.width * cfg.height * 4);
     let (ctl_tx, ctl_rx) = mpsc::sync_channel::<Ctl>(64);
 
     // ---------------- producer: the simulated capture
@@ -408,9 +454,13 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
         let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
         let ready = Arc::clone(&encoder_ready);
         let cfg = cfg.clone();
-        std::thread::spawn(move || -> (u64, u64) {
+        let (planned, pool) = (Arc::clone(&planned), Arc::clone(&pool));
+        std::thread::spawn(move || -> ProducerOut {
             // the writer must never wait for a producer that is gone, even when it panics
             let _close_on_exit = CloseOnDrop(Arc::clone(&queue));
+            if let Some(feed) = feed {
+                return live_producer(feed, &cfg, &queue, &stop, &ready, &ctl_tx, &planned, pool);
+            }
             let mut t0 = Instant::now();
             let mut warmed = !cfg.paced;
             let (mut offered, mut skipped) = (0u64, 0u64);
@@ -514,7 +564,11 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
                 send_important(Ctl::Tick(ms(cfg.total_frames)));
             }
             queue.close();
-            (offered, skipped)
+            ProducerOut {
+                offered,
+                skipped,
+                ..ProducerOut::default()
+            }
         })
     };
 
@@ -582,7 +636,12 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
                 }
                 if result.is_ok() {
                     result = write_one(&frame.data, &mut encoder, &mut written, &mut audio_pos);
-                    last = Some(frame.data);
+                    // the picture before this one is no longer needed for gap filling: its buffer goes back to the source (live sources only)
+                    if let Some(old) = last.replace(frame.data)
+                        && live
+                    {
+                        pool.put(old);
+                    }
                 }
             }
             result
@@ -684,7 +743,7 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
     }
     // the tail: frames the source never produced at the end of the recording (only while the source was healthy)
     if fault.is_none() && !crashed && session.state() == State::Recording {
-        while written < cfg.total_frames {
+        while written < planned.load(Ordering::Relaxed) {
             let Some(fill) = last.as_deref() else { break };
             if let Err(e) = write_one(fill, &mut encoder, &mut written, &mut audio_pos) {
                 fault = Some(e.to_string());
@@ -696,13 +755,17 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
     stop.store(true, Ordering::Relaxed);
     queue.close();
     drop(ctl_rx);
-    let (offered, skipped) = match producer.join() {
+    let produced = match producer.join() {
         Ok(v) => v,
         Err(_) => {
             fault.get_or_insert_with(|| "the capture thread panicked".into());
-            (0, 0)
+            ProducerOut::default()
         }
     };
+    if let Some(why) = &produced.error {
+        fault.get_or_insert_with(|| why.clone());
+    }
+    let (offered, skipped) = (produced.offered, produced.skipped);
     let qstats = queue.stats();
     for (i, f) in pcm_files.iter_mut().enumerate() {
         if let Err(e) = f.flush() {
@@ -734,6 +797,11 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
         stop_reason: None,
         source_stats: session.source_stats(),
         log_tail: String::new(),
+        frames_superseded: produced.superseded,
+        warmup_discarded: produced.warmup_discarded,
+        arm_ms: produced.arm_ms,
+        feed: produced.feed,
+        frames_planned: planned.load(Ordering::Relaxed),
     };
 
     if crashed {
@@ -865,6 +933,368 @@ pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError>
     report.source_stats = session.source_stats();
     report.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(report)
+}
+
+/// What the producer thread hands back when it ends.
+#[derive(Default)]
+struct ProducerOut {
+    offered: u64,
+    skipped: u64,
+    superseded: u64,
+    warmup_discarded: u64,
+    arm_ms: u64,
+    feed: FeedStats,
+    error: Option<String>,
+}
+
+/// Important messages are never dropped; they wait for room unless the recorder has stopped.
+fn send_important(ctl_tx: &mpsc::SyncSender<Ctl>, stop: &AtomicBool, msg: Ctl) {
+    let mut msg = Some(msg);
+    while let Some(m) = msg.take() {
+        match ctl_tx.try_send(m) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(back)) => {
+                if !stop.load(Ordering::Relaxed) {
+                    msg = Some(back);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+/// The producer of a live source: it acts as the CFR clock. The first picture is slot 0 and is handed to the encoder at once (the helper opens when it
+/// receives it); the clock starts when the helper is ready. From then on, at every slot boundary the NEWEST picture received since the previous boundary
+/// is queued as that slot (older ones of the same slot are counted as superseded); a slot without a new picture queues nothing and the writer fills it
+/// with a repeat. Loss and return of the source are reported to the session as they come, never interpreted here.
+#[allow(clippy::too_many_arguments)]
+fn live_producer(
+    mut feed: Box<dyn FrameFeed>,
+    cfg: &SyntheticConfig,
+    queue: &Arc<BoundedQueue<Frame>>,
+    stop: &AtomicBool,
+    ready: &AtomicBool,
+    ctl_tx: &mpsc::SyncSender<Ctl>,
+    planned: &AtomicU64,
+    pool: Arc<BufferPool>,
+) -> ProducerOut {
+    let mut out = ProducerOut::default();
+    let ms = |f: u64| cfg.fps.frame_start_ns(f) / 1_000_000;
+    let begun = Instant::now();
+    let finish = |mut out: ProducerOut, feed: &dyn FrameFeed| {
+        out.feed = feed.stats();
+        queue.close();
+        out
+    };
+    if let Err(e) = feed.begin(Arc::clone(&pool)) {
+        out.error = Some(format!("the capture could not start: {e}"));
+        planned.store(0, Ordering::Relaxed);
+        return finish(out, feed.as_ref());
+    }
+    // What the source reports before the clock runs (while the first picture is awaited, the encoder opens and the phase is found) is NOT dropped: it is
+    // forwarded to the session as soon as the timeline exists (None = source lost, Some(b) = a source with binding b is visible). Bounded: only the last 32 count.
+    let mut early: Vec<Option<crate::session::SourceBinding>> = Vec::new();
+    let note = |early: &mut Vec<Option<crate::session::SourceBinding>>, e: Option<_>| {
+        if early.len() >= 32 {
+            early.remove(0);
+        }
+        early.push(e);
+    };
+    // slot 0: the first picture that arrives
+    let first = loop {
+        if stop.load(Ordering::Relaxed) {
+            return finish(out, feed.as_ref());
+        }
+        match feed.next(Duration::from_millis(20)) {
+            FeedEvent::Picture { data, .. } => break data,
+            FeedEvent::End => {
+                planned.store(0, Ordering::Relaxed);
+                return finish(out, feed.as_ref());
+            }
+            ev @ (FeedEvent::Idle | FeedEvent::Lost | FeedEvent::Returned(_)) => {
+                match ev {
+                    FeedEvent::Lost => note(&mut early, None),
+                    FeedEvent::Returned(b) => note(&mut early, Some(b)),
+                    _ => {}
+                }
+                if begun.elapsed() > Duration::from_secs(15) {
+                    out.error = Some("the source delivered no picture within 15 s".into());
+                    planned.store(0, Ordering::Relaxed);
+                    return finish(out, feed.as_ref());
+                }
+            }
+        }
+    };
+    match queue.push(Frame {
+        index: 0,
+        data: first,
+    }) {
+        PushResult::Accepted => out.offered += 1,
+        PushResult::Evicted(old) => {
+            out.offered += 1;
+            pool.put(old.data);
+        }
+        PushResult::Rejected(_) | PushResult::Closed(_) => return finish(out, feed.as_ref()),
+    }
+    // the clock starts when the helper has opened its output; what the source delivered meanwhile is not part of the recording (counted)
+    while !ready.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if stop.load(Ordering::Relaxed) {
+        return finish(out, feed.as_ref());
+    }
+    let mut t0 = Instant::now();
+    out.arm_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut ended = false;
+    let mut slots = Slots::default();
+    loop {
+        match feed.next(Duration::ZERO) {
+            FeedEvent::Picture { data, .. } => {
+                pool.put(data);
+                out.warmup_discarded += 1;
+            }
+            FeedEvent::End => {
+                ended = true;
+                break;
+            }
+            FeedEvent::Idle => break,
+            FeedEvent::Lost => note(&mut early, None),
+            FeedEvent::Returned(b) => note(&mut early, Some(b)),
+        }
+    }
+    // Phase alignment: the slot boundaries are placed where the source's pictures leave the most room: the boundary phase is the middle of the LARGEST
+    // empty arc of the arrival phases (modulo the slot length) of the first few pictures. A source that runs at the output rate then keeps its pictures in
+    // their own slots in spite of the jitter of the capture path (otherwise a picture flips to the neighbouring slot: one slot is repeated and one picture
+    // is lost). A window shown through a compositor delivers a duplicate of a picture some milliseconds after it; aligning to ONE arrival could put the
+    // boundary right where the next new picture arrives (observed: no loss in one run, 19 % in the next). It cannot fix a clock drift between the source
+    // and the output; that stays a counted repeat.
+    let dt_ns = cfg.fps.frame_start_ns(1).max(1);
+    let mut aligned: Vec<(Vec<u8>, Option<Instant>, Instant)> = Vec::new();
+    if !ended {
+        let waited = Instant::now();
+        while waited.elapsed() < Duration::from_millis(500) && !stop.load(Ordering::Relaxed) {
+            if aligned.len() >= ALIGN_PICTURES
+                || aligned
+                    .first()
+                    .is_some_and(|(_, _, a)| a.elapsed() > Duration::from_millis(300))
+            {
+                break;
+            }
+            match feed.next(Duration::from_millis(5)) {
+                FeedEvent::Picture { data, at } => {
+                    let arrived = at.unwrap_or_else(Instant::now);
+                    aligned.push((data, at, arrived));
+                }
+                FeedEvent::End => {
+                    ended = true;
+                    break;
+                }
+                FeedEvent::Lost => note(&mut early, None),
+                FeedEvent::Returned(b) => note(&mut early, Some(b)),
+                FeedEvent::Idle => {}
+            }
+        }
+    }
+    if let Some(&(_, _, first_at)) = aligned.first() {
+        let phases: Vec<u64> = aligned
+            .iter()
+            .map(|(_, _, a)| {
+                u64::try_from(a.saturating_duration_since(first_at).as_nanos() % u128::from(dt_ns))
+                    .unwrap_or(0)
+            })
+            .collect();
+        let theta = i128::from(boundary_phase_ns(&phases, dt_ns));
+        // the boundary grid theta + m * dt (relative to the first arrival), shifted so that the open slot contains "now"
+        let elapsed = i128::try_from(first_at.elapsed().as_nanos()).unwrap_or(0);
+        let m = (elapsed - theta).div_euclid(i128::from(dt_ns));
+        let off = theta + m * i128::from(dt_ns);
+        t0 = if off >= 0 {
+            first_at + Duration::from_nanos(u64::try_from(off).unwrap_or(0))
+        } else {
+            first_at
+                .checked_sub(Duration::from_nanos(u64::try_from(-off).unwrap_or(0)))
+                .unwrap_or(first_at)
+        };
+        let first_deadline = t0 + Duration::from_nanos(dt_ns);
+        for (data, at, _) in aligned {
+            slots.offer(data, at, first_deadline, &pool, &mut out.superseded);
+        }
+    }
+    let total = cfg.total_frames;
+    let mut k = 1u64;
+    let mut ever_lost = false;
+    let mut last_tick_ms = 0u64;
+    // the loss (or return) that happened before the clock ran belongs to the first slot after it; a loss starts the ticks that expire the grace period
+    for e in early {
+        match e {
+            None => {
+                ever_lost = true;
+                send_important(ctl_tx, stop, Ctl::Lost(ms(1)));
+            }
+            Some(b) => send_important(ctl_tx, stop, Ctl::Returned(b, ms(1))),
+        }
+    }
+    while k < total && !ended {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let deadline = t0 + Duration::from_nanos(cfg.fps.frame_start_ns(k));
+        slots.rebalance(deadline, &pool, &mut out.superseded);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match feed.next((deadline - now).min(Duration::from_millis(5))) {
+                FeedEvent::Picture { data, at } => {
+                    slots.offer(data, at, deadline, &pool, &mut out.superseded);
+                }
+                FeedEvent::Lost => {
+                    ever_lost = true;
+                    send_important(ctl_tx, stop, Ctl::Lost(ms(k)));
+                }
+                FeedEvent::Returned(b) => send_important(ctl_tx, stop, Ctl::Returned(b, ms(k))),
+                FeedEvent::Idle => {}
+                FeedEvent::End => {
+                    ended = true;
+                    break;
+                }
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        // The thread may have woken up after the deadline: whatever the source already holds is offered first, so that the STAMPS (not the moment this
+        // thread got to look) decide which slot a picture belongs to. Bounded: the source holds only a few pictures.
+        if !ended && !stop.load(Ordering::Relaxed) {
+            for _ in 0..16 {
+                match feed.next(Duration::ZERO) {
+                    FeedEvent::Picture { data, at } => {
+                        slots.offer(data, at, deadline, &pool, &mut out.superseded);
+                    }
+                    FeedEvent::Lost => {
+                        ever_lost = true;
+                        send_important(ctl_tx, stop, Ctl::Lost(ms(k)));
+                    }
+                    FeedEvent::Returned(b) => {
+                        send_important(ctl_tx, stop, Ctl::Returned(b, ms(k)));
+                    }
+                    FeedEvent::Idle => break,
+                    FeedEvent::End => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if ended || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match slots.close_slot() {
+            Some(data) => match queue.push(Frame { index: k, data }) {
+                PushResult::Accepted => out.offered += 1,
+                PushResult::Evicted(old) => {
+                    out.offered += 1;
+                    pool.put(old.data);
+                }
+                PushResult::Rejected(back) => pool.put(back.data),
+                PushResult::Closed(back) => {
+                    pool.put(back.data);
+                    break;
+                }
+            },
+            None => out.skipped += 1,
+        }
+        let t = ms(k);
+        if ever_lost && t >= last_tick_ms + 100 {
+            last_tick_ms = t;
+            let _ = ctl_tx.try_send(Ctl::Tick(t)); // ticks are idempotent: losing one is harmless
+        }
+        k += 1;
+    }
+    if ended {
+        planned.store(k, Ordering::Relaxed);
+    }
+    if ever_lost {
+        send_important(ctl_tx, stop, Ctl::Tick(ms(k)));
+    }
+    finish(out, feed.as_ref())
+}
+
+/// How many pictures the phase alignment looks at.
+const ALIGN_PICTURES: usize = 8;
+
+/// The phase (nanoseconds after the first arrival, modulo `dt_ns`) at which the slot boundaries are placed: the middle of the largest empty arc between
+/// the arrival phases on the circle of length `dt_ns`. One arrival (or none) gives the opposite side of the circle (the arrival in the middle of a slot).
+fn boundary_phase_ns(phases: &[u64], dt_ns: u64) -> u64 {
+    let mut p: Vec<u64> = phases.iter().map(|x| x % dt_ns).collect();
+    p.sort_unstable();
+    p.dedup();
+    let Some(&first) = p.first() else {
+        return dt_ns / 2;
+    };
+    let (mut best_start, mut best_len) = (first, 0u64);
+    for (i, &start) in p.iter().enumerate() {
+        let next = p.get(i + 1).copied().unwrap_or(first + dt_ns);
+        let len = next - start;
+        if len > best_len {
+            best_len = len;
+            best_start = start;
+        }
+    }
+    (best_start + best_len / 2) % dt_ns
+}
+/// The candidates of the recorder's time slots (live sources). A picture belongs to the slot in which the capture produced it (`at`), NOT to the slot in
+/// which the recorder's thread happened to receive it: a late wake-up or a GPU copy must not move a picture into the neighbouring slot (one repeated
+/// slot and one lost picture). Pictures without a stamp belong to the slot that is open when they are received.
+#[derive(Default)]
+struct Slots {
+    /// the newest picture of the open slot
+    pending: Option<(Vec<u8>, Option<Instant>)>,
+    /// the newest picture that was produced after the open slot ended
+    ahead: Option<(Vec<u8>, Option<Instant>)>,
+}
+
+impl Slots {
+    /// A picture received while the slot that ends at `deadline` is open.
+    fn offer(
+        &mut self,
+        data: Vec<u8>,
+        at: Option<Instant>,
+        deadline: Instant,
+        pool: &BufferPool,
+        superseded: &mut u64,
+    ) {
+        let later = at.is_some_and(|t| t >= deadline);
+        let place = if later {
+            &mut self.ahead
+        } else {
+            &mut self.pending
+        };
+        if let Some((old, _)) = place.replace((data, at)) {
+            pool.put(old);
+            *superseded += 1;
+        }
+    }
+
+    /// Called when a slot opens: a candidate that was produced after this slot ends is moved out of its way.
+    fn rebalance(&mut self, deadline: Instant, pool: &BufferPool, superseded: &mut u64) {
+        if let Some((data, at)) = self
+            .pending
+            .take_if(|(_, at)| at.is_some_and(|t| t >= deadline))
+            && let Some((old, _)) = self.ahead.replace((data, at))
+        {
+            pool.put(old);
+            *superseded += 1;
+        }
+    }
+
+    /// The slot ends: its picture, and what was produced for the next slot becomes the next candidate.
+    fn close_slot(&mut self) -> Option<Vec<u8>> {
+        let chosen = self.pending.take().map(|(d, _)| d);
+        self.pending = self.ahead.take();
+        chosen
+    }
 }
 
 /// Rebuilds a playable MP4 from the files a crashed recording left in `dir` (the `.part` file and the raw audio tracks that exist).
@@ -1070,5 +1500,116 @@ mod tests {
         c.width = 100;
         assert!(run_synthetic(&c).is_err());
         assert!(!c.out_dir.exists());
+    }
+
+    fn pic(tag: u8) -> Vec<u8> {
+        vec![tag; 4]
+    }
+
+    #[test]
+    fn a_stamped_picture_belongs_to_the_slot_it_was_produced_in_not_the_slot_it_was_received_in() {
+        let pool = BufferPool::new(4, 4);
+        let t0 = Instant::now();
+        let (slot1_end, slot2_end) = (
+            t0 + Duration::from_millis(33),
+            t0 + Duration::from_millis(66),
+        );
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        s.rebalance(slot1_end, &pool, &mut sup);
+        // received while slot 1 is open, but produced inside slot 2 (the recorder's thread was late closing slot 1)
+        s.offer(
+            pic(2),
+            Some(t0 + Duration::from_millis(40)),
+            slot1_end,
+            &pool,
+            &mut sup,
+        );
+        s.offer(
+            pic(1),
+            Some(t0 + Duration::from_millis(20)),
+            slot1_end,
+            &pool,
+            &mut sup,
+        );
+        assert_eq!(s.close_slot(), Some(pic(1)), "slot 1 gets ITS picture");
+        s.rebalance(slot2_end, &pool, &mut sup);
+        assert_eq!(
+            s.close_slot(),
+            Some(pic(2)),
+            "slot 2 gets the picture produced in it"
+        );
+        assert_eq!(sup, 0, "nothing was replaced");
+    }
+
+    #[test]
+    fn the_newest_picture_of_a_slot_wins_and_a_picture_for_a_later_slot_waits() {
+        let pool = BufferPool::new(4, 4);
+        let t0 = Instant::now();
+        let end1 = t0 + Duration::from_millis(33);
+        let end2 = t0 + Duration::from_millis(66);
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        s.rebalance(end1, &pool, &mut sup);
+        s.offer(
+            pic(1),
+            Some(t0 + Duration::from_millis(5)),
+            end1,
+            &pool,
+            &mut sup,
+        );
+        s.offer(
+            pic(2),
+            Some(t0 + Duration::from_millis(25)),
+            end1,
+            &pool,
+            &mut sup,
+        );
+        assert_eq!(
+            sup, 1,
+            "the older picture of the slot was replaced and counted"
+        );
+        // produced even later than slot 2: it must not be taken for slot 2
+        s.offer(
+            pic(9),
+            Some(t0 + Duration::from_millis(70)),
+            end1,
+            &pool,
+            &mut sup,
+        );
+        assert_eq!(s.close_slot(), Some(pic(2)));
+        s.rebalance(end2, &pool, &mut sup);
+        assert_eq!(s.close_slot(), None, "a picture of slot 3 is not slot 2's");
+        s.rebalance(t0 + Duration::from_millis(99), &pool, &mut sup);
+        assert_eq!(s.close_slot(), Some(pic(9)));
+    }
+
+    #[test]
+    fn the_boundary_goes_into_the_largest_gap_between_arrivals() {
+        let dt = 33_333_333u64;
+        // a single arrival: the boundary half a slot later (the arrival is in the middle of a slot)
+        assert_eq!(boundary_phase_ns(&[0], dt), dt / 2);
+        assert_eq!(boundary_phase_ns(&[], dt), dt / 2);
+        // a picture and its compositor duplicate 10 ms later: both must end up in one slot, the boundary in the 23 ms gap after the duplicate
+        let b = boundary_phase_ns(&[0, 10_000_000, 0, 10_000_000], dt);
+        assert!(b > 10_000_000 && b < dt, "{b}");
+        assert_eq!(b, 10_000_000 + (dt - 10_000_000) / 2);
+        // a duplicate 25 ms later: the largest gap is between the picture and its duplicate; the boundary falls there (one new picture per slot either way)
+        let b = boundary_phase_ns(&[0, 25_000_000], dt);
+        assert_eq!(b, 12_500_000);
+        // arrivals spread evenly: any boundary is as good as another, but it never lands ON an arrival
+        let b = boundary_phase_ns(&[0, 8_000_000, 16_000_000, 24_000_000], dt);
+        assert!(![0, 8_000_000, 16_000_000, 24_000_000].contains(&b));
+    }
+    #[test]
+    fn an_unstamped_picture_belongs_to_the_open_slot() {
+        let pool = BufferPool::new(4, 4);
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        let end = Instant::now() + Duration::from_millis(33);
+        s.rebalance(end, &pool, &mut sup);
+        s.offer(pic(3), None, end, &pool, &mut sup);
+        assert_eq!(s.close_slot(), Some(pic(3)));
+        assert_eq!(s.close_slot(), None);
     }
 }

@@ -17,6 +17,7 @@
 
 pub mod disk;
 pub mod encode;
+pub mod feed;
 pub mod pipeline;
 pub mod queue;
 pub mod recovery;
