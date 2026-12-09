@@ -10,6 +10,8 @@ Dotyczy każdego agenta (Claude Code, inne narzędzia AI) pracującego w tym rep
 | ChatGPT | Architekt, koordynator techniczny, kontroler jakości; przygotowuje zadania na podstawie raportów |
 | Claude Code | Wykonuje zadania lokalnie: analiza, implementacja, testy, dokumentacja, raport |
 
+**Testy i weryfikacja (od 2026-12-08, D-150, D-151):** właściciel **nie uczestniczy w bieżących testach deweloperskich** — implementacja, testy (jednostkowe, integracyjne, end-to-end, rzeczywiste funkcje Windows, UI, multimedia), pomiary CPU/RAM/GPU, diagnostyka, regresje, mutacje, niezależne przeglądy, dowody i dokumentacja są obowiązkiem agenta wykonawczego (i niezależnych agentów) pod nadzorem koordynatora. Nie przenoś na właściciela uruchamiania PowerShella, poleceń testowych, zbierania logów, uruchamiania gier, sprawdzania synchronizacji, klikania w testowanym UI ani ręcznej regresji; jeśli istnieje wiarygodna, bezpieczna metoda samodzielnej weryfikacji — zastosuj ją. Właściciela angażuj tylko przy fundamentalnej decyzji produktowej, wymaganej autoryzacji lub rzeczywistej przeszkodzie nierozwiązywalnej samodzielnie; test niewykonany dokumentuj uczciwie (`NOT RUN`/`BLOCKED`) z planem dalszej weryfikacji. Delegowanie testów **nie** poszerza dostępu do prywatnych danych: przechwytywać wolno wyłącznie kontrolowane źródła syntetyczne (D-151); test rzeczywistej gry (D-149) pozostaje warunkiem wejściowym i nie jest zastępowany testem syntetycznym. Końcowe testy właściciela mają oceniać użyteczność, ergonomię i gotowość do zastąpienia SteelSeries Moments.
+
 Agent nie zatwierdza samodzielnie ostatecznej architektury i nie rozpoczyna kolejnej fazy bez zadania od właściciela/koordynatora.
 
 ## 2. Mapa źródeł prawdy (jedno miejsce na kategorię informacji)

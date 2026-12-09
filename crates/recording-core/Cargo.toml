@@ -1,0 +1,27 @@
+[package]
+name = "recording-core"
+description = "MomentForge recording core (Task 026, Phase 06-A): the deterministic, unsafe-free engine foundation of the future Recording Engine - session state machine with identity-bound sources and no silent desktop fallback, bounded frame queue with counted drops, fixed-rate gap filling, segment ledger with pinning (replay model), crash-recovery planning, disk and size policy, controlled synthetic sources, and an FFmpeg helper encoder in a Job Object. It does not capture the screen, the microphone or any application audio."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "recording_core"
+path = "src/lib.rs"
+
+[dependencies]
+# the Job Object runner of the editor and exporter (the only native code this crate reaches, through a safe API)
+proc-job = { path = "../proc-job", version = "0.0.0" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mf-rec-synth"
+path = "src/bin/mf-rec-synth.rs"
+
+# Test double of the encoder helper: never reads its input (stall test); never started by the product.
+[[bin]]
+name = "mf-fake-encoder"
+path = "src/bin/mf-fake-encoder.rs"

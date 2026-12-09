@@ -16,7 +16,7 @@
 | 03 | Media Player | 02 (probe/media-core), 01-G | **WYKONANA jako checkpoint rozwojowy** (03-A, 03-A2, 03-B; Task 011–013; dopracowanie seeku w Task 020–022) — nie ukończony produkt |
 | 04 | Clip Editor | 03 | **WYKONANA jako checkpoint rozwojowy** (04-A zapis szybki, 04-B zapis dokładny; Task 013–014; UX w Task 017–019) |
 | 05 | Export Engine | 02, 04 | **WYKONANA jako checkpoint rozwojowy** (05-A silnik eksportu, 05-B domknięcie; Task 015–016) |
-| 06 | Recording Engine | 01 (wyniki PoC), 02 | NOT STARTED |
+| 06 | Recording Engine | 01 (wyniki PoC), 02 | **W TOKU — 06-A (fundament `recording-core`, źródła syntetyczne) wykonany jako kandydat rozwojowy (Task 026); przechwytywanie, audio, integracje: NOT STARTED** |
 | 07 | Instant Replay | 06 | NOT STARTED |
 | 08 | Performance & Reliability | 02–07 | NOT STARTED |
 | 09 | Release & Integrations | 08 | NOT STARTED |
@@ -107,6 +107,8 @@
 - **Ryzyka:** R-06 (różnice enkoderów HW w kontroli bitrate), licencje kodeków (R-11).
 
 ## Phase 06 — Recording Engine
+
+> **Stan (Task 026, 2026-12-08):** krok 06-A „fundament” wykonany: `crates/recording-core` (automat sesji, kolejka, stała liczba klatek, fragmentowany zapis odporny na awarię, ścieżki audio bez limitu, księga segmentów, recovery, polityki miejsca i rozmiaru) zweryfikowany na źródłach syntetycznych — [raport](phases/RECORDING_CORE_FOUNDATION.md), [ADR 0058](adr/0058-recording-core-foundation.md). **Nie istnieje:** rzeczywiste przechwytywanie (WGC), przechwytywanie audio, integracja z Game Discovery/UI, Instant Replay. Weryfikacja końcowa 2026-12-09 (D-154, D-155): obsługa błędu zapisu/braku miejsca (symulowana), granice odzyskiwania po awarii (L-201), pomiar końcowej generacji `rec-g3`. Plan kolejnych kroków: raport §11 i **propozycja** [Phase 06-B](phases/PHASE_06B_PROPOSAL.md) (pierwsze przechwycenie własnego okna testowego przez ten sam Recording Core; **niezatwierdzona, nierozpoczęta**).
 
 - **Zakres:** pełny silnik nagrywania (obraz+audio wielościeżkowe), konfiguracja źródeł, profile gier/aplikacji, kontrola rozmiaru + estymator, odporność na zmiany/utratę źródeł, wykrywanie gier.
 - **Zależności:** Phase 01 (PoC), 02.

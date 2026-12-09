@@ -70,3 +70,4 @@ Reguły: ADR ze statusem `Proposed` nie jest decyzją ostateczną. Zatwierdza w�
 | [0055](0055-clip-organization-and-smart-collections.md) | Organizacja klipów, kolekcje inteligentne i grupowanie (D-131…D-137) | **Przyjęty** (Task 023) |
 | [0056](0056-hevc-source-and-evidence-integrity.md) | HEVC jako źródło edycji, integralność dowodu publikacji, rozdzielenie poprawności od czasu (D-139…D-143) | **Przyjęty** (Task 024) |
 | [0057](0057-game-discovery-engine.md) | Silnik wykrywania gier: dowody zamiast nazw, tożsamość procesu, odpytywanie migawką (D-144…D-148) | **Przyjęty** (Task 025) |
+| [0058](0058-recording-core-foundation.md) | Fundament silnika nagrywania: fragmentowany MP4 + surowe ścieżki audio, helper FFmpeg w Job Object, źródła syntetyczne (D-152, D-153) | **Przyjęty w ograniczonym zakresie** (Task 026; koordynator 2026-12-09, D-154: backend testowy, bez ostatecznego formatu/NVENC/licencji FFmpeg) |

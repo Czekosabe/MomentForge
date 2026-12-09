@@ -1,6 +1,6 @@
 # Ręczny test Game Discovery na prawdziwej grze (pasywna obserwacja)
 
-Status: **instrukcja dla właściciela; test NIE został wykonany** (Task 025 nie uruchamia gier użytkownika — [GAME_DISCOVERY.md §9](phases/GAME_DISCOVERY.md)). Wynik testu jest warunkiem wejściowym przed integracją Game Discovery z automatycznym nagrywaniem (D-149).
+Status: **test NIE został wykonany; od 2026-12-08 (D-150) właściciel nie wykonuje testów deweloperskich — ten dokument opisuje procedurę, którą wykona samodzielnie agent wykonawczy w odpowiednim etapie (plan: [RECORDING_CORE_FOUNDATION §12](phases/RECORDING_CORE_FOUNDATION.md)); dawniej: instrukcja dla właściciela** (Task 025 nie uruchamia gier użytkownika — [GAME_DISCOVERY.md §9](phases/GAME_DISCOVERY.md)). Wynik testu jest warunkiem wejściowym przed integracją Game Discovery z automatycznym nagrywaniem (D-149).
 
 ## Co to jest, a czego nie robi
 
