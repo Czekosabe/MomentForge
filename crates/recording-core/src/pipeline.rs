@@ -21,6 +21,7 @@ use crate::session::{
 };
 use crate::synthetic::{self, ToneTrack};
 use crate::time::Fps;
+use crate::trace::{self, Stage};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -266,10 +267,24 @@ pub struct SyntheticReport {
     pub stop_reason: Option<StopReason>,
     pub source_stats: SourceStats,
     pub log_tail: String,
-    /// Live sources only: pictures that reached the recorder in the same output slot as a newer one (the CFR writer takes the newest of a slot).
+    /// Live sources only: DIFFERENT pictures dropped by the slot stage because more than two were ready for one slot (the source is faster than the output, or the
+    /// recorder stalled): intended selection / thinning, counted (before Task 028 this also counted every older picture of a slot, with the loss of a unique picture
+    /// whenever two arrived in one slot; see `frames_identical_merged` and the smoothing queue of `Slots`).
     pub frames_superseded: u64,
-    /// Live sources only: pictures taken from the source while the encoder was still opening (never part of the recording).
+    /// Live sources only: deliveries that looked identical to a picture still waiting and replaced it (a compositor delivers an unchanged picture again at every
+    /// refresh): nothing was lost - the newest copy was kept.
+    pub frames_identical_merged: u64,
+    /// Live sources only: pictures still waiting in the slot stage when the recording ended, and pictures the encoder queue refused. With these the delivery
+    /// of the source is accounted completely: delivered = offered + superseded + identical_merged + warmup_discarded + pending_at_end + refused.
+    pub frames_pending_at_end: u64,
+    pub frames_refused: u64,
+    /// Live sources only: pictures taken from the source while the encoder was still opening and not recorded.
     pub warmup_discarded: u64,
+    /// Live sources only (Task 028 round 4, L-223): 1 when the NEWEST warm-up picture was recorded as slot 1, because nothing produced after arming was ready
+    /// for that slot and it differed from slot 0 (a window that changed while the encoder opened and then stood still); it is counted in `frames_offered`.
+    pub warmup_carried: u64,
+    /// Live sources only: what the exact comparison behind the duplicate detection did and cost (Task 028 round 3, L-220).
+    pub dedup: DedupStats,
     /// Live sources only: time from the start of capture to the moment the encoder was ready (the first picture is slot 0).
     pub arm_ms: u64,
     /// Live sources only: the counters of the source stage itself (zero for the built-in synthetic source).
@@ -279,9 +294,16 @@ pub struct SyntheticReport {
 }
 
 impl SyntheticReport {
-    /// True only for a recording that ended without any fault and was finalised.
+    /// True only for a recording that ended without any fault, was finalised and holds at least one picture (Task 028: a session that ended before the source
+    /// delivered anything produces no file worth the name and must not pass as a recording). A recording of a single picture is valid but degenerate
+    /// ([`SyntheticReport::is_degenerate`]); the length is always the number of frames the clock really produced (`frames_planned == frames_written`).
     pub fn complete(&self) -> bool {
-        self.finalized && self.fault.is_none()
+        self.finalized && self.fault.is_none() && self.frames_written > 0
+    }
+
+    /// Fewer than two pictures: the session ended before its clock produced a timeline (stop while the encoder opened or the phase was found).
+    pub fn is_degenerate(&self) -> bool {
+        self.frames_written < 2
     }
 }
 
@@ -601,7 +623,17 @@ fn run_inner(
                          written: &mut u64,
                          audio_pos: &mut u64|
      -> Result<(), RecError> {
+        let t_write = Instant::now();
         encoder.write_frame(data)?;
+        if trace::enabled() {
+            trace::emit(
+                Stage::Written,
+                trace::picture_id(data, cfg.width),
+                *written as i64,
+                i64::try_from(t_write.elapsed().as_micros()).unwrap_or(i64::MAX),
+                0,
+            );
+        }
         *written += 1;
         // audio for exactly this frame interval of the timeline
         let end = (u128::from(cfg.fps.frame_start_ns(*written)) * u128::from(cfg.sample_rate)
@@ -703,8 +735,18 @@ fn run_inner(
         } else {
             3
         };
+        let waiting_since = Instant::now();
         match queue.pop_timeout(Duration::from_millis(wait)) {
             PopResult::Item(frame) => {
+                if trace::enabled() {
+                    trace::emit(
+                        Stage::Popped,
+                        frame.index as i64,
+                        i64::try_from(waiting_since.elapsed().as_micros()).unwrap_or(i64::MAX),
+                        queue.len() as i64,
+                        queue.capacity() as i64,
+                    );
+                }
                 // everything the source said before it pushed this picture is already in the channel
                 while let Ok(c) = ctl_rx.try_recv() {
                     apply_ctl(&mut session, &mut lost_ms, c);
@@ -798,7 +840,12 @@ fn run_inner(
         source_stats: session.source_stats(),
         log_tail: String::new(),
         frames_superseded: produced.superseded,
+        frames_identical_merged: produced.identical_merged,
+        frames_pending_at_end: produced.pending_at_end,
+        frames_refused: produced.refused,
         warmup_discarded: produced.warmup_discarded,
+        warmup_carried: produced.warmup_carried,
+        dedup: produced.dedup,
         arm_ms: produced.arm_ms,
         feed: produced.feed,
         frames_planned: planned.load(Ordering::Relaxed),
@@ -941,7 +988,16 @@ struct ProducerOut {
     offered: u64,
     skipped: u64,
     superseded: u64,
+    /// deliveries that looked identical to a waiting picture and replaced it (the compositor repeats an unchanged picture): not a loss
+    identical_merged: u64,
+    /// pictures still waiting in the slot stage when the recording ended (accounted, not lost by the recorder)
+    pending_at_end: u64,
+    /// pictures the encoder queue refused (it was closed, or rejected the push)
+    refused: u64,
     warmup_discarded: u64,
+    /// 1 when the newest warm-up picture was recorded as slot 1 (L-223)
+    warmup_carried: u64,
+    dedup: DedupStats,
     arm_ms: u64,
     feed: FeedStats,
     error: Option<String>,
@@ -1025,6 +1081,10 @@ fn live_producer(
             }
         }
     };
+    // L-223: an exact copy of slot 0 (the original goes to the encoder), only to tell whether the newest warm-up picture shows something else. One picture,
+    // freed when slot 1 has closed.
+    let mut slot0 = first.clone();
+    let slot0_fp = fingerprint(&slot0, cfg.width * 4);
     match queue.push(Frame {
         index: 0,
         data: first,
@@ -1034,7 +1094,11 @@ fn live_producer(
             out.offered += 1;
             pool.put(old.data);
         }
-        PushResult::Rejected(_) | PushResult::Closed(_) => return finish(out, feed.as_ref()),
+        PushResult::Rejected(b) | PushResult::Closed(b) => {
+            out.refused += 1;
+            pool.put(b.data);
+            return finish(out, feed.as_ref());
+        }
     }
     // the clock starts when the helper has opened its output; what the source delivered meanwhile is not part of the recording (counted)
     while !ready.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
@@ -1046,18 +1110,42 @@ fn live_producer(
     let mut t0 = Instant::now();
     out.arm_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut ended = false;
-    let mut slots = Slots::default();
-    loop {
-        match feed.next(Duration::ZERO) {
-            FeedEvent::Picture { data, .. } => {
-                pool.put(data);
-                out.warmup_discarded += 1;
+    let mut slots = Slots {
+        width: cfg.width,
+        ..Slots::default()
+    };
+    // Everything the source delivered before this moment is warm-up and is discarded, however many stages of its own it passed (a source with a copy thread
+    // may still hold several pictures that are as old as the encoder's start-up). The drain therefore waits a few milliseconds for the next event instead of
+    // stopping at the first empty read, ends at the first picture that was produced AFTER this moment (it is kept: it is the first picture of the phase
+    // search) and is bounded in iterations (4096) and in time (250 ms). A source without stamps (`at` = None) cannot be told apart: it is drained until its first
+    // empty read, as before.
+    let drain_from = Instant::now();
+    let drain_until = drain_from + Duration::from_millis(250);
+    let mut carry: Option<(Vec<u8>, Option<Instant>)> = None;
+    // once a stamped (stale) picture was seen, an empty read does not end the drain: more of them may still be in the source's own stages (a copy takes
+    // milliseconds); only a fresh picture, the end of the source or the time/iteration bound does
+    let mut stale_seen = false;
+    // the newest warm-up picture is held back (L-223, see `WarmUp`); all others are returned and counted
+    let mut warm = WarmUp::default();
+    for _ in 0..4096 {
+        if Instant::now() >= drain_until {
+            break;
+        }
+        match feed.next(Duration::from_millis(8)) {
+            FeedEvent::Picture { data, at } => {
+                if at.is_some_and(|a| a >= drain_from) {
+                    carry = Some((data, at));
+                    break;
+                }
+                stale_seen |= at.is_some();
+                warm.discard(data, at, &pool);
             }
             FeedEvent::End => {
                 ended = true;
                 break;
             }
-            FeedEvent::Idle => break,
+            FeedEvent::Idle if !stale_seen => break,
+            FeedEvent::Idle => {}
             FeedEvent::Lost => note(&mut early, None),
             FeedEvent::Returned(b) => note(&mut early, Some(b)),
         }
@@ -1069,21 +1157,44 @@ fn live_producer(
     // boundary right where the next new picture arrives (observed: no loss in one run, 19 % in the next). It cannot fix a clock drift between the source
     // and the output; that stays a counted repeat.
     let dt_ns = cfg.fps.frame_start_ns(1).max(1);
-    let mut aligned: Vec<(Vec<u8>, Option<Instant>, Instant)> = Vec::new();
+    let mut aligned: Vec<(Vec<u8>, Option<Instant>, Instant, u64)> = Vec::new();
+    let mut align_merged = 0u64;
+    let mut dedup = DedupStats::default();
+    if let Some((data, at)) = carry.take() {
+        let arrived = at.unwrap_or_else(Instant::now);
+        let fp = fingerprint(&data, cfg.width * 4);
+        aligned.push((data, at, arrived, fp));
+    }
     if !ended {
         let waited = Instant::now();
         while waited.elapsed() < Duration::from_millis(500) && !stop.load(Ordering::Relaxed) {
             if aligned.len() >= ALIGN_PICTURES
                 || aligned
                     .first()
-                    .is_some_and(|(_, _, a)| a.elapsed() > Duration::from_millis(300))
+                    .is_some_and(|(_, _, a, _)| a.elapsed() > Duration::from_millis(300))
             {
                 break;
             }
             match feed.next(Duration::from_millis(5)) {
                 FeedEvent::Picture { data, at } => {
+                    if at.is_some_and(|a| a < drain_from) {
+                        // produced before the clock was armed: warm-up, never the anchor of the phase search
+                        warm.discard(data, at, &pool);
+                        continue;
+                    }
                     let arrived = at.unwrap_or_else(Instant::now);
-                    aligned.push((data, at, arrived));
+                    let fp = fingerprint(&data, cfg.width * 4);
+                    // the compositor delivers an unchanged picture again at every refresh: only the FIRST delivery of a picture says when it appeared
+                    // (a copy that looks identical replaces the earlier data; the stamp stays), so the phase below is found from different pictures
+                    if let Some(last) = aligned.last_mut()
+                        && last.3 == fp
+                        && dedup.same(&last.0, &data)
+                    {
+                        pool.put(std::mem::replace(&mut last.0, data));
+                        align_merged += 1;
+                    } else {
+                        aligned.push((data, at, arrived, fp));
+                    }
                 }
                 FeedEvent::End => {
                     ended = true;
@@ -1095,19 +1206,17 @@ fn live_producer(
             }
         }
     }
-    if let Some(&(_, _, first_at)) = aligned.first() {
+    if let Some(&(_, _, first_at, _)) = aligned.first() {
         let phases: Vec<u64> = aligned
             .iter()
-            .map(|(_, _, a)| {
+            .map(|(_, _, a, _)| {
                 u64::try_from(a.saturating_duration_since(first_at).as_nanos() % u128::from(dt_ns))
                     .unwrap_or(0)
             })
             .collect();
         let theta = i128::from(boundary_phase_ns(&phases, dt_ns));
-        // the boundary grid theta + m * dt (relative to the first arrival), shifted so that the open slot contains "now"
         let elapsed = i128::try_from(first_at.elapsed().as_nanos()).unwrap_or(0);
-        let m = (elapsed - theta).div_euclid(i128::from(dt_ns));
-        let off = theta + m * i128::from(dt_ns);
+        let off = grid_offset_ns(elapsed, theta, i128::from(dt_ns));
         t0 = if off >= 0 {
             first_at + Duration::from_nanos(u64::try_from(off).unwrap_or(0))
         } else {
@@ -1115,9 +1224,21 @@ fn live_producer(
                 .checked_sub(Duration::from_nanos(u64::try_from(-off).unwrap_or(0)))
                 .unwrap_or(first_at)
         };
-        let first_deadline = t0 + Duration::from_nanos(dt_ns);
-        for (data, at, _) in aligned {
-            slots.offer(data, at, first_deadline, &pool, &mut out.superseded);
+        trace::emit(
+            Stage::Armed,
+            theta as i64,
+            aligned.len() as i64,
+            trace::since_epoch_ns(t0),
+            dt_ns as i64,
+        );
+        // what was seen while the phase was found: a picture produced BEFORE t0 belongs to no slot of the recording (slot 0 is the first picture, taken earlier);
+        // offering it would let it take slot 1 and leave a permanent one-slot carry that removes the smoothing margin (review of Task 028). It is warm-up (counted).
+        for (data, at, _, _) in aligned {
+            if at.is_some_and(|a| a < t0) {
+                warm.discard(data, at, &pool);
+            } else {
+                slots.offer(data, at, &pool, &mut out.superseded);
+            }
         }
     }
     let total = cfg.total_frames;
@@ -1139,7 +1260,7 @@ fn live_producer(
             break;
         }
         let deadline = t0 + Duration::from_nanos(cfg.fps.frame_start_ns(k));
-        slots.rebalance(deadline, &pool, &mut out.superseded);
+        slots.slot = k;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1147,7 +1268,7 @@ fn live_producer(
             }
             match feed.next((deadline - now).min(Duration::from_millis(5))) {
                 FeedEvent::Picture { data, at } => {
-                    slots.offer(data, at, deadline, &pool, &mut out.superseded);
+                    slots.offer(data, at, &pool, &mut out.superseded);
                 }
                 FeedEvent::Lost => {
                     ever_lost = true;
@@ -1170,7 +1291,7 @@ fn live_producer(
             for _ in 0..16 {
                 match feed.next(Duration::ZERO) {
                     FeedEvent::Picture { data, at } => {
-                        slots.offer(data, at, deadline, &pool, &mut out.superseded);
+                        slots.offer(data, at, &pool, &mut out.superseded);
                     }
                     FeedEvent::Lost => {
                         ever_lost = true;
@@ -1190,19 +1311,76 @@ fn live_producer(
         if ended || stop.load(Ordering::Relaxed) {
             break;
         }
-        match slots.close_slot() {
-            Some(data) => match queue.push(Frame { index: k, data }) {
-                PushResult::Accepted => out.offered += 1,
-                PushResult::Evicted(old) => {
-                    out.offered += 1;
-                    pool.put(old.data);
+        if k == 1 {
+            // L-223: slot 1 shows the source as it was when the clock started. When no picture produced after arming is ready for it, that is the newest
+            // warm-up picture - unless it shows slot 0 again (then the writer's repeat is exactly right). Used at most once; it fills a slot that would
+            // otherwise be a repeat, so it adds no carry that would not happen anyway (D-171). If the queue already holds MAX_PENDING later pictures, it
+            // is MAX_PENDING + 1 only until `close_slot` below takes this one. Known limit (review, round 4): a stale picture (`at` < t0) that reaches
+            // the slot loop only after the drain and the alignment (a backlog longer than ~750 ms) is ready for slot 1 and wins over this one - as before.
+            if let Some(w) = warm.take() {
+                let fp = fingerprint(&w, cfg.width * 4);
+                if slots.ready_before(deadline) == 0 && (fp != slot0_fp || !dedup.same(&slot0, &w))
+                {
+                    if trace::enabled() {
+                        trace::emit(
+                            Stage::Offered,
+                            trace::picture_id(&w, cfg.width),
+                            k as i64,
+                            0,
+                            -1,
+                        );
+                    }
+                    slots.queue.push_front(Pending {
+                        data: w,
+                        at: None,
+                        fp,
+                    });
+                    out.warmup_carried = 1;
+                } else {
+                    warm.give_back(w, &pool);
                 }
-                PushResult::Rejected(back) => pool.put(back.data),
-                PushResult::Closed(back) => {
-                    pool.put(back.data);
-                    break;
+            }
+            slot0.clear();
+            slot0.shrink_to_fit();
+        }
+        match slots.close_slot(deadline, &pool, &mut out.superseded) {
+            Some(data) => {
+                let id = if trace::enabled() {
+                    trace::picture_id(&data, cfg.width)
+                } else {
+                    -1
+                };
+                match queue.push(Frame { index: k, data }) {
+                    PushResult::Accepted => {
+                        out.offered += 1;
+                        trace::emit(Stage::Queued, id, k as i64, 0, -1);
+                    }
+                    PushResult::Evicted(old) => {
+                        out.offered += 1;
+                        if trace::enabled() {
+                            trace::emit(
+                                Stage::Queued,
+                                id,
+                                k as i64,
+                                1,
+                                trace::picture_id(&old.data, cfg.width),
+                            );
+                        }
+                        pool.put(old.data);
+                    }
+                    PushResult::Rejected(back) => {
+                        trace::emit(Stage::Queued, id, k as i64, 2, -1);
+                        out.refused += 1;
+                        pool.put(back.data);
+                    }
+                    PushResult::Closed(back) => {
+                        trace::emit(Stage::Queued, id, k as i64, 3, -1);
+                        out.refused += 1;
+                        pool.put(back.data);
+                        break;
+                    }
                 }
-            },
+            }
             None => out.skipped += 1,
         }
         let t = ms(k);
@@ -1218,11 +1396,26 @@ fn live_producer(
     if ever_lost {
         send_important(ctl_tx, stop, Ctl::Tick(ms(k)));
     }
+    warm.release(&pool);
+    out.warmup_discarded = warm.discarded;
+    out.identical_merged = slots.merged + align_merged;
+    dedup.absorb(&slots.stats);
+    dedup.retained_bytes = slots.last.capacity() as u64;
+    out.dedup = dedup;
+    out.pending_at_end = slots.queue.len() as u64;
     finish(out, feed.as_ref())
 }
 
 /// How many pictures the phase alignment looks at.
 const ALIGN_PICTURES: usize = 8;
+
+/// Where the slot grid lies relative to the first arrival: the boundary grid is `theta + m * dt` (all in nanoseconds after the first arrival), shifted by whole
+/// slots so that the slot that is open "now" (`elapsed` after the first arrival) contains `elapsed`: `off <= elapsed < off + dt`, `off = theta (mod dt)`.
+/// `off` is negative when the grid has to start before the first arrival.
+fn grid_offset_ns(elapsed: i128, theta: i128, dt: i128) -> i128 {
+    let m = (elapsed - theta).div_euclid(dt);
+    theta + m * dt
+}
 
 /// The phase (nanoseconds after the first arrival, modulo `dt_ns`) at which the slot boundaries are placed: the middle of the largest empty arc between
 /// the arrival phases on the circle of length `dt_ns`. One arrival (or none) gives the opposite side of the circle (the arrival in the middle of a slot).
@@ -1244,55 +1437,313 @@ fn boundary_phase_ns(phases: &[u64], dt_ns: u64) -> u64 {
     }
     (best_start + best_len / 2) % dt_ns
 }
-/// The candidates of the recorder's time slots (live sources). A picture belongs to the slot in which the capture produced it (`at`), NOT to the slot in
-/// which the recorder's thread happened to receive it: a late wake-up or a GPU copy must not move a picture into the neighbouring slot (one repeated
-/// slot and one lost picture). Pictures without a stamp belong to the slot that is open when they are received.
+/// How many different pictures the smoothing queue holds at most (the bound of the slot stage; its buffers belong to the bounded [`BufferPool`] cycle).
+const MAX_PENDING: usize = 3;
+
+/// A cheap fingerprint of a picture: FNV-1a over a sparse, evenly spread sample (64 rows x 64 words of a BGRA picture whose row is `row_bytes` long; a picture
+/// too small for that is hashed completely). It is only a PRE-FILTER: different fingerprints prove that two pictures differ, equal fingerprints prove nothing
+/// (a change that misses every sampled word looks identical). Wherever the slot stage is about to treat two deliveries as the same picture it therefore
+/// compares their contents exactly ([`DedupStats::same`]) - the sparse fingerprint alone never discards a picture (Task 028 round 3, L-220).
+fn fingerprint(data: &[u8], row_bytes: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |w: u64| {
+        h ^= w;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    if row_bytes < 512 || data.len() < row_bytes * 64 {
+        for c in data.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            mix(u64::from_le_bytes(b));
+        }
+    } else {
+        let rows = data.len() / row_bytes;
+        let words = row_bytes / 8;
+        let (row_step, word_step) = ((rows / 64).max(1), (words / 64).max(1));
+        for r in (0..rows).step_by(row_step) {
+            for w in (0..words).step_by(word_step) {
+                let o = r * row_bytes + w * 8;
+                if let Some(b) = data.get(o..o + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+                    mix(u64::from_le_bytes(b));
+                }
+            }
+        }
+    }
+    h ^ data.len() as u64
+}
+
+/// Exact equality of two byte buffers: the standard slice comparison (Task 028 round 4, L-225). For bytes it is a length check (different lengths differ
+/// without reading anything) and one `memcmp`, which stops at the first difference and is fast in every build profile. The hand-written word loop it replaces
+/// was about ten times slower without optimisation (debug test builds), which starved the slot clock under load; its small edge in release did not justify a
+/// second implementation of equality.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+/// What the exact comparison behind the duplicate detection did and cost (Task 028 round 3, L-220). A comparison runs only when the sparse fingerprints of
+/// two pictures are equal; `fingerprint_collisions` counts those that turned out to be DIFFERENT pictures, i.e. the pictures the sparse fingerprint alone
+/// would have thrown away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DedupStats {
+    pub exact_compares: u64,
+    pub fingerprint_collisions: u64,
+    pub compare_ns_total: u64,
+    pub compare_ns_max: u64,
+    /// copies of the picture a slot took (kept to compare later deliveries against it) and their time
+    pub retain_copies: u64,
+    pub retain_ns_total: u64,
+    pub retain_ns_max: u64,
+    /// size of the one retained picture buffer (the whole memory cost of the exact comparison)
+    pub retained_bytes: u64,
+}
+
+impl DedupStats {
+    /// Whether two pictures with equal sparse fingerprints are really the same picture: same length and the same bytes. Pictures here are tightly packed BGRA
+    /// (`width * 4` per row, no padding: the sources hand over `width * height * 4` bytes), so comparing the whole buffers compares exactly the pixels.
+    fn same(&mut self, a: &[u8], b: &[u8]) -> bool {
+        let t = Instant::now();
+        let eq = same_bytes(a, b);
+        let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.exact_compares += 1;
+        self.compare_ns_total = self.compare_ns_total.saturating_add(ns);
+        self.compare_ns_max = self.compare_ns_max.max(ns);
+        if !eq {
+            self.fingerprint_collisions += 1;
+        }
+        eq
+    }
+
+    fn absorb(&mut self, o: &DedupStats) {
+        self.exact_compares += o.exact_compares;
+        self.fingerprint_collisions += o.fingerprint_collisions;
+        self.compare_ns_total = self.compare_ns_total.saturating_add(o.compare_ns_total);
+        self.compare_ns_max = self.compare_ns_max.max(o.compare_ns_max);
+        self.retain_copies += o.retain_copies;
+        self.retain_ns_total = self.retain_ns_total.saturating_add(o.retain_ns_total);
+        self.retain_ns_max = self.retain_ns_max.max(o.retain_ns_max);
+    }
+}
+
+/// The pictures the source delivered before the clock was armed (warm-up, D-171). They are never queued as they come (that let stale pictures take slots and
+/// leave a permanent carry after a slow encoder start: D-171, B-1); only the NEWEST of them is held back, because it is the content of the source at the moment
+/// the clock started. A window that changed while the encoder opened and then stands still delivers nothing more (the capture delivers on change), so without
+/// it the recording would show the older slot-0 picture until the next change (L-223). It is used at most once, for slot 1, and only when no picture produced
+/// after arming is ready for that slot and it differs from slot 0 (see `live_producer`); every other warm-up picture is returned to the pool and counted.
+#[derive(Default)]
+struct WarmUp {
+    newest: Option<(Vec<u8>, Option<Instant>)>,
+    /// warm-up pictures returned to the pool (the report's `warmup_discarded`)
+    discarded: u64,
+}
+
+impl WarmUp {
+    /// A picture produced before arming: it replaces the held one when it is not older (pictures without a stamp count in order of arrival).
+    fn discard(&mut self, data: Vec<u8>, at: Option<Instant>, pool: &BufferPool) {
+        let newer = match (&self.newest, at) {
+            (Some((_, Some(held))), Some(new)) => new >= *held,
+            _ => true,
+        };
+        let loser = if newer {
+            self.newest.replace((data, at)).map(|(d, _)| d)
+        } else {
+            Some(data)
+        };
+        if let Some(d) = loser {
+            pool.put(d);
+            self.discarded += 1;
+        }
+    }
+
+    /// The held picture, if any, for the caller to use or to give back with [`WarmUp::give_back`].
+    fn take(&mut self) -> Option<Vec<u8>> {
+        self.newest.take().map(|(d, _)| d)
+    }
+
+    /// A taken picture that is not used after all: returned and counted.
+    fn give_back(&mut self, data: Vec<u8>, pool: &BufferPool) {
+        pool.put(data);
+        self.discarded += 1;
+    }
+
+    /// The end of the recording or of the start-up: whatever is still held is returned and counted.
+    fn release(&mut self, pool: &BufferPool) {
+        if let Some(d) = self.take() {
+            self.give_back(d, pool);
+        }
+    }
+}
+
+/// One picture waiting for a slot.
+struct Pending {
+    data: Vec<u8>,
+    /// when the capture produced it (the FIRST delivery of this picture); `None`: it belongs to whatever slot is open
+    at: Option<Instant>,
+    fp: u64,
+}
+
+/// The pictures waiting for the recorder's time slots (live sources). It is a small, bounded smoothing queue, not a "newest wins" cell.
+///
+/// Why: a window shown through the compositor does not arrive at an even pace. Measured (Task 028, 1080p60 test window, 144 Hz display): the first delivery of
+/// consecutive pictures is up to ~11 ms off its ideal moment (quantisation to the display refresh plus callback jitter) while a slot is 16.7 ms; a source that
+/// runs at the output rate has no phase margin, so two pictures fell into one slot and the next slot got none: ONE UNIQUE PICTURE LOST AND ONE REPEATED (0.6-31 %
+/// per run, every picture having been displayed and delivered). Therefore:
+///  * deliveries that look identical to the newest waiting picture (the compositor delivers the same picture again at every refresh) replace it (newest copy
+///    kept, earliest stamp kept) - nothing is lost, nothing is counted as a loss (`merged`);
+///  * a slot takes the OLDEST picture that was produced before it ended; a second picture of the same slot simply waits for the next slot (at most one
+///    slot late, order preserved) instead of being thrown away;
+///  * only when MORE THAN TWO different pictures are ready for one slot (the source is faster than the output, or the recorder stalled) are the oldest ones
+///    dropped and counted (`superseded`: intended selection / thinning); the queue never holds more than [`MAX_PENDING`] pictures.
+///
+/// A picture is never used before it was produced (the stamp decides, not the moment the recorder's thread got to look); one stamped later than the
+/// closing slot waits. Pictures without a stamp belong to the open slot.
 #[derive(Default)]
 struct Slots {
-    /// the newest picture of the open slot
-    pending: Option<(Vec<u8>, Option<Instant>)>,
-    /// the newest picture that was produced after the open slot ended
-    ahead: Option<(Vec<u8>, Option<Instant>)>,
+    queue: std::collections::VecDeque<Pending>,
+    /// picture width and the index of the open slot: only used to fingerprint and to label trace events (Task 028)
+    width: usize,
+    slot: u64,
+    /// identical deliveries that replaced an earlier copy of the same picture (or repeated the picture the previous slot took)
+    merged: u64,
+    /// fingerprint of the picture the last closed slot took: a compositor repeat of it that arrives AFTER the slot closed is not a new picture
+    last_fp: Option<u64>,
+    /// An exact copy of that picture (the original goes to the encoder queue and is gone when the repeat arrives). One buffer, allocated at the first
+    /// slot and reused: the whole memory cost of the exact comparison. It is private - never handed to the pool - so a reused pool buffer cannot change it.
+    last: Vec<u8>,
+    stats: DedupStats,
 }
 
 impl Slots {
-    /// A picture received while the slot that ends at `deadline` is open.
+    /// A picture received from the source.
     fn offer(
         &mut self,
         data: Vec<u8>,
         at: Option<Instant>,
-        deadline: Instant,
         pool: &BufferPool,
         superseded: &mut u64,
     ) {
-        let later = at.is_some_and(|t| t >= deadline);
-        let place = if later {
-            &mut self.ahead
+        let tracing = trace::enabled();
+        let id = if tracing {
+            trace::picture_id(&data, self.width)
         } else {
-            &mut self.pending
+            -1
         };
-        if let Some((old, _)) = place.replace((data, at)) {
-            pool.put(old);
-            *superseded += 1;
+        if tracing {
+            trace::emit(
+                Stage::Offered,
+                id,
+                self.slot as i64,
+                0,
+                at.map_or(-1, trace::since_epoch_ns),
+            );
         }
-    }
-
-    /// Called when a slot opens: a candidate that was produced after this slot ends is moved out of its way.
-    fn rebalance(&mut self, deadline: Instant, pool: &BufferPool, superseded: &mut u64) {
-        if let Some((data, at)) = self
-            .pending
-            .take_if(|(_, at)| at.is_some_and(|t| t >= deadline))
-            && let Some((old, _)) = self.ahead.replace((data, at))
+        let fp = fingerprint(&data, self.width * 4);
+        if self.queue.is_empty() && self.last_fp == Some(fp) && self.stats.same(&self.last, &data) {
+            // a repeated delivery of the picture the previous slot already took (equal sparse fingerprint AND equal contents): nothing new, nothing lost
+            // (the slot that has nothing new is a counted repeat). A picture whose fingerprint matches but whose contents differ is a NEW picture.
+            if tracing {
+                trace::emit(Stage::Superseded, id, self.slot as i64, id, 1);
+            }
+            pool.put(data);
+            self.merged += 1;
+            return;
+        }
+        if let Some(back) = self.queue.back_mut()
+            && back.fp == fp
+            && self.stats.same(&back.data, &data)
         {
+            // the same picture again (equal contents): the newest copy replaces the older one, the first stamp (when the picture was produced) stays
+            let old = std::mem::replace(&mut back.data, data);
+            if tracing {
+                trace::emit(
+                    Stage::Superseded,
+                    trace::picture_id(&old, self.width),
+                    self.slot as i64,
+                    id,
+                    0,
+                );
+            }
             pool.put(old);
+            self.merged += 1;
+            return;
+        }
+        if self.queue.len() >= MAX_PENDING
+            && let Some(old) = self.queue.pop_front()
+        {
+            if tracing {
+                trace::emit(
+                    Stage::Superseded,
+                    trace::picture_id(&old.data, self.width),
+                    self.slot as i64,
+                    -1,
+                    0,
+                );
+            }
+            pool.put(old.data);
             *superseded += 1;
         }
+        self.queue.push_back(Pending { data, at, fp });
     }
 
-    /// The slot ends: its picture, and what was produced for the next slot becomes the next candidate.
-    fn close_slot(&mut self) -> Option<Vec<u8>> {
-        let chosen = self.pending.take().map(|(d, _)| d);
-        self.pending = self.ahead.take();
+    /// How many waiting pictures (from the oldest) were produced before `deadline`, i.e. are candidates for the slot that ends then.
+    fn ready_before(&self, deadline: Instant) -> usize {
+        self.queue
+            .iter()
+            .take_while(|p| p.at.is_none_or(|t| t < deadline))
+            .count()
+    }
+
+    /// The slot that ends at `deadline` closes: the oldest picture produced before it (see the type documentation), or `None` (the writer repeats).
+    fn close_slot(
+        &mut self,
+        deadline: Instant,
+        pool: &BufferPool,
+        superseded: &mut u64,
+    ) -> Option<Vec<u8>> {
+        let mut ready = self.ready_before(deadline);
+        // more than two pictures for one slot: the source is faster than the output (or the recorder stalled): keep the newest two, count the rest
+        while ready > 2 {
+            if let Some(old) = self.queue.pop_front() {
+                if trace::enabled() {
+                    trace::emit(
+                        Stage::Superseded,
+                        trace::picture_id(&old.data, self.width),
+                        self.slot as i64,
+                        -2,
+                        0,
+                    );
+                }
+                pool.put(old.data);
+                *superseded += 1;
+            }
+            ready -= 1;
+        }
+        let chosen = if ready == 0 {
+            None
+        } else {
+            self.queue.pop_front().map(|p| {
+                self.last_fp = Some(p.fp);
+                if self.queue.is_empty() {
+                    // The copy matters only while the queue is empty: with a newer picture waiting, a repeat is compared with THAT picture (`offer`), and
+                    // when it is taken in its turn, it is copied then.
+                    let t = Instant::now();
+                    self.last.clear();
+                    self.last.extend_from_slice(&p.data);
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.retain_copies += 1;
+                    self.stats.retain_ns_total = self.stats.retain_ns_total.saturating_add(ns);
+                    self.stats.retain_ns_max = self.stats.retain_ns_max.max(ns);
+                }
+                // (with a newer picture still waiting, `offer` compares a repeat with THAT picture; `last` is read only while the queue is empty, and the
+                // pop that empties the queue always refreshes it)
+                p.data
+            })
+        };
+        if trace::enabled() {
+            let id = chosen
+                .as_deref()
+                .map_or(-1, |d| trace::picture_id(d, self.width));
+            trace::emit(Stage::Chosen, id, self.slot as i64, 0, 0);
+        }
         chosen
     }
 }
@@ -1506,82 +1957,493 @@ mod tests {
         vec![tag; 4]
     }
 
-    #[test]
-    fn a_stamped_picture_belongs_to_the_slot_it_was_produced_in_not_the_slot_it_was_received_in() {
-        let pool = BufferPool::new(4, 4);
-        let t0 = Instant::now();
-        let (slot1_end, slot2_end) = (
-            t0 + Duration::from_millis(33),
-            t0 + Duration::from_millis(66),
-        );
-        let mut sup = 0u64;
-        let mut s = Slots::default();
-        s.rebalance(slot1_end, &pool, &mut sup);
-        // received while slot 1 is open, but produced inside slot 2 (the recorder's thread was late closing slot 1)
-        s.offer(
-            pic(2),
-            Some(t0 + Duration::from_millis(40)),
-            slot1_end,
-            &pool,
-            &mut sup,
-        );
-        s.offer(
-            pic(1),
-            Some(t0 + Duration::from_millis(20)),
-            slot1_end,
-            &pool,
-            &mut sup,
-        );
-        assert_eq!(s.close_slot(), Some(pic(1)), "slot 1 gets ITS picture");
-        s.rebalance(slot2_end, &pool, &mut sup);
-        assert_eq!(
-            s.close_slot(),
-            Some(pic(2)),
-            "slot 2 gets the picture produced in it"
-        );
-        assert_eq!(sup, 0, "nothing was replaced");
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
     }
 
     #[test]
-    fn the_newest_picture_of_a_slot_wins_and_a_picture_for_a_later_slot_waits() {
+    fn a_picture_is_never_used_before_it_was_produced() {
         let pool = BufferPool::new(4, 4);
         let t0 = Instant::now();
-        let end1 = t0 + Duration::from_millis(33);
-        let end2 = t0 + Duration::from_millis(66);
         let mut sup = 0u64;
         let mut s = Slots::default();
-        s.rebalance(end1, &pool, &mut sup);
-        s.offer(
-            pic(1),
-            Some(t0 + Duration::from_millis(5)),
-            end1,
-            &pool,
-            &mut sup,
-        );
-        s.offer(
-            pic(2),
-            Some(t0 + Duration::from_millis(25)),
-            end1,
-            &pool,
-            &mut sup,
-        );
+        s.offer(pic(1), Some(t0 + ms(5)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(pic(1)));
+        // produced inside slot 3, received while slot 2 closes: slot 2 must repeat, slot 3 gets it
+        s.offer(pic(9), Some(t0 + ms(70)), &pool, &mut sup);
         assert_eq!(
-            sup, 1,
-            "the older picture of the slot was replaced and counted"
+            s.close_slot(t0 + ms(66), &pool, &mut sup),
+            None,
+            "a picture of slot 3 is not slot 2's"
         );
-        // produced even later than slot 2: it must not be taken for slot 2
-        s.offer(
-            pic(9),
-            Some(t0 + Duration::from_millis(70)),
-            end1,
-            &pool,
-            &mut sup,
+        assert_eq!(s.close_slot(t0 + ms(99), &pool, &mut sup), Some(pic(9)));
+        assert_eq!(sup, 0, "nothing was dropped");
+    }
+
+    #[test]
+    fn two_different_pictures_of_one_slot_are_both_kept_in_order() {
+        // The case that lost a unique picture before Task 028: the first deliveries of two consecutive pictures fall into ONE slot (jitter of the
+        // display path), the next slot gets none. Now the second waits for the next slot: no loss, same order, at most one slot late.
+        let pool = BufferPool::new(4, 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        s.offer(pic(1), Some(t0 + ms(5)), &pool, &mut sup);
+        s.offer(pic(2), Some(t0 + ms(25)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(pic(1)));
+        assert_eq!(s.close_slot(t0 + ms(66), &pool, &mut sup), Some(pic(2)));
+        assert_eq!(s.close_slot(t0 + ms(99), &pool, &mut sup), None);
+        assert_eq!(sup, 0, "no picture was dropped, none counted as superseded");
+    }
+
+    #[test]
+    fn a_delivery_identical_to_the_waiting_picture_replaces_it_and_is_not_a_loss() {
+        let pool = BufferPool::new(4, 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        // the compositor delivers the same picture at every refresh
+        s.offer(pic(1), Some(t0 + ms(5)), &pool, &mut sup);
+        s.offer(pic(1), Some(t0 + ms(12)), &pool, &mut sup);
+        s.offer(pic(1), Some(t0 + ms(19)), &pool, &mut sup);
+        assert_eq!(s.queue.len(), 1, "one picture, not three");
+        assert_eq!(s.merged, 2);
+        assert_eq!(sup, 0, "merging identical deliveries is not a drop");
+        assert_eq!(pool.idle(), 2, "the replaced copies went back to the pool");
+        // the stamp of the picture is the FIRST delivery: it is ready for a slot that ended 10 ms after it appeared
+        assert_eq!(s.close_slot(t0 + ms(10), &pool, &mut sup), Some(pic(1)));
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), None);
+    }
+
+    #[test]
+    fn more_than_two_ready_pictures_are_thinned_and_counted_and_the_queue_stays_bounded() {
+        let pool = BufferPool::new(8, 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        // a source faster than the output: four different pictures before the slot ends. The queue holds at most MAX_PENDING (the first is pushed out: counted).
+        for (i, tag) in [1u8, 2, 3, 4].into_iter().enumerate() {
+            s.offer(pic(tag), Some(t0 + ms(1 + i as u64)), &pool, &mut sup);
+            assert!(s.queue.len() <= MAX_PENDING);
+        }
+        assert_eq!(sup, 1, "picture 1 was pushed out by the bound");
+        // three are ready: the oldest is thinned (counted), then the older of the newest two is taken; the newest one waits
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(pic(3)));
+        assert_eq!(sup, 2);
+        assert_eq!(s.close_slot(t0 + ms(66), &pool, &mut sup), Some(pic(4)));
+        // a long burst never grows the queue
+        for tag in 10..60u8 {
+            s.offer(pic(tag), Some(t0 + ms(70)), &pool, &mut sup);
+            assert!(s.queue.len() <= MAX_PENDING);
+        }
+        assert_eq!(sup, 2 + 47, "every picture beyond the bound is counted");
+    }
+
+    #[test]
+    fn a_repeat_of_the_picture_the_previous_slot_took_is_not_a_new_picture() {
+        // the compositor repeats picture 1 AFTER its slot closed: it must not take the next slot and push picture 2 back (the carry that thins pictures later)
+        let pool = BufferPool::new(4, 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        s.offer(pic(1), Some(t0 + ms(5)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(pic(1)));
+        s.offer(pic(1), Some(t0 + ms(36)), &pool, &mut sup); // late repeat
+        s.offer(pic(2), Some(t0 + ms(40)), &pool, &mut sup);
+        assert_eq!(s.merged, 1);
+        assert_eq!(s.queue.len(), 1, "only the new picture waits");
+        assert_eq!(s.close_slot(t0 + ms(66), &pool, &mut sup), Some(pic(2)));
+        assert_eq!(sup, 0);
+    }
+
+    // ---- Task 028 round 3, L-220: the sparse fingerprint is a pre-filter, equality is decided by the contents ----
+
+    const LW: usize = 1280;
+    const LH: usize = 720;
+
+    /// A flat grey 1280x720 BGRA picture: every sparse-fingerprint sample reads the same words.
+    fn flat() -> Vec<u8> {
+        let mut v = vec![0u8; LW * LH * 4];
+        for p in v.as_chunks_mut::<4>().0 {
+            *p = [64, 64, 64, 255];
+        }
+        v
+    }
+
+    fn slots_for_large() -> Slots {
+        Slots {
+            width: LW,
+            ..Slots::default()
+        }
+    }
+
+    /// Sets the pixel (x, y) to white.
+    fn poke(v: &mut [u8], x: usize, y: usize) {
+        let o = (y * LW + x) * 4;
+        v[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn the_sparse_fingerprint_really_misses_changes_between_its_rows_and_columns() {
+        // the premise of every test below: these pairs are DIFFERENT pictures with the SAME sparse fingerprint
+        let a = flat();
+        let mut b = flat();
+        poke(&mut b, 7, 5); // row 5 is not a multiple of the row step (11), column 7 is not on the word grid
+        assert_ne!(a, b);
+        assert_eq!(fingerprint(&a, LW * 4), fingerprint(&b, LW * 4));
+        // rows are sampled at multiples of 11 (297 and 308): an 8 x 8 object strictly between them is invisible to the fingerprint
+        let mut d = flat();
+        for y in 298..307 {
+            for x in 401..409 {
+                poke(&mut d, x, y);
+            }
+        }
+        assert_ne!(a, d);
+        assert_eq!(fingerprint(&a, LW * 4), fingerprint(&d, LW * 4));
+    }
+
+    #[test]
+    fn the_local_pattern_is_invisible_to_the_real_fingerprint_at_every_tested_size() {
+        use crate::synthetic::fill_local_bgra;
+        for (w, h) in [(1920usize, 1080usize), (1280, 720), (640, 360)] {
+            let mut a = vec![0u8; w * h * 4];
+            let mut b = vec![0u8; w * h * 4];
+            assert!(fill_local_bgra(&mut a, w, h, 1000));
+            assert!(fill_local_bgra(&mut b, w, h, 1001));
+            assert_ne!(a, b, "{w}x{h}: different pictures");
+            assert_eq!(
+                fingerprint(&a, w * 4),
+                fingerprint(&b, w * 4),
+                "{w}x{h}: the sparse fingerprint must not see the local cells"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_changed_pixel_outside_the_sample_grid_after_a_taken_picture_is_a_new_picture() {
+        let pool = BufferPool::new(4, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let a = flat();
+        let mut b = flat();
+        poke(&mut b, 7, 5);
+        s.offer(a.clone(), Some(t0 + ms(5)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(a.clone()));
+        // the next delivery differs from the taken picture only in one pixel the fingerprint never reads
+        s.offer(b.clone(), Some(t0 + ms(40)), &pool, &mut sup);
+        assert_eq!(
+            s.merged, 0,
+            "a changed picture must not be discarded as a repeat"
         );
-        assert_eq!(s.close_slot(), Some(pic(2)));
-        s.rebalance(end2, &pool, &mut sup);
-        assert_eq!(s.close_slot(), None, "a picture of slot 3 is not slot 2's");
-        s.rebalance(t0 + Duration::from_millis(99), &pool, &mut sup);
-        assert_eq!(s.close_slot(), Some(pic(9)));
+        assert_eq!(s.stats.fingerprint_collisions, 1);
+        assert_eq!(s.close_slot(t0 + ms(66), &pool, &mut sup), Some(b.clone()));
+        // and a genuine repeat of it is still recognised (exact contents)
+        s.offer(b.clone(), Some(t0 + ms(70)), &pool, &mut sup);
+        assert_eq!(s.merged, 1);
+        assert_eq!(sup, 0);
+    }
+
+    #[test]
+    fn a_small_object_changing_between_waiting_pictures_keeps_both_pictures() {
+        let pool = BufferPool::new(4, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let a = flat();
+        let mut d = flat();
+        for y in 298..307 {
+            for x in 401..409 {
+                poke(&mut d, x, y);
+            }
+        }
+        assert_eq!(fingerprint(&a, LW * 4), fingerprint(&d, LW * 4));
+        s.offer(a.clone(), Some(t0 + ms(5)), &pool, &mut sup);
+        s.offer(d.clone(), Some(t0 + ms(8)), &pool, &mut sup); // the previous code replaced `a` with `d`: `a` was never recorded
+        assert_eq!(s.queue.len(), 2, "both pictures wait for their own slot");
+        assert_eq!(s.merged, 0);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(a));
+        assert_eq!(s.close_slot(t0 + ms(66), &pool, &mut sup), Some(d));
+        assert_eq!(sup, 0);
+    }
+
+    #[test]
+    fn a_counter_in_the_gaps_of_the_grid_is_recorded_picture_by_picture() {
+        use crate::synthetic::{fill_local_bgra, read_local_index};
+        let pool = BufferPool::new(6, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let mut seen = Vec::new();
+        let mut buf = vec![0u8; LW * LH * 4];
+        let mut first_fp = None;
+        for n in 0..12u32 {
+            assert!(fill_local_bgra(&mut buf, LW, LH, 1000 + n));
+            let fp = fingerprint(&buf, LW * 4);
+            assert_eq!(
+                *first_fp.get_or_insert(fp),
+                fp,
+                "all counter pictures share one fingerprint"
+            );
+            // every picture is delivered three times (the compositor refreshes faster than the counter changes), one slot per picture
+            for r in 0..3u64 {
+                s.offer(
+                    buf.clone(),
+                    Some(t0 + ms(33 * u64::from(n) + 2 + r * 3)),
+                    &pool,
+                    &mut sup,
+                );
+            }
+            let got = s
+                .close_slot(t0 + ms(33 * (u64::from(n) + 1)), &pool, &mut sup)
+                .expect("a picture for every slot");
+            seen.push(read_local_index(LH, |x, y| got[(y * LW + x) * 4]));
+        }
+        let want: Vec<_> = (0..12u32).map(|n| Some(1000 + n)).collect();
+        assert_eq!(
+            seen, want,
+            "every counter value reaches the recording, in order"
+        );
+        assert_eq!(sup, 0);
+        assert_eq!(
+            s.merged, 24,
+            "only the true repeats (2 of 3 deliveries) were merged"
+        );
+        assert!(s.stats.fingerprint_collisions >= 11);
+    }
+
+    #[test]
+    fn identical_deliveries_are_merged_and_cost_one_exact_comparison_each() {
+        let pool = BufferPool::new(4, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let a = flat();
+        s.offer(a.clone(), Some(t0 + ms(5)), &pool, &mut sup);
+        s.offer(a.clone(), Some(t0 + ms(9)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(a.clone()));
+        s.offer(a.clone(), Some(t0 + ms(40)), &pool, &mut sup);
+        assert_eq!(s.merged, 2);
+        assert_eq!(s.stats.exact_compares, 2);
+        assert_eq!(s.stats.fingerprint_collisions, 0);
+        assert_eq!(s.stats.retain_copies, 1);
+        assert!(s.queue.is_empty());
+    }
+
+    #[test]
+    fn the_exact_comparison_tells_every_kind_of_difference_apart() {
+        // an independent reference (byte by byte), so the test does not compare the implementation with itself
+        let reference =
+            |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y);
+        // lengths around word (8) and page (4096) boundaries and a whole 1080p BGRA picture; a difference of one bit at the first, a middle and the last
+        // byte; equal copies; a longer buffer with an equal prefix
+        for len in [
+            0usize,
+            1,
+            7,
+            8,
+            9,
+            4095,
+            4096,
+            4097,
+            8191,
+            8192,
+            8193,
+            12_345,
+            1920 * 1080 * 4,
+        ] {
+            let a: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            assert!(same_bytes(&a, &a.clone()), "len {len}");
+            for at in [0usize, len / 2, len.saturating_sub(1)] {
+                if len == 0 {
+                    continue;
+                }
+                let mut b = a.clone();
+                b[at] ^= 0x01;
+                assert!(!same_bytes(&a, &b), "len {len} diff at {at}");
+                assert_eq!(same_bytes(&a, &b), reference(&a, &b));
+            }
+            let mut longer = a.clone();
+            longer.push(0);
+            assert!(!same_bytes(&a, &longer), "len {len} vs +1");
+            assert!(!same_bytes(&longer, &a), "len +1 vs {len}");
+        }
+        // the statistics around it: an equal pair is not a collision, a different pair with an equal sparse fingerprint is one
+        let mut st = DedupStats::default();
+        let a = vec![0x40u8; 1920 * 1080 * 4];
+        let mut b = a.clone();
+        b[1920 * 4 * 7 + 100] = 0x41; // row 7 is not sampled by the sparse fingerprint
+        assert_eq!(fingerprint(&a, 1920 * 4), fingerprint(&b, 1920 * 4));
+        assert!(st.same(&a, &a.clone()));
+        assert!(!st.same(&a, &b));
+        assert_eq!((st.exact_compares, st.fingerprint_collisions), (2, 1));
+    }
+
+    #[test]
+    fn a_late_repeat_of_an_older_picture_while_a_newer_one_waits_is_kept_not_dropped() {
+        // slot takes picture a while b waits; a late repeat of `a` is not a repeat of the newest picture (b), so it is kept and waits behind b (a counted
+        // repeat of content, never a lost picture)
+        let pool = BufferPool::new(4, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let a = flat();
+        let mut b = flat();
+        poke(&mut b, 7, 5);
+        s.offer(a.clone(), Some(t0 + ms(5)), &pool, &mut sup);
+        s.offer(b.clone(), Some(t0 + ms(20)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(a.clone()));
+        s.offer(a.clone(), Some(t0 + ms(40)), &pool, &mut sup);
+        assert_eq!(
+            s.queue.len(),
+            2,
+            "the late repeat of the older picture is kept (not provably a repeat of the newest)"
+        );
+        assert_eq!(s.merged, 0);
+    }
+
+    #[test]
+    fn pictures_of_different_size_are_never_the_same_picture() {
+        let mut st = DedupStats::default();
+        assert!(!st.same(&[1u8; 64], &[1u8; 68]));
+        assert!(!st.same(&[], &[1u8]));
+        assert!(st.same(&[], &[]));
+        assert!(st.same(&[3u8; 16], &[3u8; 16]));
+        assert_eq!(st.fingerprint_collisions, 2);
+    }
+
+    #[test]
+    fn a_reused_pool_buffer_cannot_change_what_a_repeat_is_compared_with() {
+        let pool = BufferPool::new(4, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let a = flat();
+        s.offer(a.clone(), Some(t0 + ms(5)), &pool, &mut sup);
+        let taken = s.close_slot(t0 + ms(33), &pool, &mut sup).expect("picture");
+        // the encoder is done with the buffer, the pool hands it out again and the source overwrites it with something else
+        let mut reused = taken;
+        reused.fill(0xEE);
+        pool.put(reused);
+        // a repeat of the ORIGINAL picture is still a repeat; a picture equal to the overwritten buffer is a new one
+        s.offer(a.clone(), Some(t0 + ms(40)), &pool, &mut sup);
+        assert_eq!(s.merged, 1);
+        s.offer(vec![0xEE; LW * LH * 4], Some(t0 + ms(45)), &pool, &mut sup);
+        assert_eq!(s.merged, 1);
+        assert_eq!(s.queue.len(), 1);
+    }
+
+    #[test]
+    fn a_late_changed_picture_after_a_stall_is_still_recorded() {
+        // the slot stage is late (stall): the changed picture arrives only after several slots closed with nothing new; it must not be lost as a repeat
+        let pool = BufferPool::new(4, LW * LH * 4);
+        let t0 = Instant::now();
+        let mut sup = 0u64;
+        let mut s = slots_for_large();
+        let a = flat();
+        let mut b = flat();
+        poke(&mut b, 3, 9);
+        s.offer(a.clone(), Some(t0 + ms(5)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), Some(a));
+        for k in 2..6u64 {
+            assert_eq!(s.close_slot(t0 + ms(33 * k), &pool, &mut sup), None);
+        }
+        s.offer(b.clone(), Some(t0 + ms(33 * 5 + 4)), &pool, &mut sup);
+        assert_eq!(s.close_slot(t0 + ms(33 * 6), &pool, &mut sup), Some(b));
+        assert_eq!(s.merged, 0);
+    }
+
+    #[test]
+    fn an_unstamped_picture_belongs_to_the_open_slot() {
+        let pool = BufferPool::new(4, 4);
+        let mut sup = 0u64;
+        let mut s = Slots::default();
+        let end = Instant::now() + ms(33);
+        s.offer(pic(3), None, &pool, &mut sup);
+        assert_eq!(s.close_slot(end, &pool, &mut sup), Some(pic(3)));
+        assert_eq!(s.close_slot(end, &pool, &mut sup), None);
+    }
+
+    #[test]
+    fn the_fingerprint_tells_a_new_picture_from_a_repeat() {
+        // too small for sampling: hashed completely
+        assert_eq!(fingerprint(&pic(1), 0), fingerprint(&pic(1), 0));
+        assert_ne!(fingerprint(&pic(1), 0), fingerprint(&pic(2), 0));
+        // a real-sized picture: 640x64, rows of 2560 bytes
+        let (w, h) = (640usize, 64usize);
+        let mut a = vec![7u8; w * h * 4];
+        let b = a.clone();
+        assert_eq!(fingerprint(&a, w * 4), fingerprint(&b, w * 4));
+        a[0] = 8; // first row, first word: always sampled
+        assert_ne!(fingerprint(&a, w * 4), fingerprint(&b, w * 4));
+        // a different size is a different picture even when the sampled words agree
+        assert_ne!(
+            fingerprint(&vec![7u8; w * 4 * 70], w * 4),
+            fingerprint(&vec![7u8; w * 4 * 80], w * 4)
+        );
+    }
+
+    #[test]
+    fn the_grid_offset_keeps_the_open_slot_around_now_for_any_phase() {
+        let dt = 16_666_667i128;
+        // exact boundaries: elapsed exactly on a boundary opens the next slot (off == elapsed)
+        assert_eq!(grid_offset_ns(0, 0, dt), 0);
+        assert_eq!(grid_offset_ns(dt, 0, dt), dt);
+        assert_eq!(grid_offset_ns(dt - 1, 0, dt), 0);
+        // theta later than now: the grid starts BEFORE the first arrival (negative offset), the open slot still contains now
+        assert_eq!(grid_offset_ns(5_000_000, 12_000_000, dt), 12_000_000 - dt);
+        assert!(grid_offset_ns(5_000_000, 12_000_000, dt) < 0);
+        // theta earlier than now, now several slots later (a slow encoder start)
+        let off = grid_offset_ns(400_000_000, 3_000_000, dt);
+        assert!(off <= 400_000_000 && 400_000_000 < off + dt);
+        assert_eq!((off - 3_000_000).rem_euclid(dt), 0);
+        // extreme values do not overflow and keep the invariants
+        for (e, th) in [
+            (0i128, dt - 1),
+            (1, 0),
+            (i128::from(u64::MAX), 7),
+            (500_000_000, dt - 1),
+            (123_456_789_012, 8_333_333),
+        ] {
+            let off = grid_offset_ns(e, th, dt);
+            assert!(off <= e && e < off + dt, "e {e} th {th} off {off}");
+            assert_eq!((off - th).rem_euclid(dt), 0);
+        }
+    }
+
+    #[test]
+    fn the_phase_from_arrivals_becomes_a_grid_that_keeps_every_arrival_inside_its_own_slot() {
+        // arrivals every 16.67 ms with the compositor duplicate 7 ms later; the same arithmetic as the producer (phase -> theta -> grid)
+        let dt = 16_666_667u64;
+        let first = 0u64;
+        let phases: Vec<u64> = [0u64, 7_000_000, 16_666_667, 23_666_667, 33_333_334]
+            .iter()
+            .map(|a| (a - first) % dt)
+            .collect();
+        let theta = i128::from(boundary_phase_ns(&phases, dt));
+        // now = just after the 5th arrival
+        let off = grid_offset_ns(34_000_000, theta, i128::from(dt));
+        // each new picture (0, 16.67, 33.33 ms) must fall into its own slot and its duplicate into the SAME slot
+        let slot = |t: i128| (t - off).div_euclid(i128::from(dt));
+        assert_eq!(slot(0), slot(7_000_000));
+        assert_eq!(slot(16_666_667), slot(23_666_667));
+        assert_ne!(slot(0), slot(16_666_667));
+        assert_ne!(slot(16_666_667), slot(33_333_334));
+    }
+
+    #[test]
+    fn consecutive_picture_numbers_never_share_a_fingerprint() {
+        use crate::synthetic::fill_bgra;
+        let (w, h) = (640usize, 360usize);
+        let mut seen = std::collections::HashSet::new();
+        let mut buf = vec![0u8; w * h * 4];
+        for n in 0..3000u32 {
+            fill_bgra(&mut buf, w, h, n);
+            assert!(
+                seen.insert(fingerprint(&buf, w * 4)),
+                "picture {n} looks like an earlier one to the fingerprint"
+            );
+        }
     }
 
     #[test]
@@ -1601,15 +2463,456 @@ mod tests {
         let b = boundary_phase_ns(&[0, 8_000_000, 16_000_000, 24_000_000], dt);
         assert!(![0, 8_000_000, 16_000_000, 24_000_000].contains(&b));
     }
+
+    // ---- Task 028, L-225: deterministic replay of the slot stage on a virtual clock ----------------------------------------------------------------
+    //
+    // The integration test `a_stamped_source_at_the_output_rate_...` runs the real producer thread against a scripted, stamped source; its result also
+    // depends on when that thread gets the CPU. Here the SAME delivery schedule is driven through the production slot stage (`Slots`, `WarmUp`,
+    // `boundary_phase_ns`, `grid_offset_ns`, `fingerprint`, the exact comparison) by the reading pattern of `live_producer` on a virtual clock: no thread,
+    // no sleep, the same result on every run. Stalls of the recorder's thread are injected explicitly.
+
+    /// The pictures of one replay, built once (the slot stage only compares and fingerprints them): the numbered pattern of the integration test at the
+    /// smallest size that keeps the SPARSE fingerprint path (>= 512 bytes per row, >= 64 rows), or the local pattern (every picture has the same
+    /// fingerprint) at the smallest size that supports it.
+    struct Pics {
+        w: usize,
+        h: usize,
+        local: bool,
+        v: Vec<Vec<u8>>,
+    }
+
+    impl Pics {
+        fn new(count: u32, local: bool) -> Pics {
+            let (w, h) = if local {
+                (crate::synthetic::MIN_WIDTH, 256)
+            } else {
+                (crate::synthetic::MIN_WIDTH, crate::synthetic::MIN_HEIGHT)
+            };
+            let v = (0..count)
+                .map(|n| {
+                    let mut b = vec![0u8; w * h * 4];
+                    if local {
+                        assert!(crate::synthetic::fill_local_bgra(&mut b, w, h, n));
+                    } else {
+                        crate::synthetic::fill_bgra(&mut b, w, h, n);
+                    }
+                    b
+                })
+                .collect();
+            Pics { w, h, local, v }
+        }
+        fn id(&self, d: &[u8]) -> u32 {
+            let id = if self.local {
+                crate::synthetic::read_local_index(self.h, |x, y| d[(y * self.w + x) * 4])
+            } else {
+                u32::try_from(trace::picture_id(d, self.w)).ok()
+            };
+            id.unwrap_or_else(|| panic!("a picture without a readable number"))
+        }
+    }
+
+    /// The schedule of the integration test's `StampedFeed` (the same arithmetic): picture n at `first + n * period + lag(n)`, never before the previous
+    /// picture's last delivery (+0.5 ms), each delivered again after every gap of `dups`. (microseconds after `begin`, picture number), sorted by time.
+    fn stamped_schedule(
+        hz: f64,
+        pictures: u32,
+        first_at_us: u64,
+        lags_us: &[u64],
+        dups_us: &[u64],
+    ) -> Vec<(u64, u32)> {
+        let period_us = (1_000_000.0 / hz) as u64;
+        let mut d = Vec::new();
+        let mut last_end = 0u64;
+        for n in 0..pictures {
+            let nominal =
+                first_at_us + u64::from(n) * period_us + lags_us[n as usize % lags_us.len()];
+            let at = nominal.max(last_end + 500);
+            d.push((at, n));
+            last_end = at;
+            for g in dups_us {
+                d.push((at + g, n));
+                last_end = last_end.max(at + g);
+            }
+        }
+        d.sort_by_key(|x| x.0);
+        d
+    }
+
+    /// The jitter of the integration test: a wandering lag of 0..22 ms (two thirds of a 30 fps slot), at most 6 ms between neighbours.
+    const L225_LAGS: [u64; 14] = [
+        0, 6_000, 12_000, 18_000, 22_000, 16_000, 10_000, 4_000, 9_000, 15_000, 20_000, 13_000,
+        7_000, 2_000,
+    ];
+
+    fn l225_schedule() -> Vec<(u64, u32)> {
+        stamped_schedule(30.0, 160, 30_000, &L225_LAGS, &[7_000, 14_000])
+    }
+
+    #[derive(Debug, Default)]
+    struct Replay {
+        /// the picture number of every output slot (slot 0 first); a slot without a picture repeats the previous number
+        file: Vec<u32>,
+        repeats: u64,
+        offered: u64,
+        superseded: u64,
+        merged: u64,
+        warmup: u64,
+        carried: u64,
+        pending: u64,
+        /// deliveries the recorder read
+        read: u64,
+    }
+
+    impl Replay {
+        /// every delivery the recorder read is in exactly one place (the identity of the report)
+        fn accounted(&self) -> bool {
+            self.read == self.offered + self.superseded + self.merged + self.warmup + self.pending
+        }
+        /// pictures that are not in the file between the first picture of slot 1 and the last one (the gaps of the sequence)
+        fn missing(&self) -> u64 {
+            self.file
+                .windows(2)
+                .skip(1)
+                .map(|w| u64::from(w[1].saturating_sub(w[0]).saturating_sub(1)))
+                .sum()
+        }
+    }
+
+    /// The reading pattern of `live_producer` on a virtual clock (nanoseconds after `begin`):
+    ///  * slot 0 is the first delivery; nothing is read until the encoder is ready (`ready_us`);
+    ///  * the warm-up drain: everything delivered before readiness is warm-up; it ends at the first delivery after readiness (bounded: 250 ms);
+    ///  * the phase alignment: from that delivery on, up to `ALIGN_PICTURES` different pictures (identical consecutive deliveries are merged), at most
+    ///    300 ms after the first; then `t0` from `boundary_phase_ns` / `grid_offset_ns`; aligned pictures produced before `t0` are warm-up;
+    ///  * slot k: deliveries are read when they arrive until the boundary, then up to 16 already delivered ones, the warm-up carry for slot 1 (L-223),
+    ///    then `close_slot`.
+    ///
+    /// `stalls` = (start, length) in microseconds after `begin`, sorted, not overlapping: the recorder's thread does not run; it then continues where it
+    /// was (overdue boundaries close at once, each after reading at most 16 deliveries). Stamps are the delivery moments, as in the window capture.
+    ///
+    /// Model limits (review, Task 028): reading costs no time (in a debug build the real drain of a long start-up backlog takes time, which can move `t0`
+    /// by whole slots); stalls are modelled only at readiness and in the slot loop; a source silent for 250 ms after readiness skips the alignment here
+    /// (production keeps looking for up to 500 ms); a delivery stamped after the 300 ms alignment age is never read by the alignment here. The tested
+    /// schedules (a delivery at least every 33 ms, alignment done by its eight pictures in < 270 ms) never reach these cases.
+    fn replay_live(
+        pics: &Pics,
+        deliveries: &[(u64, u32)],
+        ready_us: u64,
+        total: u64,
+        stalls: &[(u64, u64)],
+    ) -> Replay {
+        let base = Instant::now();
+        let st = |ns: u64| base + Duration::from_nanos(ns);
+        let us = |u: u64| u * 1000;
+        let wake = |mut t: u64| {
+            for &(s, len) in stalls {
+                if t >= us(s) && t < us(s + len) {
+                    t = us(s + len);
+                }
+            }
+            t
+        };
+        let (rw, frame) = (pics.w, pics.w * pics.h * 4);
+        let pool = BufferPool::new(16, frame);
+        let dt = 33_333_333u64; // Fps 30/1
+        let picture = |n: u32| -> Vec<u8> { pics.v[n as usize].clone() };
+        let mut out = Replay::default();
+        let mut slots = Slots {
+            width: rw,
+            ..Slots::default()
+        };
+        let mut warm = WarmUp::default();
+        let mut dedup = DedupStats::default();
+        let mut i = 0usize;
+        // slot 0
+        let (t_first, n0) = deliveries[0];
+        let slot0 = picture(n0);
+        let slot0_fp = fingerprint(&slot0, rw * 4);
+        out.file.push(n0);
+        out.offered += 1;
+        out.read += 1;
+        i += 1;
+        // the encoder becomes ready; the warm-up drain
+        let mut now = wake(us(ready_us.max(t_first)));
+        let drain_from = now;
+        let mut carry: Option<(u64, u32)> = None;
+        while i < deliveries.len() {
+            let (t, n) = deliveries[i];
+            if us(t) < drain_from {
+                warm.discard(picture(n), Some(st(us(t))), &pool);
+            } else if us(t) < drain_from + us(250_000) {
+                carry = Some((t, n));
+                now = us(t);
+            } else {
+                break;
+            }
+            out.read += 1;
+            i += 1;
+            if carry.is_some() {
+                break;
+            }
+        }
+        // the phase alignment
+        let mut aligned: Vec<(Vec<u8>, u64, u64)> = Vec::new(); // (data, stamp ns, fingerprint)
+        if let Some((t, n)) = carry {
+            let d = picture(n);
+            let fp = fingerprint(&d, rw * 4);
+            aligned.push((d, us(t), fp));
+        }
+        let mut align_merged = 0u64;
+        if let Some(first_at) = aligned.first().map(|a| a.1) {
+            while aligned.len() < ALIGN_PICTURES && i < deliveries.len() {
+                let (t, n) = deliveries[i];
+                // the loop looks at the age of the first arrival at least every 5 ms: past 300 ms it stops before reading a later delivery
+                if us(t) > first_at + us(300_000) {
+                    now = now.max(first_at + us(300_001));
+                    break;
+                }
+                now = us(t);
+                let d = picture(n);
+                let fp = fingerprint(&d, rw * 4);
+                out.read += 1;
+                i += 1;
+                if let Some(last) = aligned.last_mut()
+                    && last.2 == fp
+                    && dedup.same(&last.0, &d)
+                {
+                    last.0 = d;
+                    align_merged += 1;
+                } else {
+                    aligned.push((d, us(t), fp));
+                }
+            }
+        }
+        let mut t0 = now;
+        if let Some(first_at) = aligned.first().map(|a| a.1) {
+            let phases: Vec<u64> = aligned.iter().map(|a| (a.1 - first_at) % dt).collect();
+            let theta = i128::from(boundary_phase_ns(&phases, dt));
+            let off = grid_offset_ns(i128::from(now - first_at), theta, i128::from(dt));
+            t0 = u64::try_from(i128::from(first_at) + off).unwrap_or(0);
+            for (d, at, _) in aligned {
+                if at < t0 {
+                    warm.discard(d, Some(st(at)), &pool);
+                } else {
+                    slots.offer(d, Some(st(at)), &pool, &mut out.superseded);
+                }
+            }
+        }
+        // the slots
+        for k in 1..total {
+            let deadline = t0 + k * dt;
+            slots.slot = k;
+            loop {
+                if now >= deadline {
+                    break;
+                }
+                let next = deliveries.get(i).map(|x| us(x.0));
+                match next {
+                    Some(t) if t < deadline => {
+                        let woke = wake(now.max(t));
+                        if woke >= deadline {
+                            now = woke;
+                            break;
+                        }
+                        now = woke;
+                        let (ta, n) = deliveries[i];
+                        slots.offer(picture(n), Some(st(us(ta))), &pool, &mut out.superseded);
+                        out.read += 1;
+                        i += 1;
+                    }
+                    _ => {
+                        now = wake(deadline);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..16 {
+                match deliveries.get(i) {
+                    Some(&(ta, n)) if us(ta) <= now => {
+                        slots.offer(picture(n), Some(st(us(ta))), &pool, &mut out.superseded);
+                        out.read += 1;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if k == 1
+                && let Some(w) = warm.take()
+            {
+                let fp = fingerprint(&w, rw * 4);
+                if slots.ready_before(st(deadline)) == 0
+                    && (fp != slot0_fp || !dedup.same(&slot0, &w))
+                {
+                    slots.queue.push_front(Pending {
+                        data: w,
+                        at: None,
+                        fp,
+                    });
+                    out.carried = 1;
+                } else {
+                    warm.give_back(w, &pool);
+                }
+            }
+            match slots.close_slot(st(deadline), &pool, &mut out.superseded) {
+                Some(d) => {
+                    out.file.push(pics.id(&d));
+                    out.offered += 1;
+                }
+                None => {
+                    let last = out.file.last().copied().unwrap_or(n0);
+                    out.file.push(last);
+                    out.repeats += 1;
+                }
+            }
+        }
+        warm.release(&pool);
+        out.warmup = warm.discarded;
+        out.merged = slots.merged + align_merged;
+        out.pending = slots.queue.len() as u64;
+        out
+    }
+
+    /// The exactness that the real-time integration test can only bound: without a stall of the recorder's thread, the jittered, repeated schedule is
+    /// recorded picture by picture - nothing thinned, nothing repeated, every picture once and in order, every delivery accounted for - for ANY encoder
+    /// start-up (the moment of readiness moves the phase alignment over the whole jitter cycle).
     #[test]
-    fn an_unstamped_picture_belongs_to_the_open_slot() {
+    fn a_jittered_and_repeated_schedule_at_the_output_rate_is_recorded_exactly_for_any_encoder_start()
+     {
+        let d = l225_schedule();
+        let pics = Pics::new(160, false);
+        let mut starts: Vec<u64> = (60_000..=1_500_000).step_by(37_000).collect();
+        starts.extend([31_000, 45_000, 1_234_567]);
+        for ready in starts {
+            let r = replay_live(&pics, &d, ready, 90, &[]);
+            assert_eq!(r.file.len(), 90, "ready {ready}: {r:?}");
+            assert_eq!(
+                r.superseded, 0,
+                "ready {ready}: nothing may be thinned: {r:?}"
+            );
+            assert_eq!(
+                r.repeats, 0,
+                "ready {ready}: nothing may be repeated: {r:?}"
+            );
+            assert_eq!(r.file[0], 0);
+            assert!(
+                r.file.windows(2).skip(1).all(|w| w[1] == w[0] + 1),
+                "ready {ready}: every picture once, in order: {:?}",
+                r.file
+            );
+            assert!(r.accounted(), "ready {ready}: {r:?}");
+            assert!(r.merged > 0, "the repeated deliveries were merged: {r:?}");
+        }
+    }
+
+    /// The same with pictures that differ ONLY between the rows of the sparse fingerprint (every picture has the same fingerprint: a fingerprint
+    /// collision at every delivery): the exact comparison keeps every picture, merges only the true repeats.
+    #[test]
+    fn a_schedule_whose_pictures_all_collide_in_the_fingerprint_is_recorded_exactly() {
+        let d = l225_schedule();
+        let pics = Pics::new(160, true);
+        for ready in [90_000u64, 410_000, 777_000] {
+            let r = replay_live(&pics, &d, ready, 90, &[]);
+            assert_eq!(r.superseded, 0, "ready {ready}: {r:?}");
+            assert_eq!(r.repeats, 0, "ready {ready}: {r:?}");
+            assert!(
+                r.file.windows(2).skip(1).all(|w| w[1] == w[0] + 1),
+                "ready {ready}: {:?}",
+                r.file
+            );
+            assert!(r.accounted(), "{r:?}");
+            // two repeated deliveries per picture, and every read delivery of a recorded picture after slot 0 beyond its first one was merged
+            assert!(r.merged >= 2 * 80, "{r:?}");
+        }
+    }
+
+    /// Larger jitter: a lag that jumps by up to 30 ms between neighbours (nearly a whole slot) - pictures fall into a neighbour's slot and are carried at
+    /// most one slot late; still nothing is thinned or lost.
+    #[test]
+    fn a_lag_jumping_almost_a_whole_slot_carries_pictures_but_loses_none() {
+        let d = stamped_schedule(30.0, 160, 30_000, &[0, 30_000, 0, 30_000, 15_000], &[7_000]);
+        let pics = Pics::new(160, false);
+        for ready in [120_000u64, 333_000, 900_000] {
+            let r = replay_live(&pics, &d, ready, 90, &[]);
+            assert_eq!(r.superseded, 0, "ready {ready}: {r:?}");
+            assert_eq!(r.missing(), 0, "ready {ready}: {:?}", r.file);
+            assert!(r.file.windows(2).all(|w| w[1] >= w[0]), "{:?}", r.file);
+            assert!(r.accounted(), "{r:?}");
+            assert!(r.pending <= MAX_PENDING as u64, "{r:?}");
+        }
+    }
+
+    /// A picture stamped exactly ON a slot boundary belongs to the next slot (a stamp equal to the deadline is not "before" it).
+    #[test]
+    fn a_picture_stamped_exactly_on_a_boundary_belongs_to_the_next_slot() {
         let pool = BufferPool::new(4, 4);
+        let t0 = Instant::now();
         let mut sup = 0u64;
         let mut s = Slots::default();
-        let end = Instant::now() + Duration::from_millis(33);
-        s.rebalance(end, &pool, &mut sup);
-        s.offer(pic(3), None, end, &pool, &mut sup);
-        assert_eq!(s.close_slot(), Some(pic(3)));
-        assert_eq!(s.close_slot(), None);
+        s.offer(pic(1), Some(t0 + ms(33)), &pool, &mut sup);
+        assert_eq!(s.ready_before(t0 + ms(33)), 0);
+        assert_eq!(s.close_slot(t0 + ms(33), &pool, &mut sup), None);
+        assert_eq!(s.close_slot(t0 + ms(66), &pool, &mut sup), Some(pic(1)));
+        assert_eq!(sup, 0);
+    }
+
+    /// The thinning of a stalled recorder thread (L-225): when the thread does not run for g microseconds it catches up and more pictures wait than the
+    /// queue keeps - the DESIGNED, counted answer. For every stall length and phase: the thinned pictures are exactly the pictures missing from the file,
+    /// none is silent, order is kept, every delivery is accounted for, each thinned picture leaves at most one repeated slot, and the thinning is bounded by
+    /// ceil(g / slot).
+    #[test]
+    fn a_stall_of_the_recorder_thread_is_thinned_in_order_counted_and_bounded_by_its_length() {
+        let d = l225_schedule();
+        let pics = Pics::new(160, false);
+        let slot_us = 33_334u64;
+        let mut seen_thinning = false;
+        for len_ms in (0..=600u64).step_by(20) {
+            for phase in (0..33_000u64).step_by(6_600) {
+                let start = 1_000_000 + phase;
+                let stalls = [(start, len_ms * 1000)];
+                let r = replay_live(&pics, &d, 150_000, 90, &stalls);
+                let ctx = format!("stall {len_ms} ms at {start} us");
+                assert!(r.accounted(), "{ctx}: {r:?}");
+                assert_eq!(
+                    r.missing(),
+                    r.superseded,
+                    "{ctx}: every missing picture is a counted one: {:?} {r:?}",
+                    r.file
+                );
+                assert!(
+                    r.file.windows(2).all(|w| w[1] >= w[0]),
+                    "{ctx}: {:?}",
+                    r.file
+                );
+                assert!(r.repeats <= r.superseded, "{ctx}: {r:?}");
+                assert!(
+                    r.superseded <= (len_ms * 1000).div_ceil(slot_us),
+                    "{ctx}: thinning beyond the stall bound: {r:?}"
+                );
+                if len_ms == 0 {
+                    assert_eq!((r.superseded, r.repeats), (0, 0), "{ctx}: {r:?}");
+                }
+                seen_thinning |= r.superseded > 0;
+            }
+        }
+        assert!(
+            seen_thinning,
+            "a long stall must thin (otherwise this test proves nothing)"
+        );
+    }
+
+    /// The failing run of the final Strict (2026-12-10): `frames_superseded` 7 with `frames_duplicated` 7 and `frames_skipped` 7 - reproduced exactly by
+    /// one stall of the recorder's thread of 0.31-0.33 s, and by no schedule without a stall (see the test above): the pattern of a starved
+    /// thread, not of a defect of the slot stage.
+    #[test]
+    fn the_failing_strict_report_is_the_pattern_of_one_stall_of_the_recorder_thread() {
+        let d = l225_schedule();
+        let pics = Pics::new(160, false);
+        // one stall at 1.5 s: up to 0.30 s it stays within the old limit of the integration test (6), from about 0.31 s it gives exactly the failing report
+        let r = replay_live(&pics, &d, 150_000, 90, &[(1_500_000, 300_000)]);
+        assert_eq!((r.superseded, r.repeats, r.missing()), (6, 6, 6), "{r:?}");
+        let r = replay_live(&pics, &d, 150_000, 90, &[(1_500_000, 320_000)]);
+        assert_eq!((r.superseded, r.repeats), (7, 7), "{r:?}");
+        assert_eq!(r.missing(), 7, "{:?}", r.file);
+        assert!(r.accounted(), "{r:?}");
+        assert_eq!(r.file.len(), 90);
     }
 }

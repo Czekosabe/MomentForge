@@ -143,3 +143,35 @@ fn the_recorder_has_no_audio_capture_and_never_records_its_own_process() {
     assert!(id.contains("never records its own process"));
     assert!(id.contains("MIN_NONCE_LEN"));
 }
+
+/// Task 028 (L-212): the FULL identity control (process id, creation time, window handle, nonce, window class, title) precedes every route to a picture: it runs
+/// before the capture item exists, again right after the item was created, and only then are the frame pool, the callback and the capture itself created.
+#[test]
+fn the_full_identity_control_precedes_every_route_to_a_picture() {
+    let wgc = src("wgc.rs");
+    let open = wgc.find("pub fn open(").expect("open");
+    let at = |needle: &str| {
+        wgc[open..]
+            .find(needle)
+            .map(|i| i + open)
+            .unwrap_or_else(|| panic!("`{needle}` not found in open()/start"))
+    };
+    let verify = at("identity::verify_target(spec)");
+    let item = at("CreateForWindow(");
+    let recheck = at("identity::recheck(binding, &spec.nonce)");
+    let pool = at("CreateFreeThreaded(");
+    let callback = at(".FrameArrived(&handler)");
+    let start = at(".StartCapture()");
+    assert!(
+        verify < item && item < recheck && recheck < pool && pool < callback && callback < start,
+        "order must be: verify_target, CreateForWindow, recheck, frame pool, callback, StartCapture"
+    );
+    // the control itself covers class and title, not only the process
+    let id = src("identity.rs");
+    let vt = id.find("pub fn verify_target").expect("verify_target");
+    let body = &id[vt..];
+    assert!(
+        body.contains("class") && body.contains("title") && body.contains("nonce"),
+        "verify_target must check class, title and nonce"
+    );
+}

@@ -73,6 +73,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             stop.store(true, Ordering::Relaxed); // STOP or end of input: an orderly stop either way
         });
     }
+    // `--trace <file>`: a bounded per-picture trace of the pipeline (a measurement aid, off by default)
+    let trace_path = arg_value(args, "--trace").map(PathBuf::from);
+    if trace_path.is_some() {
+        capture_win::clock::enable_trace();
+    }
+    // the probe of the encoder helper and of this process (only with the trace; Task 028 round 2)
+    let probe_stop = Arc::new(AtomicBool::new(false));
+    let probe = capture_win::probe::spawn(Arc::clone(&probe_stop));
     let feed = match WgcFeed::open(&spec, Arc::clone(&stop)) {
         Ok(f) => f,
         Err(e) => {
@@ -105,7 +113,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         hold_writer_until_source_done: false,
     };
     println!("STARTED pid={} size={w}x{h}", std::process::id());
-    let r = run_live(&cfg, Box::new(feed)).map_err(|e| e.to_string())?;
+    let r = run_live(&cfg, Box::new(feed)).map_err(|e| e.to_string());
+    probe_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = probe {
+        let _ = h.join();
+    }
+    // the per-picture trace (test sources only, Task 028) is written once, after the recording ended - also when it ended with an error
+    if let Some(p) = &trace_path
+        && let Err(e) = recording_core::trace::write_csv(p)
+    {
+        eprintln!("the trace could not be written: {e}");
+    }
+    let r = r?;
     println!("ENDED {}", report_json(&r));
     let ok = r.complete() && r.stop_reason == Some(StopReason::UserRequest);
     Ok(ExitCode::from(u8::from(!ok)))

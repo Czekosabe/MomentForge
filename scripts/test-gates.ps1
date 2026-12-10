@@ -373,6 +373,44 @@ $q18 = {
 Test-Case 'N51' 'Q-18 positive control: manifest matches the files' 'Q-18' 'PASS' 0 { param($c) & $q18 $c $false } @('-Mode', 'measure', '-Only', 'Q-18', '-ManifestPath', 'm.json')
 Test-Case 'N52' 'Q-18: a source changed after the manifest was written' 'Q-18' 'FAIL' 1 { param($c) & $q18 $c $true } @('-Mode', 'measure', '-Only', 'Q-18', '-ManifestPath', 'm.json')
 
+# ---------- Task 028: HEAD handling of manifest Verify (-AllowAncestorHead; the exact check stays the default) ----------
+function Test-ManifestHead([string]$id, [string]$desc, [int]$expectExit, [string]$scenario, [bool]$allow) {
+    $dir = New-ManifestFixture $id
+    try {
+        $g = { param([string[]]$a) & git -C $dir -c user.name=gate-test -c user.email=gate-test@invalid -c commit.gpgsign=false -c core.autocrlf=false @a 2>&1 | Out-Null }
+        & $g @('init', '-q'); & $g @('add', '-A'); & $g @('commit', '-q', '-m', 'one')
+        $c = Invoke-Manifest 'Create' $dir
+        if ($c.Code -ne 0) { $r = @{ Code = -9; Out = "precondition failed: Create returned $($c.Code): $($c.Out)" } }
+        else {
+            switch ($scenario) {
+                'descendant-same-content' { & $g @('commit', '-q', '--allow-empty', '-m', 'two') }
+                'descendant-changed-source' { Add-Content -LiteralPath (Join-Path $dir 'poc/a/src/lib.rs') -Value '// edit'; & $g @('add', '-A'); & $g @('commit', '-q', '-m', 'two') }
+                'sibling-branch' { & $g @('checkout', '-q', '--orphan', 'unrelated'); & $g @('add', '-A'); & $g @('commit', '-q', '-m', 'unrelated history, same content') }
+                'unknown-head' {
+                    $p = Join-Path $dir 'm.json'; $m = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+                    $m.git.head = '0123456789abcdef0123456789abcdef01234567'
+                    $m | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $p -Encoding utf8
+                }
+            }
+            $va = @('-NoProfile', '-File', $mf, '-Action', 'Verify', '-Path', (Join-Path $dir 'm.json'), '-Root', $dir, '-NoEnvironment')
+            if ($allow) { $va += '-AllowAncestorHead' }
+            $o = & pwsh @va 2>&1 | Out-String
+            $r = @{ Code = $LASTEXITCODE; Out = $o }
+        }
+        $ok = $r.Code -eq $expectExit
+        $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-manifest'; expected = "exit $expectExit"; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+        Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $r.Code, $expectExit)
+        if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 8 | Out-String) }
+    } finally { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    Test-ManifestHead 'N83' 'manifest HEAD: a later commit with identical content FAILS in the default (exact) mode' 1 'descendant-same-content' $false
+    Test-ManifestHead 'N84' 'manifest HEAD positive control: a descendant HEAD with identical content passes with -AllowAncestorHead' 0 'descendant-same-content' $true
+    Test-ManifestHead 'N85' 'manifest HEAD: a descendant HEAD with a CHANGED source fails even with -AllowAncestorHead' 1 'descendant-changed-source' $true
+    Test-ManifestHead 'N86' 'manifest HEAD: a HEAD of an unrelated history (not a descendant) fails even with -AllowAncestorHead' 1 'sibling-branch' $true
+    Test-ManifestHead 'N87' 'manifest HEAD: a recorded HEAD that is not a commit of this repository fails even with -AllowAncestorHead' 1 'unknown-head' $true
+}
+
 # ---------- Task 007: extension manifest (P01-D) and static script checks ----------
 function Test-Script([string]$id, [string]$what, [string]$checkLabel, [int]$expectExit, [scriptblock]$body) {
     try { $o = & $body 2>&1 | Out-String; $c = $LASTEXITCODE } catch { $o = "EXCEPTION $($_.Exception.Message)"; $c = -1 }

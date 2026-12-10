@@ -12,7 +12,7 @@
 
 use capture_win::arg_value;
 use proc_job::{Job, ProcessIdentity, spawn_in_job};
-use recording_core::verify::video_facts;
+use recording_core::verify::{video_facts, video_facts_local};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
@@ -61,8 +61,16 @@ struct FixtureSpec<'a> {
     seconds: u64,
     script: &'a str,
     decoy: bool,
+    /// the picture number only in cells the sparse fingerprint cannot see (`--pattern local`, L-220)
+    local: bool,
     nonce: String,
     class: Option<&'a str>,
+    /// `gdi` (default) or `d3d`
+    render: &'a str,
+    /// the window's own log of when each picture was painted/presented (Task 028)
+    trace: Option<PathBuf>,
+    /// position of the window (default 0,0): a window that does not cover its monitor is composed by the compositor instead of being scanned out directly
+    pos: (i32, i32),
 }
 
 fn exe_dir() -> PathBuf {
@@ -91,8 +99,20 @@ fn spawn_fixture(s: &FixtureSpec) -> Result<Fixture, String> {
     if s.decoy {
         cmd.args(["--pattern", "decoy"]);
     }
+    if s.local {
+        cmd.env("MF_FIXTURE_PATTERN", "local");
+    }
     if let Some(c) = s.class {
         cmd.args(["--class", c]);
+    }
+    if s.render != "gdi" {
+        cmd.args(["--render", s.render]);
+    }
+    if s.pos != (0, 0) {
+        cmd.args(["--x", &s.pos.0.to_string(), "--y", &s.pos.1.to_string()]);
+    }
+    if let Some(t) = &s.trace {
+        cmd.arg("--trace").arg(t);
     }
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -232,13 +252,31 @@ fn json_str(s: &str) -> String {
 }
 
 /// Reads the finished (or recovered) file back and describes it, independently of the recorder's counters.
-fn analyse(a: &Args, file: &Path, fps: u32, window_last_index: Option<i64>) -> String {
+fn analyse(
+    a: &Args,
+    file: &Path,
+    fps: u32,
+    window_last_index: Option<i64>,
+) -> (String, Vec<Option<u32>>) {
     let (Ok(ffmpeg), Ok(ffprobe)) = (a.req("--ffmpeg"), a.req("--ffprobe")) else {
-        return "{\"error\":\"--ffmpeg and --ffprobe are required\"}".into();
+        return (
+            "{\"error\":\"--ffmpeg and --ffprobe are required\"}".into(),
+            vec![],
+        );
     };
-    let facts = match video_facts(Path::new(&ffmpeg), Path::new(&ffprobe), file) {
+    let reader = if a.get("--pattern").as_deref() == Some("local") {
+        video_facts_local
+    } else {
+        video_facts
+    };
+    let facts = match reader(Path::new(&ffmpeg), Path::new(&ffprobe), file) {
         Ok(f) => f,
-        Err(e) => return format!("{{\"error\":{}}}", json_str(&e.to_string())),
+        Err(e) => {
+            return (
+                format!("{{\"error\":{}}}", json_str(&e.to_string())),
+                vec![],
+            );
+        }
     };
     let frames = facts.indices.len();
     let unreadable = facts.indices.iter().filter(|i| i.is_none()).count();
@@ -259,6 +297,19 @@ fn analyse(a: &Args, file: &Path, fps: u32, window_last_index: Option<i64>) -> S
     }
     // slot 0 is the picture taken while the encoder opened; the span of the rest is what the recording really covered
     let after0: Vec<u32> = ids.iter().skip(1).copied().collect();
+    // longest runs after slot 0 (read from the decoded file only): output frames repeating the previous picture, and consecutive picture numbers skipped
+    let (mut longest_repeat_run, mut longest_missing_run, mut run_len) = (0u64, 0u64, 0u64);
+    for w in after0.windows(2) {
+        if w[1] == w[0] {
+            run_len += 1;
+            longest_repeat_run = longest_repeat_run.max(run_len);
+        } else {
+            run_len = 0;
+            if w[1] > w[0] {
+                longest_missing_run = longest_missing_run.max(u64::from(w[1] - w[0] - 1));
+            }
+        }
+    }
     let (span_first, span_last) = (after0.iter().min().copied(), after0.iter().max().copied());
     let mut d0 = after0.clone();
     d0.dedup();
@@ -295,11 +346,11 @@ fn analyse(a: &Args, file: &Path, fps: u32, window_last_index: Option<i64>) -> S
         ),
         Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_str(&format!("{e:?}"))),
     };
-    format!(
+    let json = format!(
         concat!(
             "{{\"codec\":{},\"width\":{},\"height\":{},\"frames\":{},\"unreadable_pictures\":{},\"distinct_ids\":{},\"repeated_pictures\":{},",
             "\"backwards\":{},\"missing_ids_between\":{},\"first_id\":{},\"slot0_id\":{},\"span_first\":{},\"span_last\":{},\"span_ids\":{},",
-            "\"distinct_after_slot0\":{},\"ids_beyond_window\":{},\"pts_max_deviation_ms\":{:.3},\"duration_s\":{:.3},\"media_core_probe\":{}}}"
+            "\"distinct_after_slot0\":{},\"file_longest_repeat_run\":{},\"file_longest_missing_run\":{},\"ids_beyond_window\":{},\"pts_max_deviation_ms\":{:.3},\"duration_s\":{:.3},\"media_core_probe\":{}}}"
         ),
         json_str(&facts.codec),
         facts.width,
@@ -316,11 +367,14 @@ fn analyse(a: &Args, file: &Path, fps: u32, window_last_index: Option<i64>) -> S
         span_last.map_or("null".into(), |v| v.to_string()),
         span,
         d0.len(),
+        longest_repeat_run,
+        longest_missing_run,
         out_of_range,
         max_dev * 1000.0,
         duration,
         probe
-    )
+    );
+    (json, facts.indices)
 }
 
 fn record(a: &Args) -> Result<ExitCode, String> {
@@ -332,16 +386,28 @@ fn record(a: &Args) -> Result<ExitCode, String> {
         a.num("--seconds", 30u64),
     );
     let script = a.get("--window-script").unwrap_or_default();
+    // Task 028: the source rate may differ from the recording rate; the window may draw by GDI (default) or by a DXGI swap chain; both leave a log
+    let hz: u32 = a.num("--hz", fps);
+    let render = a.get("--render").unwrap_or_else(|| "gdi".into());
+    let trace_dir = a.get("--trace-dir").map(PathBuf::from);
+    let pos = (a.num("--win-x", 0i32), a.num("--win-y", 0i32));
+    if let Some(d) = &trace_dir {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
     // the window lives longer than the recording, so that "window gone" is never confused with "recording over"
     let main_fixture = spawn_fixture(&FixtureSpec {
         w,
         h,
-        hz: fps,
+        hz,
         seconds: seconds + 12,
         script: &script,
         decoy: false,
+        local: a.get("--pattern").as_deref() == Some("local"),
         nonce: nonce(),
         class: None,
+        render: &render,
+        trace: trace_dir.as_ref().map(|d| d.join("fixture.csv")),
+        pos,
     })?;
     let mut decoy = None;
     if a.has("--decoy") {
@@ -352,8 +418,12 @@ fn record(a: &Args) -> Result<ExitCode, String> {
             seconds: seconds + 12,
             script: "",
             decoy: true,
+            local: false,
             nonce: nonce(),
             class: None,
+            render: "gdi",
+            trace: None,
+            pos: (0, 0),
         })?);
     }
     let decoy_above = decoy
@@ -366,7 +436,12 @@ fn record(a: &Args) -> Result<ExitCode, String> {
     {
         std::thread::sleep(Duration::from_millis(ms));
     }
-    let mut worker = spawn_worker(&worker_args(a, &fx, &out)?)?;
+    let mut wargs = worker_args(a, &fx, &out)?;
+    if let Some(d) = &trace_dir {
+        wargs.push("--trace".into());
+        wargs.push(d.join("worker.csv").display().to_string());
+    }
+    let mut worker = spawn_worker(&wargs)?;
     let worker_pid = worker.child.id();
     let t0 = Instant::now();
     let (stop_at, kill_at): (Option<u64>, Option<u64>) = (
@@ -434,13 +509,47 @@ fn record(a: &Args) -> Result<ExitCode, String> {
         let _ = d.child.wait();
     }
     let final_path = out.join("seg-000000.mp4");
-    let file_json = if final_path.exists() {
+    let (file_json, file_ids) = if final_path.exists() {
         analyse(a, &final_path, fps, last_index)
     } else {
-        "null".to_string()
+        ("null".to_string(), vec![])
+    };
+    // Task 028: the per-picture accounting (window log + worker trace + the numbers read from the decoded file)
+    let trace_json = match &trace_dir {
+        None => "null".to_string(),
+        Some(d) => {
+            let ids_csv: String = file_ids
+                .iter()
+                .enumerate()
+                .map(|(k, i)| format!("{k},{}\n", i.map_or(-1, i64::from)))
+                .collect();
+            let _ = std::fs::write(d.join("file-ids.csv"), ids_csv);
+            let fx_text = std::fs::read_to_string(d.join("fixture.csv")).unwrap_or_default();
+            match std::fs::read_to_string(d.join("worker.csv"))
+                .map_err(|e| e.to_string())
+                .and_then(|t| capture_win::trace_report::parse_worker(&t))
+            {
+                Ok(wk) => {
+                    let fxt = capture_win::trace_report::parse_fixture(&fx_text);
+                    let j = capture_win::trace_report::report(&fxt, &wk, &file_ids, fps);
+                    // the path from the slot clock to the encoder's input (Task 028 round 2): appended as one more field of the trace report
+                    let j = match j.strip_suffix('}') {
+                        Some(head) => format!(
+                            "{head},\"encoder_input\":{}}}",
+                            capture_win::trace_report::encoder_input_report(&wk)
+                        ),
+                        None => j,
+                    };
+                    let _ = std::fs::write(d.join("trace-report.json"), &j);
+                    j
+                }
+                Err(e) => format!("{{\"error\":{}}}", json_str(&e)),
+            }
+        }
     };
     let report = format!(
-        "{{\"scenario\":\"record\",\"w\":{w},\"h\":{h},\"fps\":{fps},\"seconds\":{seconds},\"worker_pid\":{worker_pid},\"worker_exit\":{},\"killed\":{killed},\"stopped\":{stopped},\"decoy_above_main\":{},\"wall_ms\":{wall_ms},\"started\":{},\"refused\":{},\"worker_error\":{},\"worker\":{},\"window\":{},\"file\":{}}}",
+        "{{\"scenario\":\"record\",\"hz\":{hz},\"render\":{},\"trace\":{trace_json},\"w\":{w},\"h\":{h},\"fps\":{fps},\"seconds\":{seconds},\"worker_pid\":{worker_pid},\"worker_exit\":{},\"killed\":{killed},\"stopped\":{stopped},\"decoy_above_main\":{},\"wall_ms\":{wall_ms},\"started\":{},\"refused\":{},\"worker_error\":{},\"worker\":{},\"window\":{},\"file\":{}}}",
+        json_str(&render),
         exit.map_or("null".to_string(), |c| c.to_string()),
         decoy_above.map_or("null".to_string(), |b| b.to_string()),
         started.as_deref().map_or("null".to_string(), json_str),
@@ -476,8 +585,12 @@ fn cycles(a: &Args) -> Result<ExitCode, String> {
         seconds: life,
         script: "",
         decoy: false,
+        local: false,
         nonce: nonce(),
         class: None,
+        render: "gdi",
+        trace: None,
+        pos: (0, 0),
     })?;
     let (mut ok, mut rows) = (0u32, Vec::new());
     let t_all = Instant::now();
@@ -504,7 +617,7 @@ fn cycles(a: &Args) -> Result<ExitCode, String> {
         }
         let file = dir.join("seg-000000.mp4");
         let analysis = if file.exists() {
-            analyse(a, &file, fps, None)
+            analyse(a, &file, fps, None).0
         } else {
             "null".to_string()
         };
@@ -543,8 +656,12 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
             seconds: secs,
             script: "",
             decoy: false,
+            local: false,
             nonce: n,
             class: None,
+            render: "gdi",
+            trace: None,
+            pos: (0, 0),
         })
     };
     let mut a_fx = mk(nonce(), 20)?;
@@ -584,8 +701,12 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
                 seconds: 20,
                 script: "",
                 decoy: false,
+                local: false,
                 nonce: nonce(),
                 class: Some("MfForeignClass"),
+                render: "gdi",
+                trace: None,
+                pos: (0, 0),
             })?;
             set(&mut args, "--pid", b.pid.to_string());
             set(&mut args, "--created", b.created.to_string());
@@ -602,8 +723,12 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
                 seconds: 20,
                 script: "",
                 decoy: true,
+                local: false,
                 nonce: nonce(),
                 class: None,
+                render: "gdi",
+                trace: None,
+                pos: (0, 0),
             })?;
             set(&mut args, "--pid", b.pid.to_string());
             set(&mut args, "--created", b.created.to_string());

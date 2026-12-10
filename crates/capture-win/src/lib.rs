@@ -13,7 +13,10 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod clock;
 pub mod identity;
+pub mod probe;
+pub mod trace_report;
 pub mod wgc;
 
 /// Parses `--key value` pairs of a tool's command line.
@@ -26,15 +29,17 @@ pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
     let opt = |v: Option<i32>| v.map_or("null".to_string(), |c| c.to_string());
     format!(
         concat!(
-            "{{\"finalized\":{},\"complete\":{},\"state\":\"{:?}\",\"stop_reason\":{},\"frames_planned\":{},\"frames_written\":{},",
-            "\"frames_offered\":{},\"frames_skipped\":{},\"frames_duplicated\":{},\"frames_dropped_in_queue\":{},\"frames_superseded\":{},",
-            "\"warmup_discarded\":{},\"arm_ms\":{},\"queue_high_water\":{},\"queue_dropped\":{},",
+            "{{\"finalized\":{},\"complete\":{},\"degenerate\":{},\"state\":\"{:?}\",\"stop_reason\":{},\"frames_planned\":{},\"frames_written\":{},",
+            "\"frames_offered\":{},\"frames_skipped\":{},\"frames_duplicated\":{},\"frames_dropped_in_queue\":{},\"frames_superseded\":{},\"frames_identical_merged\":{},\"frames_pending_at_end\":{},\"frames_refused\":{},",
+            "\"warmup_discarded\":{},\"warmup_carried\":{},\"arm_ms\":{},\"queue_high_water\":{},\"queue_dropped\":{},",
             "\"feed_delivered\":{},\"feed_coalesced\":{},\"feed_dropped_at_source\":{},\"feed_wrong_size\":{},\"feed_discarded_while_lost\":{},\"feed_copies\":{},",
             "\"feed_copy_us_sum\":{},\"feed_copy_us_max\":{},\"feed_max_in_flight\":{},",
+            "\"dedup_compares\":{},\"dedup_collisions\":{},\"dedup_compare_us_sum\":{},\"dedup_compare_us_max\":{},\"dedup_retain_copies\":{},\"dedup_retain_us_sum\":{},\"dedup_retain_us_max\":{},\"dedup_retained_bytes\":{},",
             "\"losses\":{},\"resumes\":{},\"rejected_rebinds\":{},\"encoder_exit\":{},\"mux_exit\":{},\"final_bytes\":{},\"wall_ms\":{},\"fault\":{}}}"
         ),
         r.finalized,
         r.complete(),
+        r.is_degenerate(),
         r.final_state,
         r.stop_reason
             .map_or("null".to_string(), |s| format!("\"{s:?}\"")),
@@ -45,7 +50,11 @@ pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
         r.frames_duplicated,
         r.frames_dropped_in_queue,
         r.frames_superseded,
+        r.frames_identical_merged,
+        r.frames_pending_at_end,
+        r.frames_refused,
         r.warmup_discarded,
+        r.warmup_carried,
         r.arm_ms,
         r.queue.high_water,
         r.queue.dropped,
@@ -58,6 +67,14 @@ pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
         r.feed.copy_us_sum,
         r.feed.copy_us_max,
         r.feed.max_in_flight,
+        r.dedup.exact_compares,
+        r.dedup.fingerprint_collisions,
+        r.dedup.compare_ns_total / 1000,
+        r.dedup.compare_ns_max / 1000,
+        r.dedup.retain_copies,
+        r.dedup.retain_ns_total / 1000,
+        r.dedup.retain_ns_max / 1000,
+        r.dedup.retained_bytes,
         r.source_stats.losses,
         r.source_stats.resumes,
         r.source_stats.rejected_rebinds,

@@ -5,7 +5,9 @@
 //!   lost nothing else is selected: the feed reports `Lost`, discards what the capture still delivers, and reports `Returned(binding)` for whatever
 //!   answers to the recorded handle later - the session accepts only an identical binding.
 //! * The `FrameArrived` callback (free-threaded frame pool) does almost nothing: it hands the frame to a BOUNDED channel (`try_send`); a full channel
-//!   closes the frame at once and counts a drop at the source. ONE consumer (the recorder's producer thread) owns the immediate context.
+//!   closes the frame at once and counts a drop at the source. ONE dedicated copy thread (started by `begin`, Task 028 round 2) takes the frames from that
+//!   channel, owns the immediate context and makes the copy; the recorder's producer thread only receives finished events from a small bounded channel, so
+//!   that the cost of the GPU -> CPU copies (about 2-3 per picture when the compositor re-delivers an unchanged picture) never delays the slot clock.
 //! * One GPU -> CPU copy per delivered picture: `CopyResource` into a single STAGING texture, `Map`, rows copied into a buffer of the recorder's bounded
 //!   [`BufferPool`] (no allocation per picture once warm). The conversion to YUV stays in the encoder helper (the documented non-target path, L-190).
 //! * All WinRT/COM resources of a session are owned by [`Active`], released in a fixed order by `Drop` (callbacks first), also on every error path.
@@ -17,10 +19,12 @@ use crate::identity::{self, Probe, TargetSpec};
 use recording_core::RecError;
 use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use recording_core::session::SourceBinding;
+use recording_core::trace::{self, Stage};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -103,21 +107,24 @@ struct Active {
     frame_token: i64,
     closed_token: i64,
     item: GraphicsCaptureItem,
-    rx: Receiver<(Direct3D11CaptureFrame, Instant)>,
 }
+
+/// One picture the capture callback handed over: the frame, the moment it arrived and its delivery sequence number (for the trace).
+type Arrival = (Direct3D11CaptureFrame, Instant, u64);
 
 impl Drop for Active {
     fn drop(&mut self) {
-        // 1) no callback may reach us any more, 2) end the session, 3) close the pool, 4) frames still queued are closed by dropping the receiver
+        // 1) no callback may reach us any more, 2) end the session, 3) close the pool; the frames still queued are closed by the copy thread, which is
+        // stopped (and joined) before this runs
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
-        while let Ok((f, _)) = self.rx.try_recv() {
-            let _ = f.Close();
-        }
     }
 }
+
+/// Pictures (and events) the copy thread may have finished while the recorder is busy: the bound of the stage between the copy and the slot clock.
+const OUT_CAPACITY: usize = 3;
 
 /// The capture of one verified window.
 pub struct WgcFeed {
@@ -130,15 +137,14 @@ pub struct WgcFeed {
     staging: ID3D11Texture2D,
     shared: Arc<Shared>,
     active: Option<Active>,
-    buffers: Option<Arc<BufferPool>>,
     _timer: Option<TimerResolution>,
-    lost: bool,
-    /// The window currently has another size than the recording (a resized window is a lost source until it has the recorded size again).
-    resized: bool,
-    last_other: Option<SourceBinding>,
-    last_probe: Instant,
-    pending: VecDeque<FeedEvent>,
-    stats: FeedStats,
+    /// The finished events of the copy thread (pictures, loss and return of the source).
+    out_rx: Option<Receiver<FeedEvent>>,
+    copy_thread: Option<JoinHandle<()>>,
+    /// Asks the copy thread to end (set before it is joined).
+    halt: Arc<AtomicBool>,
+    /// The counters of the copy thread, published after every picture.
+    stats: Arc<Mutex<FeedStats>>,
 }
 
 impl std::fmt::Debug for WgcFeed {
@@ -146,15 +152,42 @@ impl std::fmt::Debug for WgcFeed {
         f.debug_struct("WgcFeed")
             .field("binding", &self.binding)
             .field("size", &self.size)
-            .field("lost", &self.lost)
             .finish_non_exhaustive()
     }
 }
 
 // SAFETY: the COM objects held here are agile: the D3D11 device is created multithread-protected and the WinRT capture objects are free-threaded.
-// The feed is moved to the recorder's producer thread once (before `begin`) and used by that single thread only; nothing in it is shared with another
-// thread except the `Shared` atomics and the bounded channel, which are thread-safe by construction.
+// The feed is moved to the recorder's producer thread once (before `begin`) and used by that single thread only; the copy thread gets its own clones of
+// the context and the staging texture in `begin` and is the only user of the context from then on; the two share nothing but the `Shared` atomics, the
+// bounded channels and the mutex-protected counters, which are thread-safe by construction.
 unsafe impl Send for WgcFeed {}
+
+/// The state of the copy thread: everything that touches the GPU copy, the identity of the window and the loss/return events. It runs the loop that
+/// the producer thread of the recorder used to run inside `FrameFeed::next` (Task 027) - unchanged logic, another thread.
+struct CopyStage {
+    binding: SourceBinding,
+    size: (u32, u32),
+    stop: Arc<AtomicBool>,
+    halt: Arc<AtomicBool>,
+    ctx: ID3D11DeviceContext,
+    staging: ID3D11Texture2D,
+    shared: Arc<Shared>,
+    buffers: Option<Arc<BufferPool>>,
+    rx: Receiver<Arrival>,
+    out: SyncSender<FeedEvent>,
+    lost: bool,
+    /// The window currently has another size than the recording (a resized window is a lost source until it has the recorded size again).
+    resized: bool,
+    last_other: Option<SourceBinding>,
+    last_probe: Instant,
+    pending: VecDeque<FeedEvent>,
+    local: FeedStats,
+    published: Arc<Mutex<FeedStats>>,
+}
+
+// SAFETY: see `WgcFeed`: the context and the staging texture are used by the copy thread only; the device is multithread-protected; the frames received
+// through `rx` are free-threaded WinRT objects.
+unsafe impl Send for CopyStage {}
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), RecError> {
     let levels = [
@@ -258,14 +291,11 @@ impl WgcFeed {
             staging,
             shared: Arc::new(Shared::default()),
             active: None,
-            buffers: None,
             _timer: None,
-            lost: false,
-            resized: false,
-            last_other: None,
-            last_probe: Instant::now(),
-            pending: VecDeque::new(),
-            stats: FeedStats::default(),
+            out_rx: None,
+            copy_thread: None,
+            halt: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(Mutex::new(FeedStats::default())),
         })
     }
 
@@ -274,7 +304,7 @@ impl WgcFeed {
         self.size
     }
 
-    fn start_session(&mut self) -> Result<Active, RecError> {
+    fn start_session(&mut self) -> Result<(Active, Receiver<Arrival>), RecError> {
         let fmt = DirectXPixelFormat::B8G8R8A8UIntNormalized;
         let sz = windows::Graphics::SizeInt32 {
             Width: self.size.0 as i32,
@@ -288,8 +318,7 @@ impl WgcFeed {
         session
             .SetIsCursorCaptureEnabled(false)
             .map_err(|e| err("cursor capture off", e))?;
-        let (tx, rx): (SyncSender<(Direct3D11CaptureFrame, Instant)>, _) =
-            sync_channel(HANDOFF_CAPACITY);
+        let (tx, rx): (SyncSender<Arrival>, _) = sync_channel(HANDOFF_CAPACITY);
         let sh = Arc::clone(&self.shared);
         // callbacks of a free-threaded pool may overlap: one at a time, so that the order of the channel is the order of the stamps
         let order = Arc::new(Mutex::new(()));
@@ -299,17 +328,26 @@ impl WgcFeed {
                     let _one_at_a_time = order.lock();
                     while let Ok(frame) = pool.TryGetNextFrame() {
                         let at = Instant::now(); // the moment of the capture, before any queueing or copying
-                        sh.arrived.fetch_add(1, Ordering::Relaxed);
+                        let seq = sh.arrived.fetch_add(1, Ordering::Relaxed);
+                        if trace::enabled() {
+                            // the capture's own timestamp (the system-relative time of the composition, 100 ns units)
+                            let sys_ns = frame
+                                .SystemRelativeTime()
+                                .map_or(-1, |t| t.Duration.saturating_mul(100));
+                            trace::emit_at(at, Stage::Arrive, seq as i64, sys_ns, 0, 0);
+                        }
                         let live = sh.live.fetch_add(1, Ordering::Relaxed) + 1;
                         sh.max_live.fetch_max(live, Ordering::Relaxed);
-                        match tx.try_send((frame, at)) {
-                            Ok(()) => {}
+                        match tx.try_send((frame, at, seq)) {
+                            Ok(()) => trace::emit(Stage::Handoff, seq as i64, 1, 0, 0),
                             Err(
-                                TrySendError::Full((f, _)) | TrySendError::Disconnected((f, _)),
+                                TrySendError::Full((f, _, _))
+                                | TrySendError::Disconnected((f, _, _)),
                             ) => {
                                 let _ = f.Close();
                                 sh.live.fetch_sub(1, Ordering::Relaxed);
                                 sh.dropped_full.fetch_add(1, Ordering::Relaxed);
+                                trace::emit(Stage::Handoff, seq as i64, 0, 0, 0);
                             }
                         }
                     }
@@ -335,17 +373,18 @@ impl WgcFeed {
             frame_token,
             closed_token,
             item: self.item.clone(),
-            rx,
         };
         active
             .session
             .StartCapture()
             .map_err(|e| err("StartCapture", e))?;
-        Ok(active)
+        Ok((active, rx))
     }
+}
 
+impl CopyStage {
     /// Copies one captured picture into `buf` (exactly `width * height * 4` bytes). One GPU -> CPU copy.
-    fn copy_out(&self, frame: &Direct3D11CaptureFrame, buf: &mut [u8]) -> Result<(), RecError> {
+    fn copy_out(&self, frame: &Direct3D11CaptureFrame, buf: &mut [u8]) -> Result<u64, RecError> {
         let surface = frame.Surface().map_err(|e| err("frame surface", e))?;
         let access: IDirect3DDxgiInterfaceAccess =
             surface.cast().map_err(|e| err("surface interface", e))?;
@@ -354,6 +393,8 @@ impl WgcFeed {
             unsafe { access.GetInterface() }.map_err(|e| err("frame texture", e))?;
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        let issued = Instant::now();
+        let waited_us;
         // SAFETY: valid context and textures of equal size and format; only this thread uses the immediate context; Map and Unmap are paired and
         // the mapped range (`RowPitch * (h - 1) + w * 4` bytes) lies inside the mapped subresource; the slice is dropped before Unmap.
         unsafe {
@@ -361,6 +402,8 @@ impl WgcFeed {
             self.ctx
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
                 .map_err(|e| err("Map", e))?;
+            // the GPU copy has finished when `Map` returns: the time up to here is the wait for the GPU, the rest is the copy of the memory
+            waited_us = u64::try_from(issued.elapsed().as_micros()).unwrap_or(u64::MAX);
             let pitch = m.RowPitch as usize;
             let src = std::slice::from_raw_parts(m.pData.cast::<u8>(), pitch * (h - 1) + w * 4);
             for y in 0..h {
@@ -368,7 +411,7 @@ impl WgcFeed {
             }
             self.ctx.Unmap(&self.staging, 0);
         }
-        Ok(())
+        Ok(waited_us)
     }
 
     fn watch_identity(&mut self) {
@@ -409,16 +452,23 @@ impl WgcFeed {
         }
     }
 
-    fn handle_frame(&mut self, frame: Direct3D11CaptureFrame, at: Instant) -> Option<FeedEvent> {
+    fn handle_frame(
+        &mut self,
+        frame: Direct3D11CaptureFrame,
+        at: Instant,
+        seq: u64,
+    ) -> Option<FeedEvent> {
         self.shared.live.fetch_sub(1, Ordering::Relaxed);
         let content = frame.ContentSize().map(|s| (s.Width, s.Height)).ok();
         let result = if self.lost && !self.resized {
-            self.stats.discarded_while_lost += 1;
+            self.local.discarded_while_lost += 1;
+            trace::emit(Stage::Copied, seq as i64, -2, 0, 0);
             None
         } else if content != Some((self.size.0 as i32, self.size.1 as i32)) {
+            trace::emit(Stage::Copied, seq as i64, -3, 0, 0);
             // the window was resized: a picture of another size is never mixed into a recording of this size, and the recorder is told explicitly
             // (a frozen picture repeated for as long as the window stays at another size would pass as a recording)
-            self.stats.wrong_size += 1;
+            self.local.wrong_size += 1;
             if !self.lost {
                 self.lost = true;
                 self.resized = true;
@@ -432,11 +482,15 @@ impl WgcFeed {
             };
             let t = Instant::now();
             match self.copy_out(&frame, &mut buf) {
-                Ok(()) => {
+                Ok(waited_us) => {
                     let us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.stats.copies += 1;
-                    self.stats.copy_us_sum += us;
-                    self.stats.copy_us_max = self.stats.copy_us_max.max(us);
+                    self.local.copies += 1;
+                    self.local.copy_us_sum += us;
+                    self.local.copy_us_max = self.local.copy_us_max.max(us);
+                    if trace::enabled() {
+                        let id = trace::picture_id(&buf, self.size.0 as usize);
+                        trace::emit(Stage::Copied, seq as i64, id, us as i64, waited_us as i64);
+                    }
                     if self.resized {
                         // the recorded size is back: the same source returns (the session still compares the binding)
                         self.resized = false;
@@ -455,7 +509,8 @@ impl WgcFeed {
                     })
                 }
                 Err(_) => {
-                    self.stats.dropped_at_source += 1;
+                    self.local.dropped_at_source += 1;
+                    trace::emit(Stage::Copied, seq as i64, -4, 0, 0);
                     if let Some(p) = &self.buffers {
                         p.put(buf);
                     }
@@ -465,6 +520,68 @@ impl WgcFeed {
         };
         let _ = frame.Close();
         result
+    }
+
+    /// Hands one event to the recorder. A full channel means the recorder is busy: wait for it (the hand-off channel in front of this thread is bounded and
+    /// counts what it has to drop meanwhile). False when the recorder is gone or the recording is ending (the event is dropped; a picture buffer is freed).
+    fn send(&self, ev: FeedEvent) -> bool {
+        let mut ev = ev;
+        loop {
+            match self.out.try_send(ev) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(back)) => {
+                    if self.halt.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    ev = back;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
+    fn publish(&self) {
+        if let Ok(mut g) = self.published.lock() {
+            *g = self.local;
+        }
+    }
+
+    /// The loop of the copy thread: probe the window identity, pass on loss/return events, take the next delivered picture, copy it, hand it on.
+    fn run(mut self) {
+        'outer: loop {
+            if self.halt.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            self.watch_identity();
+            while let Some(ev) = self.pending.pop_front() {
+                if !self.send(ev) {
+                    break 'outer;
+                }
+            }
+            match self.rx.recv_timeout(Duration::from_millis(10)) {
+                Ok((frame, at, seq)) => {
+                    // every picture is copied, in order: the recorder decides by the stamp which slot it belongs to
+                    if let Some(ev) = self.handle_frame(frame, at, seq) {
+                        self.publish();
+                        if !self.send(ev) {
+                            break 'outer;
+                        }
+                    } else {
+                        self.publish();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.publish();
+        // frames that are still waiting are closed here (the callback may still be handing some over until the session is closed; a closed channel makes
+        // it close them itself)
+        while let Ok((f, _, _)) = self.rx.try_recv() {
+            let _ = f.Close();
+            self.shared.live.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -482,13 +599,38 @@ impl FrameFeed for WgcFeed {
                 "the recording size differs from the size of the captured window".into(),
             ));
         }
-        self.buffers = Some(pool);
         self._timer = Some(TimerResolution::request());
-        self.active = Some(self.start_session()?);
-        // the first picture the capture delivers is checked against the identity at once (the next `next` probes immediately)
-        self.last_probe = Instant::now()
-            .checked_sub(PROBE_EVERY * 2)
-            .unwrap_or_else(Instant::now);
+        let (active, rx) = self.start_session()?;
+        let (out, out_rx) = sync_channel::<FeedEvent>(OUT_CAPACITY);
+        let stage = CopyStage {
+            binding: self.binding,
+            size: self.size,
+            stop: Arc::clone(&self.stop),
+            halt: Arc::clone(&self.halt),
+            ctx: self.ctx.clone(),
+            staging: self.staging.clone(),
+            shared: Arc::clone(&self.shared),
+            buffers: Some(pool),
+            rx,
+            out,
+            lost: false,
+            resized: false,
+            last_other: None,
+            // the first picture the capture delivers is checked against the identity at once (the loop probes immediately)
+            last_probe: Instant::now()
+                .checked_sub(PROBE_EVERY * 2)
+                .unwrap_or_else(Instant::now),
+            pending: VecDeque::new(),
+            local: FeedStats::default(),
+            published: Arc::clone(&self.stats),
+        };
+        let handle = std::thread::Builder::new()
+            .name("mf-copy".into())
+            .spawn(move || stage.run())
+            .map_err(|e| err("copy thread", e))?;
+        self.copy_thread = Some(handle);
+        self.out_rx = Some(out_rx);
+        self.active = Some(active);
         Ok(())
     }
 
@@ -496,49 +638,42 @@ impl FrameFeed for WgcFeed {
         if self.stop.load(Ordering::Relaxed) {
             return FeedEvent::End;
         }
-        let deadline = Instant::now() + timeout;
-        loop {
-            self.watch_identity();
-            if let Some(ev) = self.pending.pop_front() {
-                return ev;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = remaining.min(Duration::from_millis(10));
-            let got = match &self.active {
-                Some(a) => a.rx.recv_timeout(wait),
-                None => return FeedEvent::End,
-            };
-            match got {
-                Ok((frame, at)) => {
-                    // every picture is copied, in order: the recorder decides by the stamp which slot it belongs to (a late wake-up of the recorder
-                    // must not make the feed throw away the picture of the slot that just ended). At most the hand-off capacity is ever waiting.
-                    if let Some(ev) = self.handle_frame(frame, at) {
-                        return ev;
-                    }
-                    if Instant::now() >= deadline {
-                        return FeedEvent::Idle; // pictures that were discarded must not make the caller overrun its timeout
-                    }
+        let Some(rx) = &self.out_rx else {
+            return FeedEvent::End;
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => {
+                if self.stop.load(Ordering::Relaxed) {
+                    FeedEvent::End
+                } else {
+                    FeedEvent::Idle
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if self.stop.load(Ordering::Relaxed) {
-                        return FeedEvent::End;
-                    }
-                    if remaining.is_zero() {
-                        return FeedEvent::Idle;
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => return FeedEvent::End,
             }
+            Err(RecvTimeoutError::Disconnected) => FeedEvent::End,
         }
     }
 
     fn stats(&self) -> FeedStats {
+        let copied = self.stats.lock().map(|g| *g).unwrap_or_default();
         FeedStats {
             delivered: self.shared.arrived.load(Ordering::Relaxed),
             dropped_at_source: self.shared.dropped_full.load(Ordering::Relaxed)
-                + self.stats.dropped_at_source,
+                + copied.dropped_at_source,
             max_in_flight: u64::try_from(self.shared.max_live.load(Ordering::Relaxed)).unwrap_or(0),
-            ..self.stats
+            ..copied
+        }
+    }
+}
+
+impl Drop for WgcFeed {
+    fn drop(&mut self) {
+        // the copy thread first (it may be in the middle of a copy and holds frames of the pool), then `Active` (callbacks, session, pool) by the normal
+        // field drop that follows
+        self.halt.store(true, Ordering::Relaxed);
+        self.out_rx = None;
+        if let Some(h) = self.copy_thread.take() {
+            let _ = h.join();
         }
     }
 }

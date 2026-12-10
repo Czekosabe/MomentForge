@@ -36,6 +36,29 @@ fn run_ffprobe(ffprobe: &Path, args: &[&str], file: &Path) -> Result<String, Rec
 
 /// Codec, size, the index of every frame and its presentation time.
 pub fn video_facts(ffmpeg: &Path, ffprobe: &Path, file: &Path) -> Result<VideoFacts, RecError> {
+    video_facts_with(ffmpeg, ffprobe, file, |luma, width, _| {
+        synthetic::read_index(|x, y| luma[y * width + x])
+    })
+}
+
+/// [`video_facts`] for the LOCAL pattern of [`synthetic::fill_local_bgra`] (Task 028 round 3).
+pub fn video_facts_local(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    file: &Path,
+) -> Result<VideoFacts, RecError> {
+    video_facts_with(ffmpeg, ffprobe, file, |luma, width, height| {
+        synthetic::read_local_index(height, |x, y| luma[y * width + x])
+    })
+}
+
+/// Decodes the file again and reads the index of every frame with `read(luma plane, width, height)`.
+fn video_facts_with(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    file: &Path,
+    read: impl Fn(&[u8], usize, usize) -> Option<u32>,
+) -> Result<VideoFacts, RecError> {
     let s = run_ffprobe(
         ffprobe,
         &[
@@ -101,7 +124,7 @@ pub fn video_facts(ffmpeg: &Path, ffprobe: &Path, file: &Path) -> Result<VideoFa
     let mut frame = vec![0u8; width * height];
     let mut indices = Vec::new();
     while out.read_exact(&mut frame).is_ok() {
-        indices.push(synthetic::read_index(|x, y| frame[y * width + x]));
+        indices.push(read(&frame, width, height));
     }
     let _ = child.wait();
     Ok(VideoFacts {

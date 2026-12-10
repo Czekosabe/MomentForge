@@ -26,6 +26,7 @@ pub mod session;
 pub mod size;
 pub mod synthetic;
 pub mod time;
+pub mod trace;
 pub mod verify;
 
 /// The one error type of the crate (kept small on purpose; messages carry the context).

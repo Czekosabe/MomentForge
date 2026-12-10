@@ -433,3 +433,61 @@ Mierzony własny proces `mf-rec-synth` i jego procesy potomne (helper FFmpeg, NV
 ## Task 027 — koszt i stabilność przechwytywania okna testowego (informacja, nie ocena wydajności; zamrożona generacja `cap-g1`, przebieg oficjalny r1, 905 s)
 
 Źródło: okno testowe własnego procesu, NVENC, jedna maszyna (nie izolowana). Kryteria zarejestrowane przed przebiegiem; 78 PASS, 0 FAIL, 6 N/A. Średnie CPU (% jednego rdzenia, względem czasu nagrania; dolne ograniczenie, L-209): 720p30 worker 0,8 / koder 2,7 / potok 3,5; 1080p30 1,8 / 2,8 / 4,6; 720p60 1,1 / 5,4 / 6,5; 1080p60 3,5 / 5,4 / 8,9; 300 s 720p30 0,4 / 2,4 / 2,8. Pamięć prywatna szczyt: worker 42 (720p) / 86 MiB (1080p), koder 288–348 MiB. GPU: VideoEncode kodera max 9,8 / 20 / 18,9 / 40,4 %; kopia GPU→CPU średnio 1,0–1,1 ms (720p), 2,4–2,5 ms (1080p). Zapis 1,2–2,0 MiB/s. Stabilność: 300 s — nachylenie pamięci workera −0,13 MiB/min, uchwyty 297 → 188; 25 sesji — uchwyty nadzorcy 88 → 88. Pokrycie: 0 % brakujących obrazów okna w 720p30/1080p30/720p60/300 s, 1080p60 2,95 % (tylko raportowane). Pełne tabele: [raport](phases/WINDOW_CAPTURE_INTEGRATION.md) §7. Nie zmierzono opóźnienia ani wpływu na grę.
+
+## Task 028 — przechwytywanie 1080p60 (informacja; zamrożona generacja `cap-g3`, jedna maszyna, nie izolowana)
+
+Źródło: własne okno testowe (D3D flip model), NVENC, 8000 kb/s. Szczegóły i ograniczenia: [CAPTURE_PERFORMANCE_1080P60](phases/CAPTURE_PERFORMANCE_1080P60.md) §7–§10.
+
+| Przebieg | Utrata od źródła do pliku | Uwagi |
+|---|---|---|
+| 1080p60 D3D 3 × 30 s | 0 / 0 / 0 % | po 1 powtórzeniu na krawędzi startu |
+| 1080p60 D3D 300 s | **1,078 %** (FAIL, limit 0,5 %) | 188 przerzedzeń przy opóźnieniach wątku producenta ≈ 100 ms |
+| 720p30 przed → po | 0 → 0 % | |
+| 1080p30 przed → po | 0,111 → 0 % | |
+| 720p60 przed → po | 8,0 → **15,3 %** (FAIL) | postój zapisu do kodera 0,3 s / 1,94 s (L-215) |
+
+Przebieg 300 s: CPU worker 3,8 % jednego rdzenia, koder 9,7 %, potok 13,4 %; pamięć prywatna workera 113,3 MiB (bez wzrostu); GPU workera 3D 18,7 % (średnia), koder VideoEncode 40,3 %; malowanie → wejście kodera mediana 40,2 ms, p99 59,1 ms. Opóźnienie szkło → plik NOT MEASURED (L-217).
+
+## Task 028 runda 2 — przechwytywanie 1080p60 (informacja; zamrożona generacja `cap-g4`, jedna maszyna, nie izolowana)
+
+Źródło: własne okna testowe, NVENC; przebiegi oceniające utratę/opóźnienie **bez zewnętrznego próbnika** (próbnik wewnątrzprocesowy). Szczegóły i ograniczenia: [CAPTURE_STABILIZATION_R2](phases/CAPTURE_STABILIZATION_R2.md) §9–§10. Nie porównywać wprost z `cap-g3` (inny tryb próbkowania).
+
+| Przebieg | Utrata od źródła do pliku | Uwagi |
+|---|---|---|
+| 1080p60 D3D 3 × 30 s | 0 / 0 / 0,056 % | 1 powtórzenie na przebieg; opóźnienie slotu p99 1,2–1,5 ms, maks. 3,0–4,1 ms; 0 postojów |
+| 1080p60 D3D 300 s (`light`) | **0 %** (PASS) | 1 powtórzenie; opóźnienie slotu maks. 2,15 ms; kolejka ≤ 1; nachylenie pamięci workera −0,67 MiB/min |
+| 1080p60 GDI 3 × 30 s | 20,5–21,0 % (raportowane, niesądzone; po dostarczeniu 0 %) | L-216 |
+| 720p30, 1080p30 przed → po | 0 → 0 % | |
+| 720p60 D3D przed → po | 0 → 0 % | |
+| 720p60 GDI przed → po (3 pary) | 1,00 → 4,50 %, 2,28 → 4,17 %, 1,17 → 2,39 % (**3 × FAIL**) | po dostarczeniu 0 %; zmienność źródła GDI (L-216, L-221) |
+
+Para zasobowa 1080p60 D3D (`full`, 30 s): CPU potoku 7,9 → 10,1 % jednego rdzenia, pamięć prywatna workera 87,5 → 127,3 MiB (bufor śladu ≈ 43 MiB), zestaw roboczy ≈ 100 MiB, enkoder GPU `videoencode` ≈ 31 % (średnio), VRAM workera 34 MiB i enkodera 146 MiB (bez zmian), dysk ≈ 2,0 MiB/s. Opóźnienie malowanie → wejście kodera mediana 40–42 ms (CZĘŚCIOWE; kodowanie, trwałość i szkło → plik NOT MEASURED).
+
+## Task 028 runda 3 — przechwytywanie 1080p60 po L-220 (informacja; zamrożona generacja `cap-g5`, jedna maszyna, nie izolowana)
+
+Źródło: własne okna testowe, NVENC. Szczegóły: [CAPTURE_FINAL_VERIFICATION](phases/CAPTURE_FINAL_VERIFICATION.md) §3–§6. Nie porównywać wprost z `cap-g4` (stan źródła inny w przebiegu 300 s).
+
+| Przebieg | Utrata od źródła do pliku | Uwagi |
+|---|---|---|
+| 1080p60 D3D 3 × 30 s | 0 / 0 / 0 % | 1 powtórzenie; opóźnienie slotu p99 1,73–1,87 ms, maks. 2,4–3,3 ms |
+| 1080p60 D3D 300 s | **0,439 %** (limit 0,5 %) | 80 powtórzeń, 77 przerzedzonych, opóźnienie slotu mediana 1,54 / p99 4,52 / maks. 12,3 ms (L-224) |
+| 1080p60 D3D, wzorzec lokalny 3 × 30 s (CAP-28-I) | 0 % | 1799 różnych z 1800 klatek, 1805 kolizji skrótu |
+| 720p60 GDI ×6 pary, D3D ×1 | 0 → 0 % | stan „ciepły” (L-221) |
+| 720p30 przed → po | 0 → 0,78 % | limit +1,0 pp |
+| 1080p30 przed → po | 0 → 0 % | |
+
+Koszt L-220: CAP-28-G CPU potoku 7,2 → 9,6 % jednego rdzenia (limit +5 pp), worker prywatny 87,3 → 135,2 MiB (w tym bufor śladu i jeden bufor obrazu 8,29 MB); porównanie równych obrazów 1080p w potoku ≈ 1,7 ms, w izolacji 0,4–0,6 ms. 300 s: CPU potoku 14 % (worker 6 %, koder 8 %), nachylenie pamięci workera −0,47 MiB/min; opóźnienie malowanie → wejście kodera mediana 36,7 ms, p99 53,3 ms (CZĘŚCIOWE).
+
+## Task 028 runda 4 — przechwytywanie 1080p60 po L-225/L-223 (informacja; zamrożona generacja `cap-g6`, jedna maszyna, nie izolowana)
+
+Źródło: własne okna testowe, NVENC. Szczegóły: [CAPTURE_FINAL_FIXES_R4](phases/CAPTURE_FINAL_FIXES_R4.md) §6–§7. Stan maszyny inny niż w `cap-g5` (start kodera często ≈ 1,4 s zamiast ≈ 0,2 s; GDI 720p60 traci 5–10 % także w starej wersji).
+
+| Przebieg | Utrata od źródła do pliku | Uwagi |
+|---|---|---|
+| 1080p60 D3D 3 × 30 s | 0,056 / 0 / 0 % | powtórzenia 2 / 1 / 1; opóźnienie slotu p99 1,67–2,36 ms, maks. 2,3–5,9 ms |
+| 1080p60 D3D 300 s | 0 % | 1 powtórzenie, 0 przerzedzonych, opóźnienie slotu 0,59 / 1,51 / 8,46 ms; potok 9,3 % jednego rdzenia |
+| 1080p60 D3D, wzorzec lokalny 3 × 30 s (CAP-28-I) | PASS | 1805 porównań dokładnych w 95–99 ms łącznie, maks. 383 µs |
+| 720p60 GDI ×6 par | 8,6 → 7,1; 8,5 → 6,3; 9,95 → 9,3; 8,4 → 5,1; 9,3 → 7,3; **5,17 → 7,6 % (FAIL, L-221)** | po dostarczeniu 0 % w obu wersjach |
+| 720p30, 1080p30, 720p60 D3D przed → po | 0 → 0; 0,111 → 0; 0 → 0 % | |
+
+CAP-28-G: CPU potoku 9,7 → 12,2 % jednego rdzenia (limit +5 pp), worker prywatny 87,4 → 143,2 MiB.

@@ -62,6 +62,81 @@ pub fn fill_bgra(buf: &mut [u8], width: usize, height: usize, index: u32) {
     }
 }
 
+/// Width of one bit cell of the LOCAL pattern (see [`fill_local_bgra`]).
+pub const LOCAL_CELL_W: usize = 16;
+/// The local pattern needs this many rows between two rows sampled by the slot stage's sparse fingerprint (smaller pictures are hashed too densely).
+pub const LOCAL_MIN_STEP: usize = 4;
+
+/// The distance between two rows the sparse fingerprint of the slot stage reads (`rows / 64`, at least 1; see `pipeline::fingerprint`).
+pub fn sparse_row_step(height: usize) -> usize {
+    (height / 64).max(1)
+}
+
+/// Whether [`fill_local_bgra`] can place the pattern between sampled rows of a picture this tall and wide.
+pub fn local_pattern_supported(width: usize, height: usize) -> bool {
+    sparse_row_step(height) >= LOCAL_MIN_STEP && width >= LOCAL_CELL_W * INDEX_BITS
+}
+
+/// The two free bands of the local pattern: (rows of the data bits, rows of the inverted bits), each as `first_row..end_row`, lying strictly BETWEEN rows
+/// that the sparse fingerprint samples.
+fn local_bands(height: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let step = sparse_row_step(height);
+    ((3 * step + 1)..(4 * step), (5 * step + 1)..(6 * step))
+}
+
+/// Fills a BGRA buffer with a picture whose ONLY content is frame number `index`, drawn in two small bands of bit cells (data bits and inverted bits, cells
+/// [`LOCAL_CELL_W`] wide) that lie between rows read by the sparse fingerprint. Every other pixel is the same flat grey. Two such pictures with different
+/// indices therefore have the SAME sparse fingerprint: a recorder that treated "same fingerprint" as "same picture" would record only the first one
+/// (Task 028 round 3, L-220). The cells are large enough to survive lossy coding. Returns `false` (buffer untouched) when the picture is too small.
+pub fn fill_local_bgra(buf: &mut [u8], width: usize, height: usize, index: u32) -> bool {
+    if !local_pattern_supported(width, height) || buf.len() != width * height * 4 {
+        return false;
+    }
+    for p in buf.as_chunks_mut::<4>().0 {
+        *p = [64, 64, 64, 255];
+    }
+    let (data_rows, inv_rows) = local_bands(height);
+    for (rows, inverted) in [(data_rows, false), (inv_rows, true)] {
+        for bit_idx in 0..INDEX_BITS {
+            let bit = (index >> (INDEX_BITS - 1 - bit_idx)) & 1 == 1;
+            let v = if bit != inverted { 255u8 } else { 0u8 };
+            for y in rows.clone() {
+                for x in bit_idx * LOCAL_CELL_W..(bit_idx + 1) * LOCAL_CELL_W {
+                    let o = (y * width + x) * 4;
+                    buf[o] = v;
+                    buf[o + 1] = v;
+                    buf[o + 2] = v;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Reads the index of a LOCAL pattern picture back from a luma plane (`None` when the inverted band does not match, which also catches a picture that is
+/// not a local pattern picture).
+pub fn read_local_index(height: usize, luma: impl Fn(usize, usize) -> u8) -> Option<u32> {
+    if sparse_row_step(height) < LOCAL_MIN_STEP {
+        return None;
+    }
+    let (data_rows, inv_rows) = local_bands(height);
+    let (y_top, y_bottom) = (
+        (data_rows.start + data_rows.end) / 2,
+        (inv_rows.start + inv_rows.end) / 2,
+    );
+    let mut index = 0u32;
+    for i in 0..INDEX_BITS {
+        let x = i * LOCAL_CELL_W + LOCAL_CELL_W / 2;
+        let top = luma(x, y_top) >= 128;
+        let bottom = luma(x, y_bottom) >= 128;
+        if top == bottom {
+            return None;
+        }
+        index = (index << 1) | u32::from(top);
+    }
+    Some(index)
+}
+
 /// Reads the frame index back from a luma plane. `luma(x, y)` returns the luma at a pixel; `None` when the picture is not an index picture
 /// (the inverted row does not match, which also catches a blurred or scaled picture).
 pub fn read_index(luma: impl Fn(usize, usize) -> u8) -> Option<u32> {
@@ -194,6 +269,47 @@ mod tests {
         fill_bgra(&mut b, w, h, 11);
         let skip = w * BLOCK * 2 * 4;
         assert_ne!(a[skip..], b[skip..], "the picture must move");
+    }
+
+    #[test]
+    fn local_pattern_round_trips_and_is_flat_outside_its_cells() {
+        for (w, h) in [(1280usize, 720usize), (1920, 1080), (640, 360)] {
+            assert!(local_pattern_supported(w, h), "{w}x{h}");
+            let mut buf = vec![0u8; w * h * 4];
+            for index in [0u32, 1, 2, 255, 65_535, 0x8000_0001, u32::MAX] {
+                assert!(fill_local_bgra(&mut buf, w, h, index));
+                assert_eq!(
+                    read_local_index(h, |x, y| buf[(y * w + x) * 4]),
+                    Some(index),
+                    "{w}x{h} {index}"
+                );
+            }
+            // every row the sparse fingerprint reads is flat grey: the pattern is invisible to it
+            let step = sparse_row_step(h);
+            for r in (0..h).step_by(step) {
+                assert!(
+                    buf[r * w * 4..(r + 1) * w * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|p| *p == [64, 64, 64, 255]),
+                    "row {r} of {w}x{h} must be flat"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_pattern_refuses_pictures_that_are_too_small() {
+        let (w, h) = (640usize, 128usize);
+        let mut buf = vec![7u8; w * h * 4];
+        assert!(!local_pattern_supported(w, h));
+        assert!(!fill_local_bgra(&mut buf, w, h, 1));
+        assert!(
+            buf.iter().all(|&b| b == 7),
+            "an unsupported size leaves the buffer untouched"
+        );
+        assert_eq!(read_local_index(h, |_, _| 0), None);
     }
 
     #[test]

@@ -153,6 +153,7 @@ impl VideoEncoder {
             .stderr(Stdio::from(log));
         let mut child = proc_job::spawn_in_job(&job, &mut cmd).map_err(RecError)?;
         let stdin = child.stdin.take();
+        crate::trace::set_helper_pid(child.id());
         let job = Arc::new(job);
         let epoch = Instant::now();
         let busy_since = Arc::new(AtomicU64::new(0));

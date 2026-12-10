@@ -10,8 +10,23 @@
 #![allow(unsafe_code)]
 
 use capture_win::arg_value;
-use recording_core::synthetic::fill_bgra;
+use recording_core::synthetic::{fill_bgra, fill_local_bgra, local_pattern_supported};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HMODULE, HWND as WinHwnd};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISwapChain1,
+};
+use windows::core::Interface;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, ReleaseDC, SetDIBitsToDevice,
@@ -90,6 +105,8 @@ struct Painter {
     h: i32,
     buf: Vec<u8>,
     decoy: bool,
+    /// the number only in small cells between the rows of the recorder's sparse fingerprint (Task 028 round 3, L-220)
+    local: bool,
 }
 
 impl Painter {
@@ -108,7 +125,7 @@ impl Painter {
                     });
                 }
             }
-        } else {
+        } else if !(self.local && fill_local_bgra(&mut self.buf, w, h, index)) {
             fill_bgra(&mut self.buf, w, h, index);
         }
         let bmi = BITMAPINFO {
@@ -177,6 +194,137 @@ impl Painter {
     }
 }
 
+/// The second, independent way of showing the numbered picture (`--render d3d`, Task 028): a flip-model DXGI swap chain presented with a sync interval of 1.
+/// Unlike the GDI path it yields EVIDENCE of presentation: `GetFrameStatistics` reports which present was displayed and when (QPC time of its vertical blank).
+struct D3dPainter {
+    ctx: ID3D11DeviceContext,
+    sc: IDXGISwapChain1,
+    w: usize,
+    h: usize,
+    buf: Vec<u8>,
+    last_seen: u32,
+    local: bool,
+}
+
+impl D3dPainter {
+    fn new(hwnd: HWND, w: i32, h: i32, local: bool) -> Result<D3dPainter, String> {
+        let levels = [D3D_FEATURE_LEVEL_11_0];
+        let mut device: Option<ID3D11Device> = None;
+        let mut ctx: Option<ID3D11DeviceContext> = None;
+        // SAFETY: all pointers refer to live locals; a null adapter asks for the default hardware adapter.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+        }
+        .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+        let (Some(device), Some(ctx)) = (device, ctx) else {
+            return Err("no D3D11 device".into());
+        };
+        let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
+        // SAFETY: valid DXGI device; the adapter and its factory are plain COM queries.
+        let factory: IDXGIFactory2 = unsafe { dxgi.GetAdapter().and_then(|a| a.GetParent()) }
+            .map_err(|e| format!("IDXGIFactory2: {e}"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w as u32,
+            Height: h as u32,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+        // SAFETY: valid factory, device and window handle of this process; `desc` is a live local.
+        let sc =
+            unsafe { factory.CreateSwapChainForHwnd(&device, WinHwnd(hwnd), &desc, None, None) }
+                .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+        Ok(D3dPainter {
+            ctx,
+            sc,
+            w: w as usize,
+            h: h as usize,
+            buf: vec![0u8; (w * h * 4) as usize],
+            last_seen: 0,
+            local,
+        })
+    }
+
+    /// Draws picture `index` into the back buffer and presents it; returns the present count the swap chain assigned to it.
+    fn paint(&mut self, index: u32) -> u32 {
+        if !(self.local && fill_local_bgra(&mut self.buf, self.w, self.h, index)) {
+            fill_bgra(&mut self.buf, self.w, self.h, index);
+        }
+        // SAFETY: the back buffer belongs to this swap chain and has exactly `w * h * 4` bytes per `w * 4` row pitch; `buf` holds that many bytes and
+        // `UpdateSubresource` copies them before it returns.
+        unsafe {
+            if let Ok(bb) = self.sc.GetBuffer::<ID3D11Texture2D>(0) {
+                self.ctx.UpdateSubresource(
+                    &bb,
+                    0,
+                    None,
+                    self.buf.as_ptr().cast(),
+                    (self.w * 4) as u32,
+                    0,
+                );
+            }
+            let _ = self.sc.Present(1, DXGI_PRESENT(0));
+            self.sc.GetLastPresentCount().unwrap_or(0)
+        }
+    }
+
+    /// The statistics of the most recently displayed present, when it is a new one.
+    fn poll(&mut self) -> Option<DXGI_FRAME_STATISTICS> {
+        let mut st = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: valid swap chain; `st` is a live local.
+        if unsafe { self.sc.GetFrameStatistics(&mut st) }.is_ok()
+            && st.PresentCount != self.last_seen
+        {
+            self.last_seen = st.PresentCount;
+            Some(st)
+        } else {
+            None
+        }
+    }
+}
+
+/// The compositor's own counters (global, not per window): refresh rate and frames composed/dropped/missed/late. Used only as context of a trace.
+fn dwm_line(tag: &str) -> String {
+    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    // SAFETY: DWM_TIMING_INFO is plain old data; all-zero is valid and `cbSize` is set as the API requires.
+    let mut ti: DWM_TIMING_INFO = unsafe { std::mem::zeroed() };
+    ti.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    // SAFETY: a null window asks for the global composition timing; `ti` is a live local with its size set.
+    let hr = unsafe { DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut ti) };
+    if hr != 0 {
+        return format!("D,{tag},error,{hr:#x}\n");
+    }
+    // the struct is packed: the fields are copied out by value (a reference to a packed field would be misaligned)
+    let (num, den) = (ti.rateRefresh.uiNumerator, ti.rateRefresh.uiDenominator);
+    let (refresh, frame, dropped, missed, late) = (
+        ti.cRefresh,
+        ti.cFrame,
+        ti.cFramesDropped,
+        ti.cFramesMissed,
+        ti.cFramesLate,
+    );
+    format!("D,{tag},{num},{den},{refresh},{frame},{dropped},{missed},{late}\n")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nonce = arg_value(&args, "--nonce").unwrap_or_else(|| "0000000000000000".into());
@@ -187,10 +335,34 @@ fn main() {
     };
     let (w, h) = (num("--w", 1280) as i32, num("--h", 720) as i32);
     let hz = (num("--hz", 30) as u32).clamp(1, 240);
+    // `--repeat N`: every numbered picture is presented N times (evenly spread over its period) - the way a compositor that refreshes faster than the content
+    // delivers an UNCHANGED picture again (Task 028 round 2: a controlled reproduction of the 2-3 deliveries per picture seen in the heavy display state);
+    // the driver cannot pass options through, so the environment variable `MF_FIXTURE_REPEAT` is read as well
+    let repeat = (num(
+        "--repeat",
+        std::env::var("MF_FIXTURE_REPEAT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
+    ) as u32)
+        .clamp(1, 8);
     let seconds = (num("--seconds", 10) as u64).clamp(1, 400);
     let (x, y) = (num("--x", 0) as i32, num("--y", 0) as i32);
-    let decoy = arg_value(&args, "--pattern").as_deref() == Some("decoy");
+    let pattern = arg_value(&args, "--pattern")
+        .or_else(|| std::env::var("MF_FIXTURE_PATTERN").ok())
+        .unwrap_or_default();
+    let decoy = pattern == "decoy";
+    // `--pattern local` (or MF_FIXTURE_PATTERN=local, which the driver sets): the picture number lives only in small cells that the recorder's sparse
+    // fingerprint cannot see; everything else is one flat grey (Task 028 round 3, L-220)
+    let local = pattern == "local";
+    if local && !local_pattern_supported(w as usize, h as usize) {
+        eprintln!("the local pattern needs a picture of at least 512 x 256");
+        std::process::exit(2);
+    }
     let script = parse_script(&arg_value(&args, "--script").unwrap_or_default());
+    // `--render gdi|d3d` (default gdi: the source of Task 027) and `--trace <file>`: a bounded log of when every picture was painted/presented
+    let use_d3d = arg_value(&args, "--render").as_deref() == Some("d3d");
+    let trace_path = arg_value(&args, "--trace");
     if w < 512 || h < 64 || w % 2 != 0 || h % 2 != 0 || w > 3840 || h > 2160 {
         eprintln!("the window must be 512x64 .. 3840x2160 with even sides");
         std::process::exit(2);
@@ -250,11 +422,34 @@ fn main() {
         h,
         buf: vec![0u8; (w * h * 4) as usize],
         decoy,
+        local,
     };
+    let mut d3d = if use_d3d {
+        match D3dPainter::new(hwnd, w, h, local) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("the d3d renderer could not start: {e}");
+                std::process::exit(4);
+            }
+        }
+    } else {
+        None
+    };
+    let mut log = String::new();
     let t0 = Instant::now();
+    let t0_qpc = capture_win::clock::qpc_ns();
+    let abs = |at: Instant| t0_qpc + u64::try_from(at.duration_since(t0).as_nanos()).unwrap_or(0);
+    if trace_path.is_some() {
+        log.push_str(&format!(
+            "#fixture render={} hz={hz} w={w} h={h} t0_qpc_ns={t0_qpc}\n",
+            if use_d3d { "d3d" } else { "gdi" }
+        ));
+        log.push_str(&dwm_line("start"));
+    }
     let end = Duration::from_secs(seconds);
     let period = Duration::from_secs_f64(1.0 / f64::from(hz));
     let (mut next_index, mut late_ticks, mut max_late_us) = (0u32, 0u64, 0u128);
+    let mut sub = 0u32;
     let mut script_pos = 0usize;
     let mut closed = false;
     // SAFETY: MSG is plain old data; all-zero is a valid initial value for PeekMessageW to fill.
@@ -302,14 +497,30 @@ fn main() {
         if closed {
             break;
         }
-        let due = period * next_index;
+        let due = period * next_index + period * sub / repeat;
         if now >= due {
             let late = (now - due).as_micros();
             if late > u128::from(period.as_micros() as u64 / 2) {
                 late_ticks += 1;
             }
             max_late_us = max_late_us.max(late);
-            painter.paint(next_index);
+            let started = Instant::now();
+            let present_count = match d3d.as_mut() {
+                Some(p) => p.paint(next_index),
+                None => {
+                    painter.paint(next_index);
+                    0
+                }
+            };
+            if trace_path.is_some() && sub == 0 {
+                let finished = Instant::now();
+                log.push_str(&format!(
+                    "P,{next_index},{},{},{},{present_count}\n",
+                    abs(t0 + due),
+                    abs(started),
+                    abs(finished)
+                ));
+            }
             if next_index == 0 {
                 println!(
                     "READY pid={} hwnd={} nonce={nonce}",
@@ -317,14 +528,54 @@ fn main() {
                     hwnd as usize
                 );
             }
-            next_index += 1;
+            sub += 1;
+            if sub >= repeat {
+                sub = 0;
+                next_index += 1;
+            }
         } else {
             let wait = due - now;
-            if wait > Duration::from_millis(2) {
+            if let Some(p) = d3d.as_mut() {
+                // the presentation evidence is collected while waiting: one record per newly displayed present
+                if let Some(st) = p.poll() {
+                    log.push_str(&format!(
+                        "S,{},{},{},{},{}\n",
+                        st.PresentCount,
+                        st.PresentRefreshCount,
+                        st.SyncRefreshCount,
+                        capture_win::clock::ticks_to_ns(st.SyncQPCTime),
+                        abs(Instant::now())
+                    ));
+                }
+                std::thread::sleep(Duration::from_micros(400));
+            } else if wait > Duration::from_millis(2) {
                 std::thread::sleep(wait - Duration::from_millis(1));
             } else {
                 std::hint::spin_loop();
             }
+        }
+    }
+    if let Some(path) = &trace_path {
+        // the last presents are still on their way to the screen: collect their statistics for a moment, then write the log once
+        if let Some(p) = d3d.as_mut() {
+            let until = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < until {
+                if let Some(st) = p.poll() {
+                    log.push_str(&format!(
+                        "S,{},{},{},{},{}\n",
+                        st.PresentCount,
+                        st.PresentRefreshCount,
+                        st.SyncRefreshCount,
+                        capture_win::clock::ticks_to_ns(st.SyncQPCTime),
+                        abs(Instant::now())
+                    ));
+                }
+                std::thread::sleep(Duration::from_micros(400));
+            }
+        }
+        log.push_str(&dwm_line("end"));
+        if let Err(e) = std::fs::write(path, &log) {
+            eprintln!("the trace could not be written: {e}");
         }
     }
     if !closed {

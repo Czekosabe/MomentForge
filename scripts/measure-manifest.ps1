@@ -34,7 +34,11 @@ param(
     # the ordered set of all its files; any other folder: every .dll/.exe/.lib in it). NativeFiles: single files (e.g. the downloaded archive).
     [string[]]$NativeDirs = @(),
     [string[]]$NativeFiles = @(),
-    [switch]$NoEnvironment
+    [switch]$NoEnvironment,
+    # Task 028: Verify only. A manifest made on uncommitted code records the HEAD of that moment; when the SAME content was committed afterwards the HEAD differs
+    # while every recorded hash is identical. With this switch a HEAD that is a strict ANCESTOR of the current HEAD is accepted (and reported); everything
+    # else - a HEAD that is not an ancestor, an unknown commit, any changed hash - still fails. Without the switch the HEAD check stays exact.
+    [switch]$AllowAncestorHead
 )
 $ErrorActionPreference = 'Stop'
 # pwsh -File delivers an array argument as ONE comma-joined string: split explicitly (same rule as quality.ps1).
@@ -208,7 +212,15 @@ if ($m.natives) {
     foreach ($c in $curNat) { if (-not ($m.natives | Where-Object { $_.path -eq $c.path })) { $problems.Add("native component added: $($c.path)") } }
 }
 $headNow = Invoke-MfGit @('rev-parse', 'HEAD')
-if ($m.git.head -and $headNow -and $headNow -ne $m.git.head) { $problems.Add("git HEAD changed: $($m.git.head) -> $headNow") }
+if ($m.git.head -and $headNow -and $headNow -ne $m.git.head) {
+    $ancestor = $false
+    if ($AllowAncestorHead) {
+        & git -C $Root merge-base --is-ancestor $m.git.head $headNow 2>$null
+        $ancestor = ($LASTEXITCODE -eq 0)
+    }
+    if ($ancestor) { Write-Host "NOTE: git HEAD moved from $($m.git.head) to $headNow (an ancestor, accepted by -AllowAncestorHead); all recorded hashes are verified separately" }
+    else { $problems.Add("git HEAD changed: $($m.git.head) -> $headNow") }
+}
 if ($problems.Count) {
     $problems | ForEach-Object { Write-Host "MISMATCH: $_" }
     Write-Host ("manifest {0}: FAIL ({1} differences)" -f $m.run_id, $problems.Count)
