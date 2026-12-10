@@ -84,6 +84,9 @@ pub struct SyntheticConfig {
     /// Test hook: the writer starts taking pictures only after the simulated source has delivered everything (so pictures from after a loss are
     /// already queued when the writer learns about the loss). Needs a queue that holds the whole recording; never used by the product.
     pub hold_writer_until_source_done: bool,
+    /// Correct the clock drift of captured audio sources by resampling (Task 030; see `audio`): on by default in every caller, off only for a
+    /// placement-only control measurement.
+    pub audio_drift_correction: bool,
 }
 
 /// Upper bounds of the synthetic harness: memory stays bounded whatever the configuration says.
@@ -564,12 +567,20 @@ fn run_inner(
     // ---------------- captured audio: one thread places and writes every track
     let (tone_files, audio_worker) = if captured {
         let (origin, ctl) = (Arc::clone(&origin), Arc::clone(&track_ctl));
+        let drift_correction = cfg.audio_drift_correction;
         let files = std::mem::take(&mut pcm_files);
         let feeds = std::mem::take(&mut audio_feeds);
         let h = std::thread::Builder::new()
             .name("mf-audio-tracks".into())
             .spawn(move || {
-                audio::run_tracks(feeds, files, &origin, &ctl, audio::DEFAULT_TOLERANCE_FRAMES)
+                audio::run_tracks(
+                    feeds,
+                    files,
+                    &origin,
+                    &ctl,
+                    audio::DEFAULT_TOLERANCE_FRAMES,
+                    drift_correction,
+                )
             });
         match h {
             Ok(h) => (Vec::new(), Some(h)),
@@ -2051,6 +2062,7 @@ mod tests {
             encoder_stall_ms: 0,
             audio_write_limit_bytes: None,
             hold_writer_until_source_done: false,
+            audio_drift_correction: true,
         }
     }
 

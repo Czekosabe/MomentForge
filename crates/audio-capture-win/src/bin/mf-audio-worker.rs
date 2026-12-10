@@ -7,7 +7,11 @@
 //!                 (--src-label L --src-pid P --src-created FILETIME --src-exe PATH --src-sha SHA256)+     one group per track, in track order
 //!                 [--seconds 10] [--fps 30] [--video synthetic|window] [--w 640 --h 360]
 //!                 [--win-pid P --win-hwnd H --win-created FILETIME --win-nonce N] [--encoder nvenc|amf|openh264] [--kbps 4000] [--queue-packets 512]
+//!                 [--sim-source SPEC]... [--no-drift-correction]
 //! ```
+//! Task 030: `--sim-source` adds a track from a fully SIMULATED source with its own clock (`recording_core::audio_sim`; the spec is documented there),
+//! after the captured tracks - the controlled stand-in for an independent clock and for faults; its markers run on QPC. `--no-drift-correction` records
+//! with placement only (the control measurement of the correction).
 //! The parent of this worker is the controller: every source must be a child of it (controlled origin). Control: one line `STOP` on stdin ends the
 //! recording in an orderly way (end of stdin too). Output: `REFUSED <why>` (nothing recorded), `STARTED pid=..`, `ENDED <json>`. Exit code: 0 = finished
 //! without a fault and every track accounted, 1 = ended with a fault, 2 = bad command line, 3 = refused.
@@ -82,7 +86,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         arg_values(args, "--src-sha"),
     );
     let n = labels.len();
-    if n == 0
+    let sims = arg_values(args, "--sim-source");
+    if (n == 0 && sims.is_empty())
         || [pids.len(), createds.len(), exes.len(), shas.len()]
             .iter()
             .any(|l| *l != n)
@@ -148,6 +153,19 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
+    // the simulated sources (after the captured ones); their markers run on QPC through one paired reading of both clocks
+    let anchor = (
+        std::time::Instant::now(),
+        i128::from(capture_win::clock::qpc_ns()),
+    );
+    for spec in &sims {
+        let spec = recording_core::audio_sim::SimSpec::parse(spec)?;
+        feeds.push(Box::new(recording_core::audio_sim::SimFeed::new(
+            spec,
+            Some(anchor),
+        )));
+    }
+    let n = feeds.len();
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = Arc::clone(&stop);
@@ -226,6 +244,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             .transpose()
             .map_err(|_| "--audio-write-limit: invalid number")?,
         hold_writer_until_source_done: false,
+        audio_drift_correction: !args.iter().any(|a| a == "--no-drift-correction"),
     };
     println!("STARTED pid={} tracks={n} size={w}x{h}", std::process::id());
     let r = match run_live_with_audio(&cfg, video, feeds) {

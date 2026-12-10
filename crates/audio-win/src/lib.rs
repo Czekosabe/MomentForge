@@ -29,8 +29,8 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioClient, IAudioClock,
-    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-    eMultimedia, eRender,
+    IAudioRenderClient, IAudioStreamVolume, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume,
+    MMDeviceEnumerator, WAVEFORMATEX, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -333,6 +333,33 @@ impl Dev {
         unsafe { self.client.Reset() }.map_err(err("Reset"))
     }
 
+    /// Reads (never sets) the session and stream volume of this stream.
+    fn volumes(&self) -> Result<StreamVolume, String> {
+        // SAFETY: the client is initialised; GetService returns new references or an error.
+        let session: ISimpleAudioVolume =
+            unsafe { self.client.GetService() }.map_err(err("GetService(ISimpleAudioVolume)"))?;
+        // SAFETY: valid interface.
+        let session_master =
+            unsafe { session.GetMasterVolume() }.map_err(err("GetMasterVolume"))?;
+        // SAFETY: valid interface.
+        let session_muted = unsafe { session.GetMute() }
+            .map_err(err("GetMute"))?
+            .as_bool();
+        // SAFETY: as above.
+        let stream: IAudioStreamVolume =
+            unsafe { self.client.GetService() }.map_err(err("GetService(IAudioStreamVolume)"))?;
+        // SAFETY: valid interface.
+        let n = unsafe { stream.GetChannelCount() }.map_err(err("GetChannelCount"))?;
+        let mut stream_channels = vec![0f32; n.min(64) as usize];
+        // SAFETY: the slice has exactly as many elements as the channel count passed (bounded to 64; a stream has at most a handful).
+        unsafe { stream.GetAllVolumes(&mut stream_channels) }.map_err(err("GetAllVolumes"))?;
+        Ok(StreamVolume {
+            session_master,
+            session_muted,
+            stream_channels,
+        })
+    }
+
     fn clock_frames(&self) -> Result<(u64, u64), String> {
         let c = self.clock.as_ref().ok_or("no IAudioClock")?;
         let (mut pos, mut qpc) = (0u64, 0u64);
@@ -355,6 +382,7 @@ enum Cmd {
     Stop,
     Reset,
     Clock,
+    Volume,
     Quit,
 }
 
@@ -363,6 +391,17 @@ enum Reply {
     Unit,
     Frames(usize),
     Clock(u64, u64),
+    Volume(StreamVolume),
+}
+
+/// The volume settings of this output's OWN stream and session, as read (Task 030, L-232 diagnosis: never set).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamVolume {
+    /// `ISimpleAudioVolume` of the session (0..=1) and its mute state.
+    pub session_master: f32,
+    pub session_muted: bool,
+    /// `IAudioStreamVolume` of the stream: one factor per channel (0..=1).
+    pub stream_channels: Vec<f32>,
 }
 
 struct Req {
@@ -396,6 +435,7 @@ fn worker(id: Option<String>, rx: Receiver<Req>, init: Sender<Result<OpenInfo, S
                 Cmd::Stop => dev.stop().map(|()| Reply::Unit),
                 Cmd::Reset => dev.reset().map(|()| Reply::Unit),
                 Cmd::Clock => dev.clock_frames().map(|(f, q)| Reply::Clock(f, q)),
+                Cmd::Volume => dev.volumes().map(Reply::Volume),
                 Cmd::Quit => {
                     let _ = req.reply.send(Ok(Reply::Unit));
                     break;
@@ -481,6 +521,14 @@ impl WasapiOutput {
                 self.broken = true;
                 Err("the audio worker ended".into())
             }
+        }
+    }
+
+    /// The session and stream volume of this output, READ ONLY (Task 030 diagnosis of L-232; nothing is ever set).
+    pub fn stream_volume(&mut self) -> Result<StreamVolume, String> {
+        match self.call(Cmd::Volume)? {
+            Reply::Volume(v) => Ok(v),
+            other => Err(format!("unexpected reply {other:?}")),
         }
     }
 

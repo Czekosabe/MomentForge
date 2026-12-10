@@ -28,6 +28,18 @@
 //! `file_frames = placed_frames + lead_silence_frames + gap_silence_frames + tail_pad_frames`.
 //!
 //! A packet flagged silent is placed as zeros; its data is never read (the capture does not copy it).
+//!
+//! **Drift correction (Task 030, [`Placer::with_drift_correction`]):** placement alone corrects a clock that runs at another rate by dropping or inserting
+//! a block of more than [`DEFAULT_TOLERANCE_FRAMES`] frames whenever the error exceeds the tolerance - at 250 ppm a 2 ms jump of the waveform every
+//! 8 s. With correction enabled, each track also tracks the rate of its source with an exponentially weighted fit of `time = a + b * source position`
+//! (time constant [`CORRECTION_FIT_TAU`]; reset at a flagged discontinuity or when [`CORRECTION_OFF_LINE_RESET`] packets in a row lie off the fitted line -
+//! an isolated outlier is left out of the fit and counted; a placement event resets only the filtered placement error) and, once that fit is reliable (span >= 5 s, standard error
+//! <= 5 ppm) and shows |drift| >= [`CORRECTION_ENGAGE_PPM`], resamples the packets (cubic Hermite interpolation, streaming, about 2 frames of latency)
+//! by `1 + (fit_ppm - Kp * placement_error)` - the feed-forward of the fit plus a bounded proportional term that pulls the measured placement error
+//! back to zero. The correction is BOUNDED (|ppm| <= [`CORRECTION_MAX_PPM`]; a source outside the range is left to placement and counted); below
+//! [`CORRECTION_RELEASE_PPM`] it disengages and packets pass bit-exact again. It corrects RATE only: a constant offset of the start is placed exactly by
+//! the first packet (lead silence) and never resampled away. Every frame it adds or removes is counted, so the identity becomes
+//! `delivered_frames + correction_added_frames - correction_removed_frames = placed_frames + warmup_frames + overlap_dropped_frames + after_end_frames`.
 
 use crate::RecError;
 use std::collections::VecDeque;
@@ -47,6 +59,24 @@ pub const DEFAULT_TOLERANCE_FRAMES: u64 = 96;
 pub const HOLD: Duration = Duration::from_millis(500);
 /// Upper bound of the audio a track keeps in memory before it is written (placed but held, or received before the timeline exists): 3 s.
 pub const MAX_HELD_FRAMES: u64 = 3 * RATE as u64;
+/// Drift correction engages when the reliable fit shows at least this |drift| (ppm) ...
+pub const CORRECTION_ENGAGE_PPM: f64 = 20.0;
+/// ... and disengages below this one (hysteresis).
+pub const CORRECTION_RELEASE_PPM: f64 = 10.0;
+/// The largest rate correction (ppm): a source further off is left to placement (counted as out of range).
+pub const CORRECTION_MAX_PPM: f64 = 1000.0;
+/// Time constant of the rate fit of the correction.
+pub const CORRECTION_FIT_TAU: Duration = Duration::from_secs(20);
+/// The fit is reliable after this span of source time and below this standard error (ppm).
+const CORRECTION_MIN_SPAN_S: f64 = 5.0;
+const CORRECTION_MAX_SE_PPM: f64 = 5.0;
+/// Proportional term: ppm per frame of (filtered) placement error, bounded, and the time constant of that filter.
+const CORRECTION_KP_PPM_PER_FRAME: f64 = 4.0;
+const CORRECTION_P_MAX_PPM: f64 = 200.0;
+const CORRECTION_ERR_TAU_S: f64 = 1.0;
+/// An engaged correction disengages only after its applied rate stayed below [`CORRECTION_RELEASE_PPM`] this long (a drift that only crosses zero
+/// stays corrected).
+const CORRECTION_RELEASE_AFTER_S: f64 = 10.0;
 
 /// One packet of captured audio.
 #[derive(Debug, Clone, Default)]
@@ -116,6 +146,15 @@ pub struct AudioFeedStats {
     /// Packets (and their frames) discarded at the end of the source because no identity check covered them (their origin was not proven).
     pub unverified_dropped_packets: u64,
     pub unverified_dropped_frames: u64,
+    /// Failed identity checks (at most 1: the first failure ends the source for good, Task 030 L-238).
+    pub identity_failures: u64,
+    /// Level of the samples the source handed over (Task 030, L-232: the amplitude at the stage "received by the capture"): the largest |sample|, the
+    /// sum of squares and the number of samples (both channels; silent packets excluded).
+    pub sample_peak: u64,
+    pub sample_sumsq: u128,
+    pub sample_count: u64,
+    /// What the source could observe of its clock (Task 030, L-230), as a JSON object; empty when not observed.
+    pub clock: String,
 }
 
 /// An audio source of one track.
@@ -159,14 +198,32 @@ pub struct TrackCounters {
     pub max_absorbed_error_frames: u64,
     /// Frames in the finished track.
     pub file_frames: u64,
+    /// Drift correction (Task 030): frames the resampler added and removed, packets it resampled, how often it engaged, how often its fit was reset
+    /// (a flagged discontinuity or several packets in a row off the fitted line), packets of a source outside its range, and the largest and the last applied correction (milli-ppm).
+    pub correction_added_frames: u64,
+    pub correction_removed_frames: u64,
+    pub correction_packets: u64,
+    pub correction_engagements: u64,
+    pub correction_resets: u64,
+    pub correction_out_of_range_packets: u64,
+    pub correction_max_abs_mppm: u64,
+    pub correction_last_mppm: i64,
+    /// Samples the interpolation had to clip to the 16-bit range.
+    pub correction_clipped_samples: u64,
+    /// Packets whose time alone lay off the fitted line (left out of the fit; [`CORRECTION_OFF_LINE_RESET`] in a row reset it).
+    pub correction_outliers: u64,
+    /// Transitions back to pass-through: the first packet after a release is resampled once so the output lands exactly on the input grid (no skipped
+    /// frame, no jump of phase); its frames are counted in `correction_added_frames` / `correction_removed_frames`.
+    pub correction_release_packets: u64,
 }
 
 impl TrackCounters {
     /// Both identities of the module documentation hold.
     #[must_use]
     pub fn accounted(&self) -> bool {
-        self.delivered_frames
-            == self.placed_frames
+        self.delivered_frames + self.correction_added_frames
+            == self.correction_removed_frames
+                + self.placed_frames
                 + self.warmup_frames
                 + self.overlap_dropped_frames
                 + self.after_end_frames
@@ -244,6 +301,247 @@ impl DriftFit {
     }
 }
 
+/// Exponentially weighted least-squares fit of `time = a + b * position` (numerically stable running means; constant memory): the rate estimate of the
+/// drift correction. `lambda` forgets older points.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EwFit {
+    w: f64,
+    mx: f64,
+    my: f64,
+    sxx: f64,
+    sxy: f64,
+    syy: f64,
+    x0: u64,
+    y0: i128,
+    xmin: f64,
+    xmax: f64,
+    n: u64,
+}
+
+impl EwFit {
+    pub fn add(&mut self, position: u64, at_ns: i128, lambda: f64) {
+        if self.n == 0 {
+            self.x0 = position;
+            self.y0 = at_ns;
+        }
+        let x = position as f64 - self.x0 as f64;
+        let y = (at_ns - self.y0) as f64;
+        self.n += 1;
+        self.w = self.w * lambda + 1.0;
+        self.sxx *= lambda;
+        self.sxy *= lambda;
+        self.syy *= lambda;
+        let dx = x - self.mx;
+        let dy = y - self.my;
+        self.mx += dx / self.w;
+        self.my += dy / self.w;
+        self.sxx += dx * (x - self.mx);
+        self.sxy += dx * (y - self.my);
+        self.syy += dy * (y - self.my);
+        if self.n == 1 {
+            self.xmin = x;
+            self.xmax = x;
+        }
+        self.xmin = self.xmin.min(x);
+        self.xmax = self.xmax.max(x);
+    }
+
+    /// The time (ns, on the scale of [`EwFit::add`]) the fit expects for `position`, when computable.
+    #[must_use]
+    pub fn predict_ns(&self, position: u64) -> Option<i128> {
+        if self.n < 3 || self.sxx <= 0.0 {
+            return None;
+        }
+        let b = self.sxy / self.sxx;
+        let x = position as f64 - self.x0 as f64;
+        Some(self.y0 + (self.my + b * (x - self.mx)).round() as i128)
+    }
+
+    /// (drift in ppm against the time base, its standard error in ppm, the span of positions seen in frames), when computable.
+    #[must_use]
+    pub fn estimate(&self, nominal_rate: u32) -> Option<(f64, f64, f64)> {
+        if self.n < 3 || self.sxx <= 0.0 {
+            return None;
+        }
+        let b = self.sxy / self.sxx;
+        if b <= 0.0 {
+            return None;
+        }
+        let var = ((self.syy - self.sxy * b) / self.w).max(0.0);
+        let se_b = (var / self.sxx).sqrt();
+        let ppm = (1e9 / b / f64::from(nominal_rate) - 1.0) * 1e6;
+        Some((ppm, se_b / b * 1e6, self.xmax - self.xmin))
+    }
+}
+
+/// Streaming cubic Hermite (Catmull-Rom) resampler of interleaved stereo s16. Keeps the last three input frames; `p` is the input position of the next
+/// output frame in the coordinates `[history(3) | packet]`. While resampling it holds back one to two input frames (the interpolation needs the next
+/// ones); when it stops ([`Resampler::pass`]) it emits them before the packet, so a release never skips audio. In pass-through the packet itself is
+/// never copied or changed (bit-exact).
+#[derive(Debug, Clone, Default)]
+struct Resampler {
+    hist: [[f32; 2]; 3],
+    primed: bool,
+    /// The last packet was resampled: the frames from `p` to the end of the history are still owed.
+    active: bool,
+    p: f64,
+}
+
+/// One frame of `input` (interleaved stereo), or silence for a packet without data.
+fn frame_of(input: Option<&[i16]>, i: usize) -> [f32; 2] {
+    input.map_or([0.0; 2], |s| [f32::from(s[2 * i]), f32::from(s[2 * i + 1])])
+}
+
+fn interpolate(
+    x0: [f32; 2],
+    x1: [f32; 2],
+    x2: [f32; 2],
+    x3: [f32; 2],
+    f: f32,
+    out: &mut Vec<i16>,
+) -> u64 {
+    let mut clipped = 0;
+    for c in 0..2 {
+        let y = x1[c]
+            + 0.5
+                * f
+                * (x2[c] - x0[c]
+                    + f * (2.0 * x0[c] - 5.0 * x1[c] + 4.0 * x2[c] - x3[c]
+                        + f * (3.0 * (x1[c] - x2[c]) + x3[c] - x0[c])));
+        let r = y.round();
+        if !(-32768.0..=32767.0).contains(&r) {
+            clipped += 1;
+        }
+        out.push(r.clamp(-32768.0, 32767.0) as i16);
+    }
+    clipped
+}
+
+impl Resampler {
+    /// The last three input frames become the history.
+    fn remember(&mut self, input: Option<&[i16]>, n: usize) {
+        if !self.primed {
+            self.hist = [frame_of(input, 0); 3];
+            self.primed = true;
+            self.p = 3.0;
+        }
+        for k in 0..3 {
+            let back = 3 - k; // 3, 2, 1 frames from the end
+            self.hist[k] = if n >= back {
+                frame_of(input, n - back)
+            } else {
+                self.hist[k + n]
+            };
+        }
+    }
+
+    /// A packet of `n` frames (`None` = silence) that is NOT to be resampled. When the previous packet WAS resampled, the output stands between two
+    /// input frames (`p`) and one to two input frames are still owed: this one packet is the TRANSITION - it is resampled once more with the step that
+    /// lands exactly on the input grid at its last two frames (`s = (n + 1 - p) / m`, m = round(n + 1 - p): |s - 1| <= 0.5 / m, i.e. <= ~1000 ppm for
+    /// a 10 ms packet - a continuous rate, no jump of phase and no skipped frame), and its last two frames are copied exactly. Returns the output of the
+    /// transition (`Some`), or `None`: the packet passes untouched (bit-exact).
+    fn pass(&mut self, input: Option<&[i16]>, n: usize) -> Option<(Vec<i16>, u64)> {
+        let mut result = None;
+        if self.active && self.primed && n >= 3 {
+            let at = |i: usize| -> [f32; 2] {
+                if i < 3 {
+                    self.hist[i]
+                } else {
+                    frame_of(input, i - 3)
+                }
+            };
+            let p0 = self.p.max(1.0);
+            let target = (n + 1) as f64; // the index of frame n - 2 of the packet in [history(3) | packet]
+            let m = (target - p0).round().max(1.0) as usize;
+            let step = (target - p0) / m as f64;
+            let mut out = Vec::with_capacity(2 * (m + 2));
+            let mut clipped = 0;
+            for j in 0..m {
+                let p = p0 + j as f64 * step;
+                let i = (p.floor() as usize).min(n);
+                clipped += interpolate(
+                    at(i - 1),
+                    at(i),
+                    at(i + 1),
+                    at(i + 2),
+                    (p - i as f64) as f32,
+                    &mut out,
+                );
+            }
+            for i in [n + 1, n + 2] {
+                let f = at(i);
+                out.extend([f[0] as i16, f[1] as i16]);
+            }
+            result = Some((out, clipped));
+        }
+        self.active = false;
+        if n > 0 {
+            self.remember(input, n);
+        }
+        self.p = 3.0;
+        result
+    }
+
+    /// Resamples `n` frames (`input` interleaved, exactly `2 n` values; `None` = silence) with `step` input frames per output frame. Returns the output and
+    /// the number of clipped samples.
+    fn run(&mut self, input: Option<&[i16]>, n: usize, step: f64) -> (Vec<i16>, u64) {
+        if n == 0 {
+            return (Vec::new(), 0);
+        }
+        if !self.primed {
+            self.remember(input, 0);
+        }
+        let mut clipped = 0u64;
+        let len = 3 + n;
+        let at = |i: usize| -> [f32; 2] {
+            if i < 3 {
+                self.hist[i]
+            } else {
+                frame_of(input, i - 3)
+            }
+        };
+        let mut out = Vec::with_capacity(2 * (n + 2));
+        let mut p = self.p.max(1.0);
+        loop {
+            let i = p.floor() as usize;
+            if i + 2 >= len {
+                break;
+            }
+            clipped += interpolate(
+                at(i - 1),
+                at(i),
+                at(i + 1),
+                at(i + 2),
+                (p - i as f64) as f32,
+                &mut out,
+            );
+            p += step;
+        }
+        self.p = p - n as f64;
+        self.active = true;
+        self.remember(input, n);
+        (out, clipped)
+    }
+}
+
+/// The state of the drift correction of one track.
+#[derive(Debug, Clone, Default)]
+struct Corrector {
+    fit: EwFit,
+    err_f: f64,
+    engaged: bool,
+    ff_ppm: f64,
+    /// Seconds the applied correction has stayed below the release level (it disengages after `CORRECTION_RELEASE_AFTER_S`).
+    quiet_s: f64,
+    /// Consecutive packets whose time did not lie on the fitted line (an isolated one is ignored; [`CORRECTION_OFF_LINE_RESET`] in a row reset the fit).
+    off_line: u32,
+    rs: Resampler,
+}
+
+/// Consecutive packets off the fitted line (by more than the tolerance) after which the time line of the source is taken to have jumped and the fit starts
+/// over; a single outlier (a late scheduling of the capture) is left out of the fit and counted (`correction_outliers`).
+pub const CORRECTION_OFF_LINE_RESET: u32 = 3;
+
 /// A piece of a track that is ready to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
@@ -283,6 +581,7 @@ pub struct Placer {
     pub counters: TrackCounters,
     pub drift: DriftFit,
     finished: bool,
+    correction: Option<Corrector>,
 }
 
 impl Placer {
@@ -297,6 +596,156 @@ impl Placer {
             counters: TrackCounters::default(),
             drift: DriftFit::default(),
             finished: false,
+            correction: None,
+        }
+    }
+
+    /// A placer that also corrects the drift of its source's clock (see the module documentation).
+    #[must_use]
+    pub fn with_drift_correction(rate: u32, tolerance_frames: u64) -> Placer {
+        Placer {
+            correction: Some(Corrector::default()),
+            ..Placer::new(rate, tolerance_frames)
+        }
+    }
+
+    /// The correction applied now, in ppm (0 when not engaged).
+    #[must_use]
+    pub fn correction_ppm(&self) -> f64 {
+        self.counters.correction_last_mppm as f64 / 1000.0
+    }
+
+    /// Updates the rate estimate with one packet and resamples it when the correction is engaged.
+    fn correct(&mut self, p: AudioPacket, at_ns: Option<i128>, e: Option<i128>) -> AudioPacket {
+        let rate = f64::from(self.rate);
+        let first = self.end == 0 && self.counters.placed_frames == 0;
+        let (end, tolerance) = (self.end, self.tolerance);
+        let Some(c) = self.correction.as_mut() else {
+            return p;
+        };
+        let n = p.frames as usize;
+        let secs = n as f64 / rate;
+        let mut reset = p.discontinuity;
+        if let (Some(t), Some(e)) = (at_ns, e) {
+            if !first {
+                let err = (e - i128::from(end)) as f64;
+                if err.abs() > tolerance as f64 {
+                    // placement inserts or drops a block now: the error starts over (the rate of the source is unchanged, so the fit is kept)
+                    c.err_f = 0.0;
+                } else {
+                    c.err_f += (err - c.err_f) * (secs / CORRECTION_ERR_TAU_S).min(1.0);
+                }
+            }
+            // a packet off the fitted line: one alone is an outlier of the time stamp (left out of the fit, counted); several in a row mean the time
+            // line of the source itself jumped (its position and its time no longer lie on the line): the fit starts over
+            let tolerance_ns = i128::from(tolerance) * 1_000_000_000 / i128::from(self.rate);
+            let off = c
+                .fit
+                .predict_ns(p.device_position)
+                .is_some_and(|y| (y - t).abs() > tolerance_ns);
+            c.off_line = if off { c.off_line + 1 } else { 0 };
+            if c.off_line >= CORRECTION_OFF_LINE_RESET {
+                reset = true;
+            }
+            if reset {
+                c.fit = EwFit::default();
+                c.err_f = 0.0;
+                c.off_line = 0;
+                c.engaged = false;
+                self.counters.correction_resets += 1;
+            }
+            if off && !reset {
+                self.counters.correction_outliers += 1;
+            } else {
+                c.fit.add(
+                    p.device_position,
+                    t,
+                    (-secs / CORRECTION_FIT_TAU.as_secs_f64()).exp(),
+                );
+            }
+        } else if reset {
+            c.fit = EwFit::default();
+            c.err_f = 0.0;
+            c.off_line = 0;
+            c.engaged = false;
+            self.counters.correction_resets += 1;
+        }
+        // not (yet) reliable: an engaged correction keeps its last rate until the fit is reliable again or reset
+        if let Some((ppm, se, span)) = c.fit.estimate(self.rate)
+            && span >= CORRECTION_MIN_SPAN_S * rate
+            && se <= CORRECTION_MAX_SE_PPM
+        {
+            if ppm.abs() > CORRECTION_MAX_PPM {
+                c.engaged = false;
+                self.counters.correction_out_of_range_packets += 1;
+            } else if !c.engaged && ppm.abs() >= CORRECTION_ENGAGE_PPM {
+                c.engaged = true;
+                c.quiet_s = 0.0;
+                self.counters.correction_engagements += 1;
+            }
+            c.ff_ppm = ppm;
+        }
+        let mut applied = if c.engaged {
+            let pterm = (CORRECTION_KP_PPM_PER_FRAME * c.err_f)
+                .clamp(-CORRECTION_P_MAX_PPM, CORRECTION_P_MAX_PPM);
+            (c.ff_ppm - pterm).clamp(-CORRECTION_MAX_PPM, CORRECTION_MAX_PPM)
+        } else {
+            0.0
+        };
+        if c.engaged {
+            c.quiet_s = if applied.abs() < CORRECTION_RELEASE_PPM {
+                c.quiet_s + secs
+            } else {
+                0.0
+            };
+            if c.quiet_s >= CORRECTION_RELEASE_AFTER_S {
+                c.engaged = false;
+                applied = 0.0;
+            }
+        }
+        let has_data = !p.silent && p.samples.len() >= n * CHANNELS as usize;
+        let input = if has_data { Some(&p.samples[..]) } else { None };
+        if !c.engaged {
+            // pass-through: the packet is untouched (the resampler remembers its end for a seamless start) - except the first packet after a
+            // release, which is the transition back onto the input grid (Resampler::pass; its frames are counted like any resampled packet)
+            self.counters.correction_last_mppm = 0;
+            let Some((out, clipped)) = c.rs.pass(input, n) else {
+                return p;
+            };
+            let m = out.len() / CHANNELS as usize;
+            self.counters.correction_release_packets += 1;
+            self.counters.correction_clipped_samples += clipped;
+            if m > n {
+                self.counters.correction_added_frames += (m - n) as u64;
+            } else {
+                self.counters.correction_removed_frames += (n - m) as u64;
+            }
+            return AudioPacket {
+                frames: u32::try_from(m).unwrap_or(u32::MAX),
+                samples: out,
+                silent: false,
+                ..p
+            };
+        }
+        let (out, clipped) = c.rs.run(input, n, 1.0 + applied * 1e-6);
+        let m = out.len() / CHANNELS as usize;
+        self.counters.correction_packets += 1;
+        self.counters.correction_clipped_samples += clipped;
+        if m > n {
+            self.counters.correction_added_frames += (m - n) as u64;
+        } else {
+            self.counters.correction_removed_frames += (n - m) as u64;
+        }
+        let mppm = (applied * 1000.0).round() as i64;
+        self.counters.correction_last_mppm = mppm;
+        self.counters.correction_max_abs_mppm = self
+            .counters
+            .correction_max_abs_mppm
+            .max(mppm.unsigned_abs());
+        AudioPacket {
+            frames: u32::try_from(m).unwrap_or(u32::MAX),
+            samples: if has_data { out } else { Vec::new() },
+            ..p
         }
     }
 
@@ -364,23 +813,34 @@ impl Placer {
             return;
         }
         self.count_delivery(&p);
+        if p.frames == 0 {
+            return;
+        }
+        let at_ns = if p.timestamp_error { None } else { at_ns };
+        // round(t * rate / 1e9), exact in integers
+        let expected = at_ns.map(|t| {
+            let num = t * i128::from(self.rate);
+            if num >= 0 {
+                (num + 500_000_000) / 1_000_000_000
+            } else {
+                (num - 500_000_000) / 1_000_000_000
+            }
+        });
+        if let Some(t) = at_ns {
+            self.drift.add(p.device_position, t);
+        }
+        let mut p = p;
+        if self.correction.is_some() {
+            p = self.correct(p, at_ns, expected);
+        }
         let n = u64::from(p.frames);
         if n == 0 {
             return;
         }
-        let at_ns = if p.timestamp_error { None } else { at_ns };
         let mut skip = 0u64;
-        match at_ns {
+        match expected {
             None => self.counters.untimed_packets += 1,
-            Some(t) => {
-                self.drift.add(p.device_position, t);
-                // round(t * rate / 1e9), exact in integers
-                let num = t * i128::from(self.rate);
-                let e = if num >= 0 {
-                    (num + 500_000_000) / 1_000_000_000
-                } else {
-                    (num - 500_000_000) / 1_000_000_000
-                };
+            Some(e) => {
                 if e + i128::from(n) <= 0 {
                     self.counters.warmup_frames += n;
                     return;
@@ -623,11 +1083,18 @@ pub fn run_tracks<W: std::io::Write>(
     origin: &std::sync::OnceLock<Instant>,
     ctl: &TrackControl,
     tolerance_frames: u64,
+    drift_correction: bool,
 ) -> Vec<AudioTrackReport> {
     use std::sync::atomic::Ordering;
     let n = feeds.len();
     let mut placers: Vec<Placer> = (0..n)
-        .map(|_| Placer::new(RATE, tolerance_frames))
+        .map(|_| {
+            if drift_correction {
+                Placer::with_drift_correction(RATE, tolerance_frames)
+            } else {
+                Placer::new(RATE, tolerance_frames)
+            }
+        })
         .collect();
     let mut pre: Vec<VecDeque<AudioPacket>> = (0..n).map(|_| VecDeque::new()).collect();
     let mut pre_frames = vec![0u64; n];
@@ -1183,6 +1650,7 @@ mod tests {
             &origin,
             &ctl,
             DEFAULT_TOLERANCE_FRAMES,
+            true,
         );
         assert_eq!(reps.len(), 2);
         for r in &reps {
@@ -1219,6 +1687,7 @@ mod tests {
             &origin,
             &ctl,
             DEFAULT_TOLERANCE_FRAMES,
+            true,
         );
         assert_eq!(reps[0].counters.warmup_frames, 480_000);
         assert_eq!(reps[0].counters.file_frames, 0);
@@ -1243,7 +1712,14 @@ mod tests {
         })];
         let ctl = TrackControl::default();
         *ctl.target.lock().expect("lock") = Some(48_000);
-        let reps = run_tracks(feeds, vec![Full], &origin, &ctl, DEFAULT_TOLERANCE_FRAMES);
+        let reps = run_tracks(
+            feeds,
+            vec![Full],
+            &origin,
+            &ctl,
+            DEFAULT_TOLERANCE_FRAMES,
+            true,
+        );
         assert!(
             reps[0]
                 .fault
@@ -1280,5 +1756,504 @@ mod tests {
             ..AudioPacket::default()
         };
         assert!(check_packet(&bad).is_err());
+    }
+
+    // ---------------------------------------------------------------- drift correction (Task 030), deterministic, simulated clocks only
+
+    use crate::audio_sim::{SimSource, SimSpec};
+
+    #[derive(Debug, Default)]
+    struct SimRun {
+        counters: TrackCounters,
+        /// gap + overlap events after the warm-up
+        events_after_warm: u64,
+        /// largest |expected start - track end| (frames) after the warm-up, and at the end
+        max_err_after_warm: f64,
+        final_err: f64,
+        /// signal-to-residual ratio of the last second against a pure tone of the expected frequency (dB)
+        snr_db: f64,
+        /// largest jump between neighbouring samples of channel 0 (absolute)
+        max_step: f64,
+        lead: u64,
+        held_max: u64,
+        out_hash: u64,
+    }
+
+    fn sim_run(spec: SimSpec, secs: f64, correct: bool, warm_s: f64, offset_ms: u64) -> SimRun {
+        let r = sim_run_inner(spec.clone(), secs, correct, warm_s, offset_ms);
+        // the evidence of the report (cargo test -- --nocapture): measured values, never asserted beyond the test's own criteria
+        eprintln!(
+            "DRIFT-EVIDENCE ppm={} vary={} jitter_us={} secs={secs} correct={correct} events_after_warm={} max_err_after_warm_frames={:.1} final_err_frames={:.1} snr_db={:.1} max_step={:.0} natural_step={:.0} added={} removed={} engagements={} resets={} max_ppm={:.1} held_max={}",
+            spec.ppm,
+            spec.vary_ppm,
+            spec.jitter_us,
+            r.events_after_warm,
+            r.max_err_after_warm,
+            r.final_err,
+            r.snr_db,
+            r.max_step,
+            natural_step(spec.hz),
+            r.counters.correction_added_frames,
+            r.counters.correction_removed_frames,
+            r.counters.correction_engagements,
+            r.counters.correction_resets,
+            r.counters.correction_max_abs_mppm as f64 / 1000.0,
+            r.held_max
+        );
+        r
+    }
+
+    fn sim_run_inner(
+        spec: SimSpec,
+        secs: f64,
+        correct: bool,
+        warm_s: f64,
+        offset_ms: u64,
+    ) -> SimRun {
+        let hz = spec.hz;
+        let mut src = SimSource::new(spec, 0);
+        let mut pl = if correct {
+            Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES)
+        } else {
+            Placer::new(RATE, DEFAULT_TOLERANCE_FRAMES)
+        };
+        let off = i128::from(offset_ms) * 1_000_000;
+        let mut r = SimRun::default();
+        let mut warm_events: Option<u64> = None;
+        let mut prev: Option<i16> = None;
+        let mut tail: VecDeque<i16> = VecDeque::new();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut consume = |segs: Vec<Segment>, r: &mut SimRun| {
+            for sg in segs {
+                let ch0: Vec<i16> = match sg {
+                    Segment::Data(v) => v.iter().step_by(2).copied().collect(),
+                    Segment::Silence(n) => vec![0; n as usize],
+                };
+                for x in ch0 {
+                    if let Some(p) = prev {
+                        r.max_step = r.max_step.max((f64::from(x) - f64::from(p)).abs());
+                    }
+                    prev = Some(x);
+                    hash = (hash ^ (x as u16 as u64)).wrapping_mul(0x100_0000_01b3);
+                    tail.push_back(x);
+                    if tail.len() > RATE as usize {
+                        tail.pop_front();
+                    }
+                }
+            }
+        };
+        let mut last_true = 0.0;
+        while src.next_time_ns() < secs * 1e9 {
+            let t_true = src.next_time_ns();
+            last_true = t_true;
+            let (p, at) = src.packet();
+            let at = at.map(|a| a.round() as i128 + off);
+            if let Some(a) = at
+                && !p.timestamp_error
+                && pl.end() > 0
+            {
+                let e = (a * i128::from(RATE) + 500_000_000).div_euclid(1_000_000_000);
+                let err = (e - i128::from(pl.end())) as f64;
+                if t_true >= warm_s * 1e9 {
+                    r.max_err_after_warm = r.max_err_after_warm.max(err.abs());
+                    warm_events.get_or_insert(pl.counters.gap_events + pl.counters.overlap_events);
+                }
+                r.final_err = err;
+            }
+            pl.place(p, at);
+            r.held_max = r.held_max.max(pl.held_frames());
+            let limit = pl.end().saturating_sub(RATE as u64 / 2);
+            let segs = pl.take_ready(limit);
+            consume(segs, &mut r);
+        }
+        let target = ((last_true + off as f64) * f64::from(RATE) / 1e9) as u64;
+        let segs = pl.finish(target);
+        consume(segs, &mut r);
+        r.counters = pl.counters;
+        r.lead = pl.counters.lead_silence_frames;
+        r.events_after_warm = (pl.counters.gap_events + pl.counters.overlap_events)
+            - warm_events.unwrap_or(pl.counters.gap_events + pl.counters.overlap_events);
+        r.out_hash = hash;
+        // the last second before the padded end: fit a sine of the frequency the source has in true time (the frequency scan finds it within 0.01 Hz)
+        let v: Vec<f64> = tail.iter().map(|x| f64::from(*x)).collect();
+        let v = &v[v.len().saturating_sub(24_000 + 4800)..v.len().saturating_sub(4800)];
+        // search of the frequency in three steps (10, 0.5 and 0.02 ppm): a 1 ppm error of the model alone would limit the ratio to about 55 dB
+        let mut best = 0.0f64;
+        for (span, step) in [(300.0, 10.0), (10.0, 0.5), (0.5, 0.02)] {
+            let centre = best;
+            let k = (span / step) as i32;
+            best = (-k..=k)
+                .map(|i| centre + f64::from(i) * step)
+                .map(|ppm| (sine_snr(v, hz * (1.0 + ppm * 1e-6)), ppm))
+                .fold((f64::MIN, 0.0), |a, b| if b.0 > a.0 { b } else { a })
+                .1;
+        }
+        r.snr_db = sine_snr(v, hz * (1.0 + best * 1e-6));
+        r
+    }
+
+    /// Least-squares fit of a + b sin + c cos at `hz`: signal energy over residual energy, dB.
+    fn sine_snr(v: &[f64], hz: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * hz / f64::from(RATE);
+        let (mut ss, mut cc, mut sc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        for (i, y) in v.iter().enumerate() {
+            let (s, c) = (w * i as f64).sin_cos();
+            let y = y - mean;
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+            ys += y * s;
+            yc += y * c;
+        }
+        let d = ss * cc - sc * sc;
+        let b = (ys * cc - yc * sc) / d;
+        let c = (yc * ss - ys * sc) / d;
+        let (mut sig, mut res) = (0.0, 0.0);
+        for (i, y) in v.iter().enumerate() {
+            let (s, cs) = (w * i as f64).sin_cos();
+            let f = b * s + c * cs;
+            sig += f * f;
+            res += (y - mean - f).powi(2);
+        }
+        10.0 * (sig / res.max(1e-9)).log10()
+    }
+
+    fn spec(ppm: f64) -> SimSpec {
+        SimSpec {
+            ppm,
+            hz: 1500.0,
+            jitter_us: 200,
+            ..SimSpec::default()
+        }
+    }
+
+    /// Largest step of a clean tone of `hz` at -30 dBFS between neighbouring samples.
+    fn natural_step(hz: f64) -> f64 {
+        10f64.powf(-30.0 / 20.0)
+            * 32767.0
+            * 2.0
+            * (std::f64::consts::PI * hz / f64::from(RATE)).sin()
+    }
+
+    #[test]
+    fn drift_correction_keeps_the_track_on_the_timeline_without_jumps_at_plus_minus_50_100_250_ppm()
+    {
+        for ppm in [-250.0, -100.0, -50.0, 50.0, 100.0, 250.0] {
+            let secs = 240.0;
+            let r = sim_run(spec(ppm), secs, true, 60.0, 0);
+            let c = r.counters;
+            assert!(c.accounted(), "{ppm}: {c:?}");
+            assert_eq!(
+                r.events_after_warm, 0,
+                "{ppm}: placement events after 60 s: {r:?}"
+            );
+            assert!(r.max_err_after_warm <= 48.0, "{ppm}: {r:?}");
+            assert!(c.correction_engagements >= 1, "{ppm}: {c:?}");
+            // net frames removed = what the faster clock delivered beyond the timeline (from the engagement on): within 5 % + 1 s of drift
+            let net = c.correction_removed_frames as f64 - c.correction_added_frames as f64;
+            let ideal = ppm * 1e-6 * f64::from(RATE) * secs;
+            assert!(
+                (net - ideal).abs()
+                    <= 0.05 * ideal.abs() + ppm.abs() * 1e-6 * f64::from(RATE) * 30.0,
+                "{ppm}: net {net} vs ideal {ideal}"
+            );
+            assert!(r.snr_db >= 60.0, "{ppm}: SNR {} dB", r.snr_db);
+            assert!(
+                r.max_step <= 1.2 * natural_step(1500.0) + 1.0,
+                "{ppm}: a jump of {} (natural {})",
+                r.max_step,
+                natural_step(1500.0)
+            );
+            assert!(c.correction_max_abs_mppm <= (CORRECTION_MAX_PPM * 1000.0) as u64);
+            assert_eq!(c.correction_clipped_samples, 0);
+            assert!(r.held_max <= MAX_HELD_FRAMES);
+        }
+    }
+
+    #[test]
+    fn without_drift_the_correction_never_engages_and_the_track_is_bit_exact() {
+        let a = sim_run(spec(0.0), 120.0, true, 30.0, 0);
+        let b = sim_run(spec(0.0), 120.0, false, 30.0, 0);
+        assert_eq!(a.counters.correction_engagements, 0);
+        assert_eq!(a.counters.correction_packets, 0);
+        assert_eq!(
+            (
+                a.counters.correction_added_frames,
+                a.counters.correction_removed_frames
+            ),
+            (0, 0)
+        );
+        assert_eq!(a.out_hash, b.out_hash, "pass-through must be bit-exact");
+        assert_eq!(a.events_after_warm, 0);
+        // 10 ppm (below the engagement threshold): placement alone, no resampling
+        let c = sim_run(spec(10.0), 120.0, true, 30.0, 0);
+        assert_eq!(c.counters.correction_packets, 0);
+        assert!(c.counters.accounted());
+    }
+
+    #[test]
+    fn placement_alone_corrects_250_ppm_only_by_counted_jumps_of_the_waveform() {
+        // the evidence for the correction: the same source without it
+        let r = sim_run(spec(250.0), 240.0, false, 60.0, 0);
+        assert!(r.counters.accounted());
+        assert!(
+            r.events_after_warm >= 10,
+            "250 ppm = 12 frames/s: a 96-frame correction about every 8 s: {r:?}"
+        );
+        assert!(
+            r.max_step > 2.0 * natural_step(1500.0),
+            "each correction is a jump of the waveform: {} vs {}",
+            r.max_step,
+            natural_step(1500.0)
+        );
+    }
+
+    #[test]
+    fn a_long_virtual_timeline_at_250_ppm_stays_aligned_and_bounded() {
+        // one hour of a simulated source (fully synthetic; no real run is longer than 300 s)
+        let r = sim_run(spec(250.0), 3600.0, true, 60.0, 0);
+        let c = r.counters;
+        assert!(c.accounted(), "{c:?}");
+        assert_eq!(r.events_after_warm, 0, "{r:?}");
+        assert!(
+            r.max_err_after_warm <= 48.0 && r.final_err.abs() <= 24.0,
+            "{r:?}"
+        );
+        assert!(r.held_max <= MAX_HELD_FRAMES);
+        assert!(r.snr_db >= 60.0, "SNR {}", r.snr_db);
+    }
+
+    #[test]
+    fn a_variable_drift_is_followed() {
+        let r = sim_run(
+            SimSpec {
+                vary_ppm: 150.0,
+                vary_period_s: 120.0,
+                ..spec(0.0)
+            },
+            600.0,
+            true,
+            60.0,
+            0,
+        );
+        assert!(r.counters.accounted());
+        assert!(r.events_after_warm <= 2, "{r:?}");
+        assert!(
+            r.max_err_after_warm <= f64::from(DEFAULT_TOLERANCE_FRAMES as u32),
+            "{r:?}"
+        );
+        assert!(r.counters.correction_engagements >= 1);
+    }
+
+    #[test]
+    fn a_sudden_discontinuity_is_one_counted_gap_and_the_correction_starts_over() {
+        let sp = spec(100.0);
+        // drive the discontinuity directly on the generator: 50 ms of source frames never delivered at 120 s
+        let mut src = SimSource::new(sp, 0);
+        let mut pl = Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES);
+        let mut done = false;
+        let mut max_err_late = 0.0f64;
+        while src.next_time_ns() < 300e9 {
+            if !done && src.next_time_ns() >= 120e9 {
+                src.skip_ms(50);
+                done = true;
+            }
+            let t_true = src.next_time_ns();
+            let (p, at) = src.packet();
+            let at = at.map(|a| a.round() as i128);
+            if let Some(a) = at
+                && t_true >= 200e9
+            {
+                let e = (a * i128::from(RATE) + 500_000_000).div_euclid(1_000_000_000);
+                max_err_late = max_err_late.max((e - i128::from(pl.end())).abs() as f64);
+            }
+            pl.place(p, at);
+            let l = pl.end().saturating_sub(24_000);
+            let _ = pl.take_ready(l);
+        }
+        let _ = pl.finish(pl.end());
+        let c = pl.counters;
+        assert!(c.accounted(), "{c:?}");
+        assert_eq!(c.gap_events, 1, "{c:?}");
+        // 50 ms at 100 ppm, give or take the resampler latency
+        assert!((c.gap_silence_frames as i64 - 2400).abs() <= 8, "{c:?}");
+        assert!(
+            c.correction_resets >= 1 && c.correction_engagements >= 2,
+            "resets {} engagements {}",
+            c.correction_resets,
+            c.correction_engagements
+        );
+        assert!(max_err_late <= 48.0, "{max_err_late}");
+    }
+
+    #[test]
+    fn unreliable_time_stamps_neither_break_the_accounting_nor_drive_the_correction_out_of_its_range()
+     {
+        // jitter of +-1.5 ms (inside the tolerance): the fit still converges
+        let r = sim_run(
+            SimSpec {
+                jitter_us: 1500,
+                ..spec(250.0)
+            },
+            240.0,
+            true,
+            90.0,
+            0,
+        );
+        assert!(r.counters.accounted());
+        assert_eq!(r.events_after_warm, 0, "{r:?}");
+        assert!(r.counters.correction_max_abs_mppm <= 1_000_000);
+        // flagged and missing time stamps: the packets continue the track, the fit ignores them
+        let mut src = SimSource::new(spec(250.0), 0);
+        let mut pl = Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES);
+        while src.next_time_ns() < 120e9 {
+            let t = src.next_time_ns();
+            if (60e9..60.5e9).contains(&t) {
+                src.set_untimed(10);
+                src.set_timestamp_error(10);
+            }
+            let (p, at) = src.packet();
+            pl.place(p, at.map(|a| a.round() as i128));
+            let l = pl.end().saturating_sub(24_000);
+            let _ = pl.take_ready(l);
+        }
+        let _ = pl.finish(pl.end());
+        assert!(pl.counters.accounted(), "{:?}", pl.counters);
+        assert!(pl.counters.untimed_packets >= 10 && pl.counters.timestamp_errors >= 10);
+        assert_eq!(
+            pl.counters.gap_events + pl.counters.overlap_events,
+            0,
+            "{:?}",
+            pl.counters
+        );
+        // a source 2000 ppm off: beyond the range - left to placement, counted, never resampled by more than the bound
+        let r = sim_run(spec(2000.0), 60.0, true, 30.0, 0);
+        assert!(r.counters.accounted());
+        assert!(
+            r.counters.correction_out_of_range_packets > 0,
+            "{:?}",
+            r.counters
+        );
+        assert_eq!(r.counters.correction_packets, 0);
+    }
+
+    #[test]
+    fn isolated_time_stamp_outliers_neither_reset_the_fit_nor_stop_the_correction() {
+        // review of Task 030: one packet 3 ms late every 5 s (a late scheduling of the capture) must not throw the fit away each time
+        let mut src = SimSource::new(spec(250.0), 0);
+        let mut pl = Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES);
+        let mut k = 0u64;
+        while src.next_time_ns() < 240e9 {
+            let t = src.next_time_ns();
+            let (p, at) = src.packet();
+            k += 1;
+            let late = t > 10e9 && k.is_multiple_of(500);
+            pl.place(
+                p,
+                at.map(|a| a.round() as i128 + if late { 3_000_000 } else { 0 }),
+            );
+            let l = pl.end().saturating_sub(24_000);
+            let _ = pl.take_ready(l);
+        }
+        let _ = pl.finish(pl.end());
+        let c = pl.counters;
+        assert!(c.accounted(), "{c:?}");
+        assert!(c.correction_outliers >= 40, "{c:?}");
+        assert_eq!(c.correction_resets, 0, "{c:?}");
+        assert_eq!(c.correction_engagements, 1, "{c:?}");
+        // the correction stays engaged at the rate of the source (the outliers themselves are still placement events of the placer)
+        assert!(
+            (c.correction_last_mppm as f64 / 1000.0 - 250.0).abs() <= 25.0,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn a_release_of_the_correction_emits_the_frames_the_resampler_held_and_never_skips_audio() {
+        // review of Task 030: switching from resampling to pass-through must continue the waveform
+        let tone = |i: usize| -> [i16; 2] {
+            let v = (10f64.powf(-30.0 / 20.0)
+                * 32767.0
+                * (2.0 * std::f64::consts::PI * 1500.0 * i as f64 / f64::from(RATE)).sin())
+            .round() as i16;
+            [v, v]
+        };
+        let n = 480;
+        for step in [1.0 + 250e-6, 1.0 - 250e-6, 1.0 + 1000e-6] {
+            let mut rs = Resampler::default();
+            let mut out: Vec<i16> = Vec::new();
+            let mut transitions = 0;
+            for k in 0..40usize {
+                let packet: Vec<i16> = (0..n).flat_map(|i| tone(k * n + i)).collect();
+                if k < 20 {
+                    out.extend(rs.run(Some(&packet), n, step).0);
+                } else if let Some((t, _)) = rs.pass(Some(&packet), n) {
+                    transitions += 1;
+                    // the transition ends on the grid: its last two frames are the packet's own
+                    assert_eq!(&t[t.len() - 4..], &packet[2 * n - 4..], "{step}");
+                    out.extend(t);
+                } else {
+                    out.extend_from_slice(&packet);
+                }
+            }
+            assert_eq!(transitions, 1, "{step}");
+            let ch0: Vec<f64> = out.iter().step_by(2).map(|x| f64::from(*x)).collect();
+            let max_step = ch0
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                max_step <= 1.2 * natural_step(1500.0) + 1.0,
+                "{step}: a jump of {max_step}"
+            );
+            // nothing skipped: the output is the resampled half plus the untouched half, within one frame (the transition rounds its count)
+            let ideal = 20.0 * n as f64 / step + 20.0 * n as f64;
+            assert!(
+                (ch0.len() as f64 - ideal).abs() <= 1.0,
+                "{step}: {} vs {ideal}",
+                ch0.len()
+            );
+            // and the untouched half is bit-exact: the last packet is the input itself
+            let last: Vec<i16> = (0..n).flat_map(|i| tone(39 * n + i)).collect();
+            assert_eq!(&out[out.len() - 2 * n..], &last[..], "{step}");
+        }
+        // a silent packet right after the release is the transition: data (the tone owed from before, then zeros), counted once
+        let mut pl = Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES);
+        let c = pl.correction.as_mut().unwrap();
+        let packet: Vec<i16> = (0..n).flat_map(tone).collect();
+        let _ = c.rs.run(Some(&packet), n, 1.0 + 250e-6);
+        let p = AudioPacket {
+            frames: n as u32,
+            samples: Vec::new(),
+            silent: true,
+            at: None,
+            device_position: n as u64,
+            discontinuity: false,
+            timestamp_error: false,
+        };
+        let q = pl.correct(p, None, None);
+        assert!(!q.silent && q.samples.len() == 2 * q.frames as usize);
+        assert!((q.frames as usize).abs_diff(n) <= 2, "{}", q.frames);
+        assert!(
+            q.samples[..4].iter().any(|x| *x != 0),
+            "the owed tone comes first"
+        );
+        assert!(q.samples[2 * 8..].iter().all(|x| *x == 0));
+        assert_eq!(pl.counters.correction_release_packets, 1);
+    }
+
+    #[test]
+    fn a_late_source_keeps_its_exact_start_offset_and_only_its_rate_is_corrected() {
+        let r = sim_run(spec(-100.0), 180.0, true, 60.0, 3000);
+        // exactly at the time stamp of the first packet, which carries the simulated jitter (+-200 us = +-9.6 frames)
+        assert!(
+            r.lead.abs_diff(3 * u64::from(RATE)) <= 10,
+            "the start offset is placed exactly, never resampled away: {}",
+            r.lead
+        );
+        assert!(r.counters.accounted());
+        assert_eq!(r.events_after_warm, 0, "{r:?}");
+        assert!(r.counters.correction_added_frames > r.counters.correction_removed_frames);
     }
 }

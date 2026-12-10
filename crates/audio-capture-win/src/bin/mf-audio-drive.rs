@@ -7,8 +7,38 @@
 //! mf-audio-drive <scenario> --ffmpeg F --ffprobe P --out DIR [--seconds 10 (1..=280)] [--fps 30] [--encoder nvenc] [--w 1280 --h 720]
 //! scenarios: a-alone b-alone ab abc child stop-one patterns late repeat av video-lost
 //!            neg-not-allowed neg-wrong-created neg-dead neg-wrong-hash neg-uncontrolled neg-same-twice exit-early fault-disk
+//!            Task 030: neg-orphan sim-drift sim-drift-nocorr (--sim-ppm P, |P| <= 300) sim-fault (--sim-fault KIND) bench-correction
 //! ```
 //! Prints `RESULT {json}`; exit 0 = every check of the scenario passed, 1 = a check failed, 2 = the scenario could not run.
+//!
+//! Task 030 (Phase 06-D; registered BEFORE the official runs of generation aud-g4; the Task 029 thresholds below are unchanged and apply to every
+//! scenario unless a line here says otherwise; docs/phases/AUDIO_CLOCK_RESILIENCE.md):
+//! * neg-orphan: A's authorised child K starts our own test window (not on the audio allow-list) and ends at once - the window is an orphan of A's tree.
+//!   Track 0 must end as an explicit loss naming the foreign process (`orphan-detected`, `lost-during-recording`), nothing of A or K may come back on
+//!   track 0 later although the window ends and later checks would pass (`loss-persists`: every window from 1 s after the loss >= 60 dB below the
+//!   reference), track 1 (B) continues with every check; track 0's coverage / usable-window checks do not apply after the loss.
+//! * sim-drift: track 0 = generator A (real), track 1 = a SIMULATED source with its own clock (--sim-ppm, default 250) and +-200 us time stamp jitter,
+//!   tone of role B, markers on exact QPC seconds; picture = the D3D test window. The simulated source has no render/capture path, so the CONSTANT
+//!   offset between it and the real chain (development: 28-34 ms - the latency of the real chain) is not judged: `tracks-sync` and `av1-median/max`
+//!   are replaced by their drift parts (`tracks-sync-drift`, `av1-drift-thirds`, <= 5 ms), and the simulated track is judged ABSOLUTELY on the QPC
+//!   clock: |median marker offset| <= 2 ms, every marker within 2 ms of the median, drift of the means of the thirds <= 1 ms (`sim-marker-*`).
+//!   Correction (worker report, track 1): engaged (|ppm| >= 50), gap + overlap events <= 1, |correction| <= 1000 ppm, no clipped sample; with
+//!   |ppm| < 10: nothing resampled. `sim-net-correction` (|ppm| >= 50; tightened after the independent review, before any official run - the first
+//!   form, 20 % + 96 frames, could not fail in short runs): the frames removed in total (resampler net + overlap drops - gap silence) are within
+//!   10 % + 24 frames of ppm * 48000 * video seconds, AND the run must be able to tell a correction from none (|ideal| at least twice that
+//!   tolerance, i.e. at least 60 s at 50 ppm and 30 s at 100 ppm); a run too short to discriminate FAILS (never PASS). --sim-ppm is limited to +-300: beyond that more than
+//!   one placement event happens before the fit is reliable (5 s), so `sim-placement-events` would fail by construction.
+//! * sim-drift-nocorr: the same with placement only (the control): nothing resampled; its markers are reported, not judged.
+//! * sim-fault: track 0 = generator A (real), track 1 = a simulated source with ONE injected fault (synthetic picture): lost-device, lost-format,
+//!   lost-capture (explicit loss with a "simulated" reason; `fault-nothing-after-loss`: placed frames <= the loss time + 100 ms, AND in the file no
+//!   window of track 1 from 1 s after the loss has B less than 60 dB below the track's reference - tightened after the independent review, the first
+//!   form compared delivered with file frames and could not fail), lost-activation (lost before any packet: explicit reason, nothing delivered or
+//!   placed, track 0 not lost; whether the loss gets a time on the timeline depends on whether the video origin exists yet, so `lost-sources` is
+//!   replaced by `lost-activation-sources`), disc (50 ms never delivered: >= 1 discontinuity and gap event, 2400 +- 200 frames of gap), badts / untimed / tserr (counted), stall
+//!   (300 ms: absorbed, no gap event), overload (the packets pile up unread for 6 s, more than the 512-packet queue: the oldest are dropped,
+//!   counted, and become a gap), hang (never delivers: the whole track is silence, lead + tail). Track 0 keeps every check; track 1 keeps accounting and absence of foreign roles (for faults that create gaps: outside the
+//!   windows where B dips 3 dB below its reference); its coverage / usable / continuity checks do not apply.
+//! * bench-correction: CPU time of placement only, placement with correction and pass-through over 600 s of simulated audio (reported, no threshold).
 //!
 //! Acceptance thresholds (registered before the official runs, Task 029 §10; see docs/phases/PROCESS_AUDIO_CAPTURE.md):
 //! * levels are judged RELATIVE to the track itself (the captured level of a -30 dBFS tone depends on the audio engine's path - the first run measured
@@ -62,6 +92,13 @@ const CONTINUITY_BAD_PACKET_SHARE: f64 = 0.01;
 const COVERAGE: f64 = 0.99;
 const COVERAGE_BELOW_DB: f64 = 20.0;
 const MIN_USABLE_SHARE: f64 = 0.5;
+/// Task 030: placement events (gap + overlap) the drift-corrected simulated track may have over a whole run (the start-up before the fit is reliable).
+const SIM_MAX_EVENTS: f64 = 1.0;
+/// Task 030: the markers of the drift-corrected simulated track on the QPC clock: |median| offset from the whole second, largest deviation from the
+/// median, and drift (means of the thirds), in ms. Placement alone keeps the track within the 2 ms tolerance; the correction must do better.
+const SIM_PHASE_MS: f64 = 2.0;
+const SIM_SPREAD_MS: f64 = 2.0;
+const SIM_DRIFT_MS: f64 = 1.0;
 
 /// Whether the expected tones of the scenario are continuous (the coverage check applies); false only for the gated / paused tones of `patterns`.
 static CONTINUOUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -205,6 +242,9 @@ struct Src<'a> {
 }
 
 struct Cfg {
+    /// Task 030: the clock of the simulated source of `sim-drift*` (ppm) and the fault of `sim-fault` (see `recording_core::audio_sim`).
+    sim_ppm: f64,
+    sim_fault: String,
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     out: PathBuf,
@@ -448,14 +488,20 @@ fn analyse(
     ));
     let mut out = Vec::new();
     for (i, roles) in present.iter().enumerate().take(n) {
-        let x = match analysis::decode_track(&c.ffmpeg, file, i) {
+        let x = match analysis::decode_track_stereo(&c.ffmpeg, file, i) {
             Ok(x) => x,
             Err(e) => {
                 checks.add(&format!("track{i}-decode"), false, e);
                 continue;
             }
         };
-        let m = analysis::measure(&x);
+        // per channel (Task 030, L-237); the absolute level of each channel is reported for L-232
+        let m = analysis::measure_stereo(&x.0, &x.1);
+        json.push(format!(
+            "\"track{i}_channel_dbfs\":[{},{}]",
+            channel_levels(&x.0),
+            channel_levels(&x.1)
+        ));
         let len_diff = (m.seconds - video_s) * 1000.0;
         checks.add(
             &format!("track{i}-length"),
@@ -866,6 +912,216 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
             worker_checks(&r, 2, &mut checks, &mut json, &[false, false]);
             analyse(c, &file, &[&["A", "K"], &["B"]], &mut checks, &mut json);
         }
+        "neg-orphan" => {
+            // Task 030 (L-238): A's child K lives long enough to be seen by the identity watch, then starts our own test window (NOT on the audio
+            // allow-list) and ends at once - the window is an ORPHAN of A's tree (its recorded parent no longer exists). The remembered tree must still
+            // see it: track 0 ends as an explicit loss, track 1 (B) continues; nothing of another source is recorded.
+            // the generators start a few seconds before the recording (D-201): the orphan appears about the middle of the recording
+            let orphan_ms = (c.seconds * 500 + 3000).clamp(5000, 60_000).to_string();
+            let mut a = start_gen(
+                &job,
+                "A",
+                gs,
+                &["--spawn-child", "--child-orphan-ms", &orphan_ms],
+            )?;
+            let mut b = start_gen(&job, "B", gs, &[])?;
+            ids.extend([a.id, b.id]);
+            let srcs = [src("A", &a, &gen_exe, &sha), src("B", &b, &gen_exe, &sha)];
+            let r = run_worker(
+                &job,
+                &worker_args(c, &dir, &srcs, &sha, &[]),
+                Duration::from_secs(c.seconds + 60),
+                |_| {},
+            )?;
+            for g in [&mut a, &mut b] {
+                finish(g, &mut done);
+            }
+            worker_checks(&r, 2, &mut checks, &mut json, &[true, false]);
+            let e = r.ended.clone().unwrap_or_default();
+            checks.add(
+                "orphan-detected",
+                e.contains("in the tree of the source runs an executable that is not allowed"),
+                "the loss of track 0 names the foreign process in the tree".into(),
+            );
+            // captured first, lost during the recording (not refused before it): the orphan appeared while the source was being recorded
+            checks.add(
+                "lost-during-recording",
+                jnums(&e, "lost_at_ms")
+                    .first()
+                    .is_some_and(|v| *v >= 1000.0)
+                    && !r.first.starts_with("REFUSED"),
+                format!("lost at {:?} ms", jnums(&e, "lost_at_ms")),
+            );
+            let t = analyse(c, &file, &[&["A", "K"], &["B"]], &mut checks, &mut json);
+            // the window lives 3 s and ends during the recording; A keeps playing; the identity checks would pass again - nothing of A may come back
+            // on track 0 after the loss (L-238: a later passing check never releases anything). Windows are 100 ms; 1 s after the loss is skipped.
+            if let (Some((t0, Some(r0))), Some(lost)) = (t.first(), jnums(&e, "lost_at_ms").first())
+            {
+                let from = (*lost / 100.0) as usize + 10;
+                let (ai, ki) = (role_index("A"), role_index("K"));
+                let after: Vec<_> = t0.windows.iter().skip(from).collect();
+                let back = after
+                    .iter()
+                    .filter(|x| x[ai] > r0 - CROSSTALK_DB || x[ki] > r0 - CROSSTALK_DB)
+                    .count();
+                checks.add(
+                    "loss-persists",
+                    !after.is_empty() && back == 0,
+                    format!(
+                        "{back} of {} windows after the loss less than {CROSSTALK_DB} dB below the reference",
+                        after.len()
+                    ),
+                );
+            } else {
+                checks.add(
+                    "loss-persists",
+                    false,
+                    "track 0 not measured or not lost".into(),
+                );
+            }
+            // track 0 legitimately ends in silence after the loss: its coverage/usable-window checks do not apply (presence, absence of other roles
+            // and the continuity of the captured part still do)
+            checks.items.retain(|i| {
+                !(i.0.starts_with("track0-")
+                    && (i.0.ends_with("-coverage") || i.0.ends_with("usable-windows")))
+            });
+        }
+        "bench-correction" => {
+            // Task 030: the cost of the drift correction, measured in this (release) binary on a simulated source: placement only vs placement with
+            // the resampler engaged, 600 s of audio each; reported as CPU-time per second of audio (no threshold: a measurement)
+            let mut parts = Vec::new();
+            for (name, correct, ppm) in [
+                ("placement-only", false, 250.0),
+                ("correction", true, 250.0),
+                ("pass-through", true, 0.0),
+            ] {
+                let mut src = recording_core::audio_sim::SimSource::new(
+                    recording_core::audio_sim::SimSpec {
+                        ppm,
+                        hz: 1500.0,
+                        jitter_us: 200,
+                        ..Default::default()
+                    },
+                    0,
+                );
+                let mut pkts = Vec::new();
+                while src.next_time_ns() < 600e9 {
+                    let (p, at) = src.packet();
+                    pkts.push((p, at.map(|a| a.round() as i128)));
+                }
+                let mut pl = if correct {
+                    recording_core::audio::Placer::with_drift_correction(
+                        48_000,
+                        recording_core::audio::DEFAULT_TOLERANCE_FRAMES,
+                    )
+                } else {
+                    recording_core::audio::Placer::new(
+                        48_000,
+                        recording_core::audio::DEFAULT_TOLERANCE_FRAMES,
+                    )
+                };
+                let t = std::time::Instant::now();
+                for (p, at) in pkts {
+                    pl.place(p, at);
+                    let l = pl.end().saturating_sub(24_000);
+                    drop(pl.take_ready(l));
+                }
+                let secs = t.elapsed().as_secs_f64();
+                checks.add(
+                    &format!("bench-{name}-accounted"),
+                    {
+                        let _ = pl.finish(pl.end());
+                        pl.counters.accounted()
+                    },
+                    String::new(),
+                );
+                parts.push(format!("\"{name}\":{{\"audio_s\":600,\"cpu_s\":{secs:.4},\"core_percent\":{:.4},\"resampled_packets\":{}}}", secs / 600.0 * 100.0, pl.counters.correction_packets));
+            }
+            json.push(format!("\"bench\":{{{}}}", parts.join(",")));
+        }
+        "sim-fault" => {
+            // Task 030 §7: one real source (A) and one SIMULATED source with an injected fault; the picture is the synthetic clock (no window). Every
+            // fault must end in an explicit, accounted state of track 1 only: track 0 and the picture continue, nothing is switched to another source.
+            let (fault, lost) = sim_fault_spec(&c.sim_fault)?;
+            let mut a = start_gen(&job, "A", gs, &[])?;
+            ids.push(a.id);
+            let extra = vec![
+                "--sim-source".to_string(),
+                format!("label=S,ppm=0,jitter_us=200,hz=1370,{fault}"),
+            ];
+            let r = run_worker(
+                &job,
+                &worker_args(c, &dir, &[src("A", &a, &gen_exe, &sha)], &sha, &extra),
+                Duration::from_secs(c.seconds + 60),
+                |_| {},
+            )?;
+            finish(&mut a, &mut done);
+            worker_checks(&r, 2, &mut checks, &mut json, &[false, lost]);
+            let e = r.ended.clone().unwrap_or_default();
+            sim_fault_checks(&c.sim_fault, &e, &mut checks);
+            json.push(format!("\"sim_fault\":{}", json_str(&c.sim_fault)));
+            let present: &[&[&str]] = if c.sim_fault == "hang" || c.sim_fault == "lost-activation" {
+                &[&["A"], &[]]
+            } else {
+                &[&["A"], &["B"]]
+            };
+            let t = analyse(c, &file, present, &mut checks, &mut json);
+            // a gap inside a tone (discontinuity, dropped packets, ...) has hard edges whose broadband splatter reads in every bin of its window: for
+            // the faults that create gaps, the absence of foreign roles on track 1 is judged outside the windows where B dips 3 dB below its reference
+            // (and their neighbours); the raw value stays in the detail
+            if ["disc", "overload", "stall", "badts", "untimed", "tserr"]
+                .contains(&c.sim_fault.as_str())
+                && let Some((m1, Some(r1))) = t.get(1)
+            {
+                gap_excluded_absence(m1, *r1, &mut checks);
+            }
+            // track 1 legitimately has missing parts after the fault (loss, gap, hang, burst): its coverage/usable/continuity checks do not apply;
+            // its accounting and the absence of every other role still do. Track 0 keeps every check.
+            checks.items.retain(|i| {
+                !(i.0.starts_with("track1-")
+                    && (i.0.ends_with("-coverage")
+                        || i.0.ends_with("usable-windows")
+                        || i.0 == "track1-continuity"
+                        || i.0 == "track1-B-present"))
+            });
+            if c.sim_fault == "overload" {
+                checks.items.retain(|i| i.0 != "no-overflow");
+            }
+            if c.sim_fault == "lost-activation" {
+                checks.items.retain(|i| i.0 != "lost-sources");
+                let t0_lost = track_obj(&e, 0).and_then(|o| jnum(o, "lost_at_ms"));
+                checks.add(
+                    "lost-activation-sources",
+                    t0_lost.is_none() && e.contains("\"lost_reason\":\"simulated"),
+                    format!("track 0 lost at {t0_lost:?}; track 1 lost with a simulated reason"),
+                );
+            }
+            // after a loss nothing of the simulated tone may come back on track 1 (windows of 100 ms; 1 s after the loss skipped)
+            if lost && c.sim_fault != "lost-activation" {
+                let at = t1_num(&e, "lost_at_ms");
+                match t.get(1) {
+                    Some((m1, Some(r1))) if at.is_finite() => {
+                        let bi = role_index("B");
+                        let after: Vec<_> =
+                            m1.windows.iter().skip((at / 100.0) as usize + 10).collect();
+                        let back = after.iter().filter(|x| x[bi] > r1 - CROSSTALK_DB).count();
+                        checks.add(
+                            "fault-loss-persists",
+                            !after.is_empty() && back == 0,
+                            format!(
+                                "{back} of {} windows after the loss less than {CROSSTALK_DB} dB below the reference",
+                                after.len()
+                            ),
+                        );
+                    }
+                    _ => checks.add(
+                        "fault-loss-persists",
+                        false,
+                        "track 1 not measured or not lost".into(),
+                    ),
+                }
+            }
+        }
         "stop-one" => {
             let mut a = start_gen(&job, "A", gs, &[])?;
             let mut b = start_gen(&job, "B", gs, &[])?;
@@ -1023,7 +1279,7 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
             }
             json.push(format!("\"repeats\":[{}]", all.join(",")));
         }
-        "av" | "video-lost" => {
+        "av" | "video-lost" | "sim-drift" | "sim-drift-nocorr" => {
             let n = nonce();
             let win = exe_dir().join("mf-capwin.exe");
             let wargs: Vec<String> = [
@@ -1053,11 +1309,21 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                 .find_map(|t| t.strip_prefix("hwnd="))
                 .unwrap_or("0")
                 .to_string();
+            let sim = scn.starts_with("sim-drift");
             let mut a = start_gen(&job, "A", gs, &click)?;
-            let mut b = start_gen(&job, "B", gs, &click)?;
-            ids.extend([wp.id, a.id, b.id]);
-            let srcs = [src("A", &a, &gen_exe, &sha), src("B", &b, &gen_exe, &sha)];
-            let extra: Vec<String> = [
+            // sim-drift (Task 030): track 1 is a SIMULATED source with its own clock (c.sim_ppm), markers on QPC, the tone of role B; not a process
+            let mut b = if sim {
+                None
+            } else {
+                Some(start_gen(&job, "B", gs, &click)?)
+            };
+            ids.extend([wp.id, a.id]);
+            let mut srcs = vec![src("A", &a, &gen_exe, &sha)];
+            if let Some(b) = &b {
+                ids.push(b.id);
+                srcs.push(src("B", b, &gen_exe, &sha));
+            }
+            let mut extra: Vec<String> = [
                 "--video",
                 "window",
                 "--win-pid",
@@ -1074,6 +1340,16 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
+            if sim {
+                extra.extend([
+                    "--sim-source".to_string(),
+                    format!("label=S,ppm={},jitter_us=200,hz=1370,click=1", c.sim_ppm),
+                ]);
+                if scn == "sim-drift-nocorr" {
+                    extra.push("--no-drift-correction".into());
+                }
+                json.push(format!("\"sim_ppm\":{}", c.sim_ppm));
+            }
             // video-lost: the test window is closed in the middle of the recording (the video source is lost, the audio sources are not): the audio
             // must still end at exactly the length of the video, the frames written beyond it cut back and counted (`trimmed_frames`)
             let half = Duration::from_secs(c.seconds / 2 + 3);
@@ -1089,10 +1365,14 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                     }
                 },
             )?;
-            for g in [&mut a, &mut b] {
-                finish(g, &mut done);
+            finish(&mut a, &mut done);
+            if let Some(b) = b.as_mut() {
+                finish(b, &mut done);
             }
             let _ = wp.child.kill();
+            if sim {
+                sim_drift_checks(scn, c, &r, &mut checks);
+            }
             if scn == "video-lost" {
                 let video_s =
                     jnum(&r.ended.clone().unwrap_or_default(), "video_ns").unwrap_or(0.0) / 1e9;
@@ -1119,53 +1399,32 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                 marker_identity("video-flashes", &flashes, o, &mut checks);
             }
             if let Some((m, _)) = t.first() {
-                let off = analysis::av_offsets(&m.clicks, &flashes);
-                let d: Vec<f64> = off.iter().map(|p| p.1).collect();
-                let med = median(&d);
-                let mx = pct(&d, 1.0);
-                let slope_drift = analysis::slope(&off).unwrap_or(f64::NAN)
-                    * (off.last().map_or(0.0, |p| p.0) - off.first().map_or(0.0, |p| p.0));
-                // a flash is seen in the file only at frame resolution: each offset takes one of two values one frame apart (16.7 ms at 60 fps,
-                // bimodal when the marker lies near a frame boundary), so the drift is the difference of the MEANS of the thirds (the frame
-                // quantisation averages out) and is judged only with at least AV_DRIFT_MIN_PAIRS pairs (the long run); shorter runs report it
-                let drift = thirds_mean_drift(&d).unwrap_or(f64::NAN);
-                let third = |k: usize| {
-                    let n = d.len() / 3;
-                    median(&d[k * n..((k + 1) * n).min(d.len())])
-                };
+                av_report("av", m, &flashes, c, &mut checks, &mut json);
+            }
+            if sim && let Some((m, _)) = t.get(1) {
+                av_report("av1", m, &flashes, c, &mut checks, &mut json);
+                // the simulated source has no render or capture path: its markers lie on exact QPC seconds, while the markers of the real chain (the
+                // generator through the audio engine, the window through WGC) arrive with that chain's constant latency (development: 28-34 ms). A
+                // constant offset between them measures the test set-up, not the correction: for the simulated track only the DRIFT of these offsets
+                // is judged (<= DRIFT_MS), and its ABSOLUTE position is judged on the QPC clock (sim-marker-*)
+                let tracks_drift = jnum_after(&json, "\"tracks_sync\":", "drift_ms");
+                let av1_drift = jnum_after(&json, "\"av1\":", "drift_ms");
+                checks
+                    .items
+                    .retain(|i| i.0 != "tracks-sync" && i.0 != "av1-median" && i.0 != "av1-max");
                 checks.add(
-                    "av-pairs",
-                    off.len() + 2 >= flashes.len() && off.len() >= 3,
-                    format!(
-                        "{} pairs of {} flashes and {} clicks",
-                        off.len(),
-                        flashes.len(),
-                        m.clicks.len()
-                    ),
+                    "tracks-sync-drift",
+                    tracks_drift.is_some_and(|d| d.abs() <= DRIFT_MS),
+                    format!("{tracks_drift:?} ms (real A vs simulated S, thirds)"),
                 );
                 checks.add(
-                    "av-median",
-                    med.abs() <= AV_MEDIAN_MS,
-                    format!("{med:+.2} ms"),
+                    "av1-drift-thirds",
+                    av1_drift.is_some_and(|d| d.abs() <= DRIFT_MS),
+                    format!("{av1_drift:?} ms (simulated S vs the picture, means of the thirds)"),
                 );
-                checks.add("av-max", mx <= AV_MAX_MS, format!("max |{mx:.2}| ms"));
-                if off.len() >= AV_DRIFT_MIN_PAIRS {
-                    checks.add(
-                        "av-drift",
-                        drift.abs() <= DRIFT_MS,
-                        format!("{drift:+.2} ms over the run, {} pairs (least-squares {slope_drift:+.2} ms)", off.len()),
-                    );
+                if let Some(o) = origin_s(&json) {
+                    sim_marker_checks(scn, &m.clicks, o, &mut checks, &mut json);
                 }
-                json.push(format!(
-                    "\"av\":{{\"pairs\":{},\"median_ms\":{med:.3},\"max_abs_ms\":{mx:.3},\"p50_abs_ms\":{:.3},\"drift_ms\":{drift:.3},\"slope_drift_ms\":{slope_drift:.3},\"start_ms\":{:.3},\"middle_ms\":{:.3},\"end_ms\":{:.3},\"frame_ms\":{:.3},\"offsets\":[{}]}}",
-                    off.len(),
-                    pct(&d, 0.5),
-                    third(0),
-                    third(1),
-                    third(2),
-                    1000.0 / f64::from(c.fps),
-                    d.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(",")
-                ));
             }
         }
         "neg-not-allowed" => {
@@ -1340,8 +1599,409 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
     ))
 }
 
+/// The A/V offsets of one track's markers against the flashes of the picture (median, maximum, drift between the thirds), checked and reported under
+/// `prefix` (`av` for track 0, as in Task 029; `av1` for track 1).
+fn av_report(
+    prefix: &str,
+    m: &analysis::TrackLevels,
+    flashes: &[f64],
+    c: &Cfg,
+    checks: &mut Checks,
+    json: &mut Vec<String>,
+) {
+    let off = analysis::av_offsets(&m.clicks, flashes);
+    let d: Vec<f64> = off.iter().map(|p| p.1).collect();
+    let med = median(&d);
+    let mx = pct(&d, 1.0);
+    let slope_drift = analysis::slope(&off).unwrap_or(f64::NAN)
+        * (off.last().map_or(0.0, |p| p.0) - off.first().map_or(0.0, |p| p.0));
+    // a flash is seen in the file only at frame resolution: each offset takes one of two values one frame apart (16.7 ms at 60 fps,
+    // bimodal when the marker lies near a frame boundary), so the drift is the difference of the MEANS of the thirds (the frame
+    // quantisation averages out) and is judged only with at least AV_DRIFT_MIN_PAIRS pairs (the long run); shorter runs report it
+    let drift = thirds_mean_drift(&d).unwrap_or(f64::NAN);
+    let third = |k: usize| {
+        let n = d.len() / 3;
+        median(&d[k * n..((k + 1) * n).min(d.len())])
+    };
+    checks.add(
+        &format!("{prefix}-pairs"),
+        off.len() + 2 >= flashes.len() && off.len() >= 3,
+        format!(
+            "{} pairs of {} flashes and {} clicks",
+            off.len(),
+            flashes.len(),
+            m.clicks.len()
+        ),
+    );
+    checks.add(
+        &format!("{prefix}-median"),
+        med.abs() <= AV_MEDIAN_MS,
+        format!("{med:+.2} ms"),
+    );
+    checks.add(
+        &format!("{prefix}-max"),
+        mx <= AV_MAX_MS,
+        format!("max |{mx:.2}| ms"),
+    );
+    if off.len() >= AV_DRIFT_MIN_PAIRS {
+        checks.add(
+            &format!("{prefix}-drift"),
+            drift.abs() <= DRIFT_MS,
+            format!(
+                "{drift:+.2} ms over the run, {} pairs (least-squares {slope_drift:+.2} ms)",
+                off.len()
+            ),
+        );
+    }
+    json.push(format!(
+            "\"{prefix}\":{{\"pairs\":{},\"median_ms\":{med:.3},\"max_abs_ms\":{mx:.3},\"p50_abs_ms\":{:.3},\"drift_ms\":{drift:.3},\"slope_drift_ms\":{slope_drift:.3},\"start_ms\":{:.3},\"middle_ms\":{:.3},\"end_ms\":{:.3},\"frame_ms\":{:.3},\"offsets\":[{}]}}",
+            off.len(),
+            pct(&d, 0.5),
+            third(0),
+            third(1),
+            third(2),
+            1000.0 / f64::from(c.fps),
+            d.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(",")
+        ));
+}
+
+/// The fault of `sim-fault` as a simulated-source spec, and whether the track must end lost.
+fn sim_fault_spec(kind: &str) -> Result<(String, bool), String> {
+    Ok(match kind {
+        "lost-device" => ("fault=lost@4000:device-loss".into(), true),
+        "lost-format" => ("fault=lost@4000:format-change".into(), true),
+        "lost-capture" => ("fault=lost@4000:capture-failure".into(), true),
+        // lost before the timeline exists: the loss is explicit (reason) but has no time on the timeline (`lost_at_ms` is null)
+        "lost-activation" => ("fault=lost@0:activation".into(), false),
+        "disc" => ("fault=disc@4000:50".into(), false),
+        "badts" => ("fault=badts@4000".into(), false),
+        "untimed" => ("fault=untimed@4000:20".into(), false),
+        "tserr" => ("fault=tserr@4000:20".into(), false),
+        "stall" => ("fault=stall@4000:300".into(), false),
+        // overload: the packets pile up unread for 6 s (more than the 512-packet queue holds): the oldest are dropped, counted, and become a gap
+        "overload" => ("fault=stall@4000:6000".into(), false),
+        "hang" => ("fault=hang@0".into(), false),
+        other => return Err(format!("unknown --sim-fault {other:?}")),
+    })
+}
+
+/// The balanced JSON object (`{...}`) that follows `key` in `s`.
+fn sub_obj<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let at = s.find(key)? + key.len();
+    let rest = &s[at..];
+    let start = rest.find('{')?;
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, ch) in rest[start..].char_indices() {
+        if in_str {
+            match ch {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[start..start + i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Track `i` of the worker's report, as its own JSON object.
+fn track_obj(e: &str, i: usize) -> Option<&str> {
+    let mut rest = &e[e.find("\"tracks\":[")? + 10..];
+    for _ in 0..i {
+        let o = sub_obj(rest, "")?;
+        rest = &rest[rest.find(o)? + o.len()..];
+    }
+    sub_obj(rest, "")
+}
+
+/// A number of track 1 of the worker's report: in the track's own counters (`key`), or in one of its parts (`part.key`: feed, correction).
+fn t1_num(e: &str, key: &str) -> f64 {
+    let Some(t) = track_obj(e, 1) else {
+        return f64::NAN;
+    };
+    let v = match key.split_once('.') {
+        Some((part, k)) => sub_obj(t, &format!("\"{part}\":")).and_then(|o| jnum(o, k)),
+        // the track's own counters come before its parts (feed, correction), so the first occurrence is the counter
+        None => jnum(t, key),
+    };
+    v.unwrap_or(f64::NAN)
+}
+
+/// The registered outcome of each simulated fault on track 1 (read from track 1's own object of the worker's report).
+fn sim_fault_checks(kind: &str, e: &str, checks: &mut Checks) {
+    let t1 = |k: &str| t1_num(e, k);
+    let lost1 = e.matches("\"lost_reason\":\"simulated").count();
+    match kind {
+        "lost-device" | "lost-format" | "lost-capture" | "lost-activation" => {
+            checks.add(
+                "fault-explicit-loss",
+                lost1 == 1,
+                format!("{lost1} tracks lost with a simulated reason"),
+            );
+            let (placed, at) = (t1("placed_frames"), t1("lost_at_ms"));
+            if kind == "lost-activation" {
+                checks.add(
+                    "fault-nothing-after-loss",
+                    t1("delivered_frames") == 0.0 && placed == 0.0,
+                    format!("delivered {} placed {placed}", t1("delivered_frames")),
+                );
+            } else {
+                checks.add(
+                    "fault-nothing-after-loss",
+                    at.is_finite() && placed <= (at + 100.0) * 48.0,
+                    format!("placed {placed} frames, lost at {at} ms (limit: the loss + 100 ms)"),
+                );
+            }
+        }
+        "disc" => {
+            checks.add(
+                "fault-discontinuity-counted",
+                t1("discontinuities") >= 1.0 && t1("gap_events") >= 1.0,
+                format!(
+                    "discontinuities {} gap events {}",
+                    t1("discontinuities"),
+                    t1("gap_events")
+                ),
+            );
+            checks.add(
+                "fault-gap-size",
+                (t1("gap_silence_frames") - 2400.0).abs() <= 200.0,
+                format!(
+                    "{} frames of gap silence (50 ms = 2400)",
+                    t1("gap_silence_frames")
+                ),
+            );
+        }
+        "badts" => checks.add(
+            "fault-bad-timestamp-counted",
+            t1("timestamp_errors") >= 1.0,
+            format!("{}", t1("timestamp_errors")),
+        ),
+        "untimed" => checks.add(
+            "fault-untimed-counted",
+            t1("untimed_packets") >= 20.0,
+            format!("{}", t1("untimed_packets")),
+        ),
+        "tserr" => checks.add(
+            "fault-timestamp-errors-counted",
+            t1("timestamp_errors") >= 20.0,
+            format!("{}", t1("timestamp_errors")),
+        ),
+        "stall" => checks.add(
+            "fault-stall-absorbed",
+            t1("gap_events") == 0.0,
+            format!(
+                "gap events {} (a 300 ms stall is within the 500 ms hold)",
+                t1("gap_events")
+            ),
+        ),
+        "overload" => {
+            checks.add(
+                "fault-overflow-counted",
+                t1("feed.overflow_packets") >= 1.0,
+                format!(
+                    "{} packets dropped by the bounded queue",
+                    t1("feed.overflow_packets")
+                ),
+            );
+            checks.add(
+                "fault-overflow-gap",
+                t1("gap_events") >= 1.0,
+                format!("{} gap events", t1("gap_events")),
+            );
+        }
+        "hang" => checks.add(
+            "fault-hang-silence",
+            t1("delivered_frames") == 0.0
+                && t1("file_frames") > 0.0
+                && t1("lead_silence_frames") + t1("tail_pad_frames") == t1("file_frames"),
+            format!(
+                "delivered {} lead {} tail {} file {}",
+                t1("delivered_frames"),
+                t1("lead_silence_frames"),
+                t1("tail_pad_frames"),
+                t1("file_frames")
+            ),
+        ),
+        _ => checks.add("fault-known", false, kind.into()),
+    }
+    if !kind.starts_with("lost") {
+        checks.add("fault-not-lost", lost1 == 0, String::new());
+    }
+}
+
+/// Track 1 of `sim-fault`: the absence of foreign roles outside the gaps of the simulated tone B (see the scenario).
+fn gap_excluded_absence(m: &TrackLevels, reference: f64, checks: &mut Checks) {
+    let bi = role_index("B");
+    let nw = m.windows.len();
+    let mut skip = vec![false; nw];
+    for k in 0..nw {
+        if m.windows[k][bi] < reference - 3.0 {
+            skip[k.saturating_sub(2)..(k + 3).min(nw)].fill(true);
+        }
+    }
+    let skipped = skip.iter().filter(|x| **x).count();
+    for role in ["A", "C", "K"] {
+        let ri = role_index(role);
+        let name = format!("track1-{role}-absent");
+        let raw = checks
+            .items
+            .iter()
+            .find(|i| i.0 == name)
+            .map(|i| i.2.clone())
+            .unwrap_or_default();
+        checks.items.retain(|i| i.0 != name);
+        let max = (0..nw)
+            .filter(|k| m.usable[*k] && !skip[*k])
+            .map(|k| m.windows[k][ri])
+            .fold(-200.0f64, f64::max);
+        checks.add(
+            &format!("{name}-outside-gaps"),
+            max <= reference - CROSSTALK_DB,
+            format!("highest {max:.1} dBFS outside {skipped} gap windows (<= {:.1}); all windows: {raw}", reference - CROSSTALK_DB),
+        );
+    }
+}
+
+/// The first number `key` after `prefix` in the collected JSON fragments.
+fn jnum_after(json: &[String], prefix: &str, key: &str) -> Option<f64> {
+    json.iter()
+        .find_map(|j| j.strip_prefix(prefix).and_then(|w| jnum(w, key)))
+}
+
+/// The absolute position of the simulated track's markers on the QPC clock (Task 030 §6): each marker's offset from its whole QPC second, in ms.
+fn sim_marker_checks(
+    scn: &str,
+    clicks: &[f64],
+    origin_s: f64,
+    checks: &mut Checks,
+    json: &mut Vec<String>,
+) {
+    let d: Vec<f64> = clicks
+        .iter()
+        .map(|t| {
+            let q = origin_s + t;
+            (q - q.round()) * 1000.0
+        })
+        .collect();
+    if d.len() < 6 {
+        checks.add("sim-markers", false, format!("only {} markers", d.len()));
+        return;
+    }
+    let med = median(&d);
+    let dev = d.iter().map(|x| (x - med).abs()).fold(0.0f64, f64::max);
+    let drift = thirds_mean_drift(&d).unwrap_or(f64::NAN);
+    json.push(format!(
+        "\"sim_markers\":{{\"n\":{},\"median_ms\":{med:.3},\"max_dev_ms\":{dev:.3},\"drift_ms\":{drift:.3},\"offsets\":[{}]}}",
+        d.len(),
+        d.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(",")
+    ));
+    if scn == "sim-drift" {
+        checks.add(
+            "sim-marker-phase",
+            med.abs() <= SIM_PHASE_MS,
+            format!("median {med:+.3} ms from the whole QPC second"),
+        );
+        checks.add(
+            "sim-marker-spread",
+            dev <= SIM_SPREAD_MS,
+            format!("max {dev:.3} ms from the median"),
+        );
+        checks.add(
+            "sim-marker-drift",
+            drift.abs() <= SIM_DRIFT_MS,
+            format!("{drift:+.3} ms (means of the thirds)"),
+        );
+    }
+}
+
+/// The registered checks of the simulated independent clock (Task 030 §6, criteria in the header).
+fn sim_drift_checks(scn: &str, c: &Cfg, r: &Run, checks: &mut Checks) {
+    let e = r.ended.clone().unwrap_or_default();
+    let t1 = |k: &str| t1_num(&e, k);
+    let video_s = jnum(&e, "video_ns").unwrap_or(0.0) / 1e9;
+    let events = t1("gap_events") + t1("overlap_events");
+    let net = t1("correction.removed_frames") - t1("correction.added_frames");
+    let ideal = c.sim_ppm * 1e-6 * 48_000.0 * video_s;
+    if scn == "sim-drift" {
+        checks.add(
+            "sim-correction-engaged",
+            c.sim_ppm.abs() < 50.0 || t1("correction.engagements") >= 1.0,
+            format!("{} engagements", t1("correction.engagements")),
+        );
+        if c.sim_ppm.abs() < 10.0 {
+            // no drift: nothing may be resampled (the track is bit-exact placement)
+            checks.add(
+                "sim-zero-no-resampling",
+                t1("correction.packets") == 0.0,
+                format!("{} packets resampled", t1("correction.packets")),
+            );
+        }
+        checks.add(
+            "sim-placement-events",
+            events <= SIM_MAX_EVENTS,
+            format!("{events} gap/overlap events on the simulated track"),
+        );
+        if c.sim_ppm.abs() >= 50.0 {
+            // every frame removed on the simulated track by any mechanism (resampler net, overlap drops, minus inserted gap silence)
+            let total = net + t1("overlap_dropped_frames") - t1("gap_silence_frames");
+            let tol = 0.1 * ideal.abs() + 24.0;
+            let discriminates = ideal.abs() >= 2.0 * tol;
+            checks.add(
+                "sim-net-correction",
+                discriminates && (total - ideal).abs() <= tol,
+                format!(
+                    "removed in total {total} frames (resampler net {net}), the clock alone {ideal:.0}, tolerance {tol:.0}{}",
+                    if discriminates { "" } else { "; the run is too short to tell a correction from none at this rate" }
+                ),
+            );
+        }
+        checks.add(
+            "sim-correction-bounded",
+            t1("correction.max_abs_ppm") <= 1000.0 && t1("correction.clipped_samples") == 0.0,
+            format!(
+                "max {} ppm, {} clipped",
+                t1("correction.max_abs_ppm"),
+                t1("correction.clipped_samples")
+            ),
+        );
+    } else {
+        // the control: placement only - nothing resampled, the drift is corrected by counted blocks
+        checks.add(
+            "sim-control-no-correction",
+            t1("correction.packets") == 0.0 && t1("correction.engagements") == 0.0,
+            String::new(),
+        );
+    }
+}
+
+/// The median level of every role in one decoded channel (dBFS, absolute), as a JSON object (L-232: the level at the stage "decoded file").
+fn channel_levels(x: &[f32]) -> String {
+    let m = analysis::measure(x);
+    let v: Vec<String> = m
+        .roles
+        .iter()
+        .map(|(n, med, _)| format!("\"{n}\":{med:.3}"))
+        .collect();
+    format!("{{{}}}", v.join(","))
+}
+
 fn clone_cfg(c: &Cfg) -> Cfg {
     Cfg {
+        sim_ppm: c.sim_ppm,
+        sim_fault: c.sim_fault.clone(),
         ffmpeg: c.ffmpeg.clone(),
         ffprobe: c.ffprobe.clone(),
         out: c.out.clone(),
@@ -1382,7 +2042,18 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let sim_ppm: f64 = arg_value(&args, "--sim-ppm")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250.0);
+    if sim_ppm.abs() > 300.0 {
+        eprintln!(
+            "--sim-ppm must be within +-300 (beyond it the criteria of sim-drift fail by construction)"
+        );
+        return ExitCode::from(2);
+    }
     let c = Cfg {
+        sim_ppm,
+        sim_fault: arg_value(&args, "--sim-fault").unwrap_or_else(|| "lost-device".into()),
         ffmpeg: ffmpeg.into(),
         ffprobe: ffprobe.into(),
         out: out.into(),

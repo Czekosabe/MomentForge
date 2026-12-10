@@ -108,20 +108,65 @@ fn the_only_capture_is_process_loopback_in_include_mode_of_the_verified_target()
         count("ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK"),
         1
     );
-    // the activation happens only in the capture thread, after the identity check
+    // the activation happens only in the capture thread, after the identity check (Task 030: the checks share one cache with the watcher, so the
+    // call is `check("...")`)
     let (_, lb) = all
         .iter()
         .find(|(f, _)| f == "loopback.rs")
         .expect("loopback.rs");
     let check = lb
-        .find(&squash("check(&mut cache, \"before the activation\")"))
+        .find(&squash("check(\"before the activation\")"))
         .expect("identity check before the activation");
     let act = lb
         .find(&squash("activate(cfg.target.pid"))
         .expect("activation call");
     assert!(check < act, "the identity is checked before the activation");
     assert!(
-        lb.contains(&squash("check(&mut cache, \"after the activation\")"))
-            && lb.contains(&squash("check(&mut cache, \"before the first samples\")"))
+        lb.contains(&squash("check(\"after the activation\")"))
+            && lb.contains(&squash("check(\"before the first samples\")"))
+            && lb.contains(&squash("check(\"at the stop\")"))
     );
+}
+
+/// Task 030 (independent review): the generator's render output (`crates/audio-win`) now READS the volume of its own stream and session for the L-232
+/// diagnosis; nothing in it, nor in the generator, may ever SET a volume, a mute or a device default.
+#[test]
+fn the_render_output_and_the_generator_only_read_volumes() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let files = [
+        root.join("../audio-win/src/lib.rs"),
+        root.join("src/bin/mf-audiogen.rs"),
+    ];
+    let forbidden = [
+        "SetMasterVolume",
+        "SetMute",
+        "SetChannelVolume",
+        "SetAllVolumes",
+        "SetMasterVolumeLevel",
+        "SetMasterVolumeLevelScalar",
+        "IAudioEndpointVolume",
+        "IChannelAudioVolume",
+        "SetDefaultEndpoint",
+        "IPolicyConfig",
+    ];
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let code: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let code = squash(&code);
+        for word in forbidden {
+            assert!(!code.contains(word), "{} uses {word}", f.display());
+        }
+        // the reads that exist are the ones documented in docs/UNSAFE_INVENTORY.md (a sanity check that the scan sees the code)
+        if f.ends_with("lib.rs") {
+            assert!(
+                code.contains("GetMasterVolume") && code.contains("GetAllVolumes"),
+                "{}",
+                f.display()
+            );
+        }
+    }
 }

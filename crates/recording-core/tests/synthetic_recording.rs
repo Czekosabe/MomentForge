@@ -84,6 +84,7 @@ fn cfg(
         encoder_stall_ms: 0,
         audio_write_limit_bytes: None,
         hold_writer_until_source_done: false,
+        audio_drift_correction: true,
     }
 }
 

@@ -111,6 +111,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         encoder_stall_ms: 0,
         audio_write_limit_bytes: None,
         hold_writer_until_source_done: false,
+        audio_drift_correction: true,
     };
     println!("STARTED pid={} size={w}x{h}", std::process::id());
     let r = run_live(&cfg, Box::new(feed)).map_err(|e| e.to_string());

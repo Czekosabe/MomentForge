@@ -4,6 +4,15 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-10 — Task 030: Phase 06-D — zegar audio, synchronizacja i odporność źródeł (commit 28)
+- **Final Acceptance (D-215…D-218):** akceptacja koordynatora z udokumentowanymi ograniczeniami; ADR 0062 przyjęty w ograniczonym zakresie; L-240 odroczone do Task 031 (jawne odstępstwo dla kontroli bez korekcji); kontrola bezpieczeństwa L-238 bez zmian kodu; dodatkowy budżet akceptacji i jeden pełny `test-gates` z limitem 1800 s.
+- **L-238 (`audio-capture-win`):** trwała utrata po pierwszej nieudanej kontroli tożsamości; ograniczone i przerywane oczekiwanie na aktywację z porzuceniem obiektów i zliczaniem spóźnionych zakończeń; pamięć drzewa źródła z czasem utworzenia (sieroty), ograniczenia fail-closed; błąd końcowego opróżnienia = utrata.
+- **L-230:** sonda `IAudioClock` (wynik: `E_NOINTERFACE` na kliencie process loopback); odczyt zegara renderowania generatora.
+- **`recording-core`:** ograniczona korekcja dryfu (`EwFit`, człon P, resampler Catmull-Rom, pakiet przejściowy, odporność na pojedynczy odstający znacznik, rozliczenie), moduł `audio_sim` (symulowane źródła z własnym zegarem i błędami), `SyntheticConfig::audio_drift_correction`.
+- **L-237:** analiza zdekodowanego pliku na kanał; **L-232:** pomiar etapu „próbki odebrane” i odczyt głośności własnej sesji/strumienia (`audio-win`, tylko odczyt).
+- **Sterownik:** scenariusze `neg-orphan`, `sim-drift`, `sim-drift-nocorr`, `sim-fault` (11 rodzajów), `bench-correction`; skrypt `scripts/measure-task030-audio.ps1`; pomiar `aud-g4`: 23 + 21 + 4 PASS, 1 FAIL (kontrola, L-240).
+- **Dokumentacja:** raport `docs/phases/AUDIO_CLOCK_RESILIENCE.md`, ADR 0062 (proponowany), D-206…D-214, KNOWN_ISSUES L-230/L-232/L-234/L-237/L-238 zaktualizowane, L-239/L-240, UNSAFE_INVENTORY, RESEARCH.
+
 ### 2026-12-10 — Task 029: Phase 06-C — przechwytywanie dźwięku niezależnych procesów testowych (commit 27)
 - **Final Acceptance (D-203…D-205):** warunkowa akceptacja koordynatora; ADR 0061 przyjęty w ograniczonym zakresie; rozliczenie L-232 (potok bez zmiany amplitudy, ≈ 13,4 dB w silniku Windows) i L-234 (zakres testowy bezpieczny dzięki pochodzeniu własnych procesów); nowe L-237 (narzędzie analizy +3,01 dB) i L-238 (drugi przegląd: 0 BLOCKER / 0 MAJOR, 3 MINOR); sprostowanie `stop-one` (72,1 dB); RESEARCH P01-C (`IAudioClock`) częściowo przeczytane; propozycja Task 030 (`docs/phases/PHASE_06D_AUDIO_PROPOSAL.md`). Kod bez zmian względem `aud-g3`.
 - **`recording-core`:** moduł `audio` (cecha `AudioFeed`, `Placer` z tolerancją 2 ms i liczonymi lukami/nałożeniami/rozgrzewką/dopełnieniem/przycięciem, `DriftFit`, wątek ścieżek `run_tracks`, ograniczona pamięć), `run_live_with_audio`, wspólna oś czasu od `t0` obrazu, ścieżki kończone na długości wideo, przycinanie przy krótszym wideo; `MuxSpec.channels`; plik `audio.fmt` dla odzyskiwania.

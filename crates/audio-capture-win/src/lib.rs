@@ -63,7 +63,7 @@ fn opt_f(v: Option<f64>) -> String {
 pub fn track_json(t: &recording_core::audio::AudioTrackReport) -> String {
     let c = &t.counters;
     let f = &t.feed;
-    format!(
+    let base = format!(
         concat!(
             "{{\"label\":{},\"accounted\":{},\"file_frames\":{},\"delivered_packets\":{},\"delivered_frames\":{},\"placed_frames\":{},\"silent_frames\":{},",
             "\"warmup_frames\":{},\"lead_silence_frames\":{},\"gap_events\":{},\"gap_silence_frames\":{},\"overlap_events\":{},\"overlap_dropped_frames\":{},",
@@ -119,5 +119,43 @@ pub fn track_json(t: &recording_core::audio::AudioTrackReport) -> String {
         f.unverified_dropped_packets,
         f.unverified_dropped_frames,
         json_str(&f.format),
-    )
+    );
+    // Task 030: drift correction, identity failures, the level of the received samples (L-232) and the clock observation (L-230)
+    let rms_dbfs = if f.sample_count > 0 && f.sample_sumsq > 0 {
+        format!(
+            "{:.3}",
+            10.0 * (f.sample_sumsq as f64 / f.sample_count as f64 / (32768.0f64 * 32768.0)).log10()
+        )
+    } else {
+        "null".into()
+    };
+    let peak_dbfs = if f.sample_peak > 0 {
+        format!("{:.3}", 20.0 * (f.sample_peak as f64 / 32768.0).log10())
+    } else {
+        "null".into()
+    };
+    let extra = format!(
+        concat!(
+            "\"correction\":{{\"added_frames\":{},\"removed_frames\":{},\"packets\":{},\"engagements\":{},\"resets\":{},\"out_of_range_packets\":{},",
+            "\"max_abs_ppm\":{:.3},\"last_ppm\":{:.3},\"clipped_samples\":{},\"outliers\":{},\"release_packets\":{}}},\"identity_failures\":{},\"received\":{{\"peak_dbfs\":{},\"rms_dbfs\":{},",
+            "\"samples\":{}}},\"clock\":{}"
+        ),
+        c.correction_added_frames,
+        c.correction_removed_frames,
+        c.correction_packets,
+        c.correction_engagements,
+        c.correction_resets,
+        c.correction_out_of_range_packets,
+        c.correction_max_abs_mppm as f64 / 1000.0,
+        c.correction_last_mppm as f64 / 1000.0,
+        c.correction_clipped_samples,
+        c.correction_outliers,
+        c.correction_release_packets,
+        f.identity_failures,
+        peak_dbfs,
+        rms_dbfs,
+        f.sample_count,
+        if f.clock.is_empty() { "null" } else { &f.clock },
+    );
+    format!("{},{extra}}}", &base[..base.len() - 1])
 }

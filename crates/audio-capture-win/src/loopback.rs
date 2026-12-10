@@ -11,8 +11,16 @@
 //!   copied out (`GetBuffer` .. `ReleaseBuffer` on the same thread, the full packet released at once); a packet flagged `SILENT` is never read; the device
 //!   and QPC positions (QPC position in 100 ns units) are kept, the latter converted to [`Instant`]. Packets go to a bounded queue (oldest dropped and
 //!   counted when the recorder does not take them).
-//! * Identity: [`crate::identity::check`] before the activation, after it and before the first samples; then a watcher thread repeats it every 250 ms. A
-//!   failure stops the capture and reports the source as lost.
+//! * Identity: [`crate::identity::check`] before the activation, after it and before the first samples; then a watcher thread repeats it every
+//!   [`WATCH_PERIOD`] (100 ms) and a last check runs at the stop. A packet is handed over only after a check that STARTED after it was read has passed.
+//!   The FIRST failed check taints the source for good (Task 030, L-238): no later successful check releases anything any more, every packet that no
+//!   earlier passed check covered is discarded (counted), and the source ends as lost with the reason of that first failure - also when the failure
+//!   happens while the capture is being stopped.
+//! * Activation lifetime (Task 030, L-238): the wait for the completion is bounded ([`ACTIVATION_TIMEOUT`]) and cancellable by the stop flag. When it
+//!   does not complete, the handler, the operation, the parameters and the variant are leaked (the API may still use them; a late completion only finds a
+//!   closed channel and is counted in [`late_completions`]), the client it may still produce is never initialised or started (nobody holds a reference
+//!   that could), and the thread does NOT call `CoUninitialize` (the leaked objects keep the multithreaded apartment they live in); the worker process
+//!   refuses the source and exits, which releases everything.
 #![allow(unsafe_code)] // COM/WASAPI calls; every block has a SAFETY comment (docs/UNSAFE_INVENTORY.md)
 
 use crate::identity::{self, Allowlist, AudioTarget, HashCache};
@@ -38,8 +46,9 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
+    IAudioCaptureClient, IAudioClient, IAudioClock, IAudioClock2,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVE_FORMAT_PCM, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -59,6 +68,97 @@ pub const DEFAULT_QUEUE_PACKETS: usize = 512;
 pub const DEFAULT_BUFFER_HNS: i64 = 2_000_000;
 
 static DETACHED: AtomicUsize = AtomicUsize::new(0);
+static LATE_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Completions of an activation that came after its wait had already given up (timeout or stop): the late call found nobody waiting.
+pub fn late_completions() -> usize {
+    LATE_COMPLETIONS.load(Ordering::SeqCst)
+}
+
+/// The signal of one activation, shared by the completion handler and the waiting thread: fired at most once. When the wait gives up (timeout or stop) it
+/// CLOSES the signal under the same lock, so a completion that comes later - or one that came between the last poll and the close - is counted as late
+/// (`late_completions`) and does nothing else.
+#[derive(Debug)]
+struct Signal {
+    state: Mutex<SignalState>,
+}
+
+#[derive(Debug)]
+enum SignalState {
+    Open(mpsc::SyncSender<()>),
+    Fired,
+    Closed,
+}
+
+impl Signal {
+    fn new(tx: mpsc::SyncSender<()>) -> Signal {
+        Signal {
+            state: Mutex::new(SignalState::Open(tx)),
+        }
+    }
+    /// Returns true when the waiting side got the signal.
+    fn fire(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut *st, SignalState::Fired) {
+            SignalState::Open(tx) => {
+                let delivered = tx.try_send(()).is_ok();
+                if !delivered {
+                    LATE_COMPLETIONS.fetch_add(1, Ordering::SeqCst);
+                }
+                delivered
+            }
+            SignalState::Closed => {
+                *st = SignalState::Closed;
+                LATE_COMPLETIONS.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+            SignalState::Fired => false,
+        }
+    }
+    /// The waiting side gave up. Returns true when a completion had already fired since its last poll (counted as late: the wait has given up anyway).
+    fn close(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let fired = matches!(*st, SignalState::Fired);
+        *st = SignalState::Closed;
+        if fired {
+            LATE_COMPLETIONS.fetch_add(1, Ordering::SeqCst);
+        }
+        fired
+    }
+}
+
+/// How the wait for an activation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Completed,
+    /// No completion within the timeout.
+    TimedOut,
+    /// The stop flag was raised while waiting (defensive: `ProcessLoopbackFeed::begin` waits for the activation before the stop can be raised, so in
+    /// practice the 5 s bound applies).
+    Cancelled,
+    /// The sender was released without a signal. Defensive: the activation keeps the signal (and so the sender) alive until the wait ends, so this cannot
+    /// happen there; it is an error, never a completion.
+    Abandoned,
+}
+
+/// Waits for the completion at most `timeout`, in slices so that a stop cancels the wait within about 20 ms.
+fn await_completion(rx: &mpsc::Receiver<()>, timeout: Duration, stop: &AtomicBool) -> Wait {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Wait::Cancelled;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Wait::TimedOut;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+            Ok(()) => return Wait::Completed,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Wait::Abandoned,
+        }
+    }
+}
 
 /// Activations whose completion never came (their handler was leaked on purpose) and capture threads that did not end in time.
 pub fn detached() -> usize {
@@ -67,7 +167,7 @@ pub fn detached() -> usize {
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct Completion {
-    tx: Mutex<Option<mpsc::SyncSender<()>>>,
+    signal: Arc<Signal>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
@@ -75,15 +175,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
         &self,
         _op: windows_core::Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows_core::Result<()> {
-        // runs on a worker thread of the audio service's apartment: only signal; the result is read by the waiting thread
-        if let Some(tx) = self
-            .tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = tx.try_send(());
-        }
+        // runs on a worker thread of the audio service's apartment: only signal; the result is read by the waiting thread (a late call is counted)
+        self.signal.fire();
         Ok(())
     }
 }
@@ -162,6 +255,8 @@ struct Shared {
     finished: bool,
     /// The start of the latest identity check that passed: packets read before it are released to the recorder, later ones wait for the next check.
     verified_until: Option<Instant>,
+    /// The reason of the FIRST failed identity check (Task 030, L-238): once set, nothing is verified any more and the source ends as lost.
+    tainted: Option<String>,
 }
 
 impl Shared {
@@ -195,6 +290,12 @@ impl Channel {
     }
     fn push_packet_at(&self, read_at: Instant, p: AudioPacket) {
         let mut s = self.lock();
+        if s.finished || s.tainted.is_some() {
+            // a packet after the end (a capture thread left behind) or after a failed check can never be verified: discarded, counted
+            s.stats.unverified_dropped_packets += 1;
+            s.stats.unverified_dropped_frames += u64::from(p.frames);
+            return;
+        }
         let packets =
             s.q.iter()
                 .filter(|e| matches!(e.1, AudioEvent::Packet(_)))
@@ -219,14 +320,49 @@ impl Channel {
     /// A passed identity check that started at `started`: the packets read before it may be handed over.
     fn verified(&self, started: Instant) {
         let mut s = self.lock();
+        if s.tainted.is_some() || s.finished {
+            // a check that passes AFTER a failed one proves nothing about the time between them (L-238)
+            return;
+        }
         s.verified_until = Some(s.verified_until.map_or(started, |v| v.max(started)));
         drop(s);
         self.cv.notify_one();
+    }
+    /// A failed identity check: taints the source for good (only the first reason is kept) and discards every packet no earlier passed check covered.
+    fn fail(&self, why: String) {
+        let mut s = self.lock();
+        if s.tainted.is_none() && !s.finished {
+            s.stats.identity_failures += 1;
+            let v = s.verified_until;
+            let (mut packets, mut frames) = (0u64, 0u64);
+            s.q.retain(|(at, ev)| match ev {
+                AudioEvent::Packet(p) if v.is_none_or(|v| *at > v) => {
+                    packets += 1;
+                    frames += u64::from(p.frames);
+                    false
+                }
+                _ => true,
+            });
+            s.stats.unverified_dropped_packets += packets;
+            s.stats.unverified_dropped_frames += frames;
+            s.tainted = Some(why);
+        }
+        drop(s);
+        self.cv.notify_one();
+    }
+    /// The reason of the first failed check, if any.
+    fn tainted(&self) -> Option<String> {
+        self.lock().tainted.clone()
     }
     /// The end of the source. Packets that no identity check has covered are discarded (counted): their origin is not proven.
     fn push_final(&self, e: AudioEvent) {
         let mut s = self.lock();
         if !s.finished {
+            // a tainted source ends as lost with the reason of its first failure, whatever the caller saw (L-238)
+            let e = match s.tainted.clone() {
+                Some(why) => AudioEvent::Lost(why),
+                None => e,
+            };
             if let AudioEvent::Lost(why) = &e {
                 s.stats.lost_reason = Some(why.clone());
             }
@@ -318,6 +454,171 @@ impl Drop for EventHandle {
 }
 
 /// Field order matters: the audio clients are released before the event they signal is closed (fields drop in declaration order).
+/// Task 030 (L-230): what `IAudioClock` / `IAudioClock2` of the process loopback client say, read every [`CLOCK_PERIOD`] (bounded: at most
+/// [`CLOCK_MAX_POINTS`] readings), compared with the frames the capture counted at the same moment and with QPC. Read only; nothing is set. The
+/// documentation does not say what these return for a process loopback client (P01-C) - this is the measurement.
+struct ClockProbe {
+    clock: Option<IAudioClock>,
+    clock2: Option<IAudioClock2>,
+    frequency: u64,
+    error: Option<String>,
+    /// (position, QPC of the position in 100 ns, frames counted by the capture, QPC when read in 100 ns)
+    points: Vec<(u64, u64, u64, u64)>,
+    device: Vec<(u64, u64)>,
+    get_errors: u64,
+    clock2_error: Option<String>,
+    last: Option<Instant>,
+}
+
+const CLOCK_PERIOD: Duration = Duration::from_millis(250);
+const CLOCK_MAX_POINTS: usize = 2400;
+
+impl ClockProbe {
+    fn new(client: &IAudioClient) -> ClockProbe {
+        let mut p = ClockProbe {
+            clock: None,
+            clock2: None,
+            frequency: 0,
+            error: None,
+            points: Vec::new(),
+            device: Vec::new(),
+            get_errors: 0,
+            clock2_error: None,
+            last: None,
+        };
+        // SAFETY: `client` is an initialised audio client; GetService returns a new reference or an error.
+        match unsafe { client.GetService::<IAudioClock>() } {
+            Ok(c) => {
+                // SAFETY: valid clock interface.
+                match unsafe { c.GetFrequency() } {
+                    Ok(f) => p.frequency = f,
+                    Err(e) => p.error = Some(format!("IAudioClock::GetFrequency: {e}")),
+                }
+                match c.cast::<IAudioClock2>() {
+                    Ok(c2) => p.clock2 = Some(c2),
+                    Err(e) => p.clock2_error = Some(format!("IAudioClock2: {e}")),
+                }
+                p.clock = Some(c);
+            }
+            Err(e) => p.error = Some(format!("GetService(IAudioClock): {e}")),
+        }
+        p
+    }
+
+    fn sample(&mut self, counted: u64) {
+        // each series is bounded on its own (one of them may keep failing while the other grows)
+        if self.clock.is_none()
+            || (self.points.len() >= CLOCK_MAX_POINTS && self.device.len() >= CLOCK_MAX_POINTS)
+            || self.last.is_some_and(|t| t.elapsed() < CLOCK_PERIOD)
+        {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let (mut pos, mut qpc) = (0u64, 0u64);
+        if let Some(c) = &self.clock {
+            // SAFETY: both out-pointers refer to live locals.
+            match unsafe { c.GetPosition(&raw mut pos, Some(&raw mut qpc)) } {
+                Ok(()) if self.points.len() < CLOCK_MAX_POINTS => {
+                    self.points.push((pos, qpc, counted, qpc_100ns()));
+                }
+                Ok(()) => {}
+                Err(_) => self.get_errors += 1,
+            }
+        }
+        if let Some(c2) = &self.clock2 {
+            let (mut dpos, mut dqpc) = (0u64, 0u64);
+            // SAFETY: both out-pointers refer to live locals.
+            match unsafe { c2.GetDevicePosition(&raw mut dpos, Some(&raw mut dqpc)) } {
+                Ok(()) if self.device.len() < CLOCK_MAX_POINTS => self.device.push((dpos, dqpc)),
+                Ok(()) => {}
+                Err(e) => {
+                    if self.clock2_error.is_none() {
+                        self.clock2_error = Some(format!("IAudioClock2::GetDevicePosition: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        let opt = |v: Option<f64>| v.map_or("null".to_string(), |x| format!("{x:.3}"));
+        let s = |v: &Option<String>| v.as_deref().map_or("null".into(), crate::json_str);
+        let f = self.frequency as f64;
+        // position (seconds of the clock) and counted frames (seconds at 48 kHz) against the QPC time stamps
+        let pos_fit = slope_ppm(
+            self.points
+                .iter()
+                .filter(|p| p.1 != 0)
+                .map(|p| (p.1 as f64 / 1e7, if f > 0.0 { p.0 as f64 / f } else { 0.0 })),
+        );
+        let counted_fit = slope_ppm(self.points.iter().map(|p| {
+            (
+                p.3 as f64 / 1e7,
+                p.2 as f64 / f64::from(recording_core::audio::RATE),
+            )
+        }));
+        let dev_fit = slope_ppm(self.device.iter().filter(|d| d.1 != 0).map(|d| {
+            (
+                d.1 as f64 / 1e7,
+                d.0 as f64 / f64::from(recording_core::audio::RATE),
+            )
+        }));
+        let first = self.points.first();
+        let last = self.points.last();
+        let diff_ms = |p: Option<&(u64, u64, u64, u64)>| {
+            p.filter(|_| f > 0.0).map(|p| {
+                (p.0 as f64 / f - p.2 as f64 / f64::from(recording_core::audio::RATE)) * 1000.0
+            })
+        };
+        format!(
+            concat!(
+                "{{\"available\":{},\"error\":{},\"frequency\":{},\"points\":{},\"get_errors\":{},\"position_first\":{},\"position_last\":{},",
+                "\"position_advanced\":{},\"qpc_span_s\":{},\"position_vs_qpc_ppm\":{},\"counted_vs_qpc_ppm\":{},\"position_minus_counted_ms_first\":{},",
+                "\"position_minus_counted_ms_last\":{},\"clock2_error\":{},\"device_points\":{},\"device_position_last\":{},\"device_vs_qpc_ppm\":{}}}"
+            ),
+            self.clock.is_some(),
+            s(&self.error),
+            self.frequency,
+            self.points.len(),
+            self.get_errors,
+            first.map_or(0, |p| p.0),
+            last.map_or(0, |p| p.0),
+            last.zip(first).is_some_and(|(l, f)| l.0 > f.0),
+            opt(last
+                .zip(first)
+                .map(|(l, f)| (l.3 as f64 - f.3 as f64) / 1e7)),
+            opt(pos_fit),
+            opt(counted_fit),
+            opt(diff_ms(first)),
+            opt(diff_ms(last)),
+            s(&self.clock2_error),
+            self.device.len(),
+            self.device.last().map_or(0, |d| d.0),
+            opt(dev_fit),
+        )
+    }
+}
+
+/// Least-squares slope of `y` (seconds of a clock) against `x` (seconds of QPC), as ppm off 1; `None` below 3 points or without spread.
+fn slope_ppm(pts: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+    let v: Vec<(f64, f64)> = pts.collect();
+    if v.len() < 3 {
+        return None;
+    }
+    let (x0, y0) = v[0];
+    let n = v.len() as f64;
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    for (x, y) in &v {
+        let (x, y) = (x - x0, y - y0);
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let d = n * sxx - sx * sx;
+    (d > 0.0 && sy.abs() > 0.0).then(|| ((n * sxy - sx * sy) / d - 1.0) * 1e6)
+}
+
 struct Capture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -333,7 +634,35 @@ impl Drop for Capture {
     }
 }
 
-fn activate(pid: u32, buffer_hns: i64) -> Result<(Capture, u32), String> {
+/// Why an activation failed. `Detached`: the completion never came (timeout or stop) and COM objects were leaked on purpose - the calling thread must
+/// then not uninitialise COM.
+#[derive(Debug)]
+enum ActivateError {
+    Failed(String),
+    Detached(String),
+}
+
+impl From<String> for ActivateError {
+    fn from(s: String) -> ActivateError {
+        ActivateError::Failed(s)
+    }
+}
+
+impl From<&str> for ActivateError {
+    fn from(s: &str) -> ActivateError {
+        ActivateError::Failed(s.into())
+    }
+}
+
+impl ActivateError {
+    fn text(&self) -> String {
+        match self {
+            ActivateError::Failed(s) | ActivateError::Detached(s) => s.clone(),
+        }
+    }
+}
+
+fn activate(pid: u32, buffer_hns: i64, stop: &AtomicBool) -> Result<(Capture, u32), ActivateError> {
     // on the heap: if the activation never completes, the parameters are leaked together with the operation (the call may still read them)
     let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -345,7 +674,7 @@ fn activate(pid: u32, buffer_hns: i64) -> Result<(Capture, u32), String> {
             },
         },
     });
-    // `windows` implements Drop for PROPVARIANT as PropVariantClear, which would hand the blob pointer (`params`, on this stack) to CoTaskMemFree: the
+    // `windows` implements Drop for PROPVARIANT as PropVariantClear, which would hand the blob pointer (`params`, on the heap) to CoTaskMemFree: the
     // variant is therefore NEVER dropped (ManuallyDrop). Found by the first process-loopback run of Task 029 (STATUS_HEAP_CORRUPTION when `activate`
     // returned); see docs/KNOWN_ISSUES.md.
     let mut pv = Box::new(ManuallyDrop::new(PROPVARIANT::default()));
@@ -360,8 +689,9 @@ fn activate(pid: u32, buffer_hns: i64) -> Result<(Capture, u32), String> {
         };
     }
     let (tx, rx) = mpsc::sync_channel::<()>(1);
+    let signal = Arc::new(Signal::new(tx));
     let handler: IActivateAudioInterfaceCompletionHandler = Completion {
-        tx: Mutex::new(Some(tx)),
+        signal: Arc::clone(&signal),
     }
     .into();
     // SAFETY: the device path is a static wide string; the IID is a live constant; `pv` is a valid VT_BLOB PROPVARIANT (above); `handler` is a live agile
@@ -375,18 +705,30 @@ fn activate(pid: u32, buffer_hns: i64) -> Result<(Capture, u32), String> {
         )
     }
     .map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?;
-    match rx.recv_timeout(ACTIVATION_TIMEOUT) {
-        Ok(()) => {}
-        Err(_) => {
-            // the completion has not run: the handler and the operation must not be released before it does (documented rule) - leak them, counted
+    match await_completion(&rx, ACTIVATION_TIMEOUT, stop) {
+        Wait::Completed => {}
+        w @ (Wait::TimedOut | Wait::Cancelled) => {
+            // the completion has not run: the handler and the operation must not be released before it does (documented rule) - leak them with the
+            // parameters and the variant the call may still read; the signal is closed first, so a completion from now on (or one since the last poll)
+            // only counts itself (Signal::fire / Signal::close)
+            signal.close();
             std::mem::forget(handler);
             std::mem::forget(op);
             std::mem::forget(pv);
             std::mem::forget(params);
             DETACHED.fetch_add(1, Ordering::SeqCst);
-            return Err(format!(
-                "the activation did not complete within {} s",
-                ACTIVATION_TIMEOUT.as_secs()
+            return Err(ActivateError::Detached(if w == Wait::TimedOut {
+                format!(
+                    "the activation did not complete within {} s",
+                    ACTIVATION_TIMEOUT.as_secs()
+                )
+            } else {
+                "the activation was cancelled by the stop".into()
+            }));
+        }
+        Wait::Abandoned => {
+            return Err(ActivateError::Failed(
+                "the activation released its completion handler without calling it".into(),
             ));
         }
     }
@@ -532,6 +874,15 @@ fn drain(c: &Capture, anchor: &QpcAnchor, ch: &Channel, counted: &mut u64) -> Re
             let us = u64::try_from(got.elapsed().as_micros()).unwrap_or(u64::MAX);
             s.stats.max_handover_us = s.stats.max_handover_us.max(us);
         }
+        if !silent && !null {
+            let mut s = ch.lock();
+            for v in &samples {
+                let a = u64::from(v.unsigned_abs());
+                s.stats.sample_peak = s.stats.sample_peak.max(a);
+                s.stats.sample_sumsq += u128::from(a * a);
+            }
+            s.stats.sample_count += samples.len() as u64;
+        }
         let position = if dev != 0 { dev } else { *counted };
         *counted += u64::from(frames);
         ch.push_packet_at(
@@ -555,16 +906,17 @@ fn capture_thread(
     cfg: &LoopbackConfig,
     ch: &Channel,
     stop: &AtomicBool,
-    lost: &Mutex<Option<String>>,
+    cache: &Mutex<HashCache>,
     ready: &mpsc::SyncSender<Ready>,
 ) {
-    let mut cache = HashCache::default();
-    let check = |cache: &mut HashCache, when: &str| -> Result<(), String> {
-        identity::check(&cfg.target, &cfg.allow, cfg.controller, cache)
+    // one cache (hashes and the remembered members of the tree, Task 030 L-238) shared with the watcher
+    let check = |when: &str| -> Result<(), String> {
+        let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        identity::check(&cfg.target, &cfg.allow, cfg.controller, &mut c)
             .map(|_| ())
             .map_err(|r| format!("{when}: {r}"))
     };
-    if let Err(e) = check(&mut cache, "before the activation") {
+    if let Err(e) = check("before the activation") {
         let _ = ready.send(Ready::Refused(e));
         return;
     }
@@ -576,20 +928,26 @@ fn capture_thread(
     }
     let t = Instant::now();
     eprintln!("[{}] activating", cfg.label);
-    let result = activate(cfg.target.pid, cfg.buffer_hns).and_then(|(c, frames)| {
-        eprintln!(
-            "[{}] activated and initialised: buffer {frames} frames",
-            cfg.label
-        );
-        // the process may have ended or its id been recycled while the activation ran
-        check(&mut cache, "after the activation")?;
-        // SAFETY: initialised client with its event handle set.
-        unsafe { c.client.Start() }.map_err(|e| format!("IAudioClient::Start: {e}"))?;
-        let first = Instant::now();
-        check(&mut cache, "before the first samples")?;
-        ch.verified(first);
-        Ok((c, frames))
-    });
+    let mut com_leaked = false;
+    let result = activate(cfg.target.pid, cfg.buffer_hns, stop)
+        .map_err(|e| {
+            com_leaked = matches!(e, ActivateError::Detached(_));
+            e.text()
+        })
+        .and_then(|(c, frames)| {
+            eprintln!(
+                "[{}] activated and initialised: buffer {frames} frames",
+                cfg.label
+            );
+            // the process may have ended or its id been recycled while the activation ran
+            check("after the activation")?;
+            // SAFETY: initialised client with its event handle set.
+            unsafe { c.client.Start() }.map_err(|e| format!("IAudioClient::Start: {e}"))?;
+            let first = Instant::now();
+            check("before the first samples")?;
+            ch.verified(first);
+            Ok((c, frames))
+        });
     let capture = match result {
         Ok((c, frames)) => {
             let activation_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -612,6 +970,7 @@ fn capture_thread(
     if let Some(c) = capture {
         let anchor = QpcAnchor::new();
         let mut counted = 0u64;
+        let mut probe = ClockProbe::new(&c.client);
         let end = loop {
             // SAFETY: `c.event` is a valid event handle for the life of `c`.
             let w = unsafe { WaitForSingleObject(c.event.0, 50) };
@@ -621,29 +980,46 @@ fn capture_thread(
             {
                 break AudioEvent::Lost(e);
             }
-            if let Some(why) = lost.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            probe.sample(counted);
+            if let Some(why) = ch.tainted() {
                 break AudioEvent::Lost(why);
             }
             if stop.load(Ordering::Relaxed) {
-                // what is still in the buffer at the stop is taken (bounded), then one last identity check covers it
-                let _ = drain(&c, &anchor, ch, &mut counted);
+                // what is still in the buffer at the stop is taken (bounded), then one last identity check covers it; a capture error here is a loss
+                if let Err(e) = drain(&c, &anchor, ch, &mut counted) {
+                    break AudioEvent::Lost(format!("at the stop: {e}"));
+                }
                 let last = Instant::now();
-                match check(&mut cache, "at the stop") {
+                ch.lock().stats.identity_checks += 1;
+                match check("at the stop") {
+                    // a pass at the stop never overrides a failure the watcher saw just before (verified() ignores it, push_final reports the loss)
                     Ok(()) => {
                         ch.verified(last);
-                        break AudioEvent::End;
+                        break ch.tainted().map_or(AudioEvent::End, AudioEvent::Lost);
                     }
-                    Err(e) => break AudioEvent::Lost(e),
+                    Err(e) => {
+                        ch.fail(e.clone());
+                        break AudioEvent::Lost(e);
+                    }
                 }
             }
         };
         eprintln!("[{}] capture ends: {end:?}", cfg.label);
+        ch.lock().stats.clock = probe.summary();
+        // the clock interfaces are released before the client and before COM is uninitialised
+        drop(probe);
         drop(c);
         ch.push_final(end);
     } else {
         ch.push_final(AudioEvent::End);
     }
-    // SAFETY: balances the successful CoInitializeEx above; every COM object of this thread was released before.
+    if com_leaked {
+        // objects of an activation that never completed were leaked on purpose and still live in this apartment: COM stays initialised for them
+        // (the worker refuses the source and exits, which releases everything)
+        return;
+    }
+    // SAFETY: balances the successful CoInitializeEx above; on this path every COM object of this thread was released before (the capture `c` was
+    // dropped above, a failed activation released its operation and handler, and a leaked activation returned before this line).
     unsafe { CoUninitialize() };
 }
 
@@ -659,17 +1035,17 @@ impl AudioFeed for ProcessLoopbackFeed {
         self.began = true;
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Ready>(1);
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let lost = Arc::new(Mutex::new(None::<String>));
-        let (cfg, ch, stop, lost2) = (
+        let cache = Arc::new(Mutex::new(HashCache::default()));
+        let (cfg, ch, stop, cache2) = (
             self.cfg.clone(),
             Arc::clone(&self.ch),
             Arc::clone(&self.stop),
-            Arc::clone(&lost),
+            Arc::clone(&cache),
         );
         let h = std::thread::Builder::new()
             .name(format!("mf-audio-cap-{}", self.cfg.label))
             .spawn(move || {
-                capture_thread(&cfg, &ch, &stop, &lost2, &ready_tx);
+                capture_thread(&cfg, &ch, &stop, &cache2, &ready_tx);
                 let _ = done_tx.send(());
             })
             .map_err(|e| RecError(format!("the capture thread could not start: {e}")))?;
@@ -686,7 +1062,7 @@ impl AudioFeed for ProcessLoopbackFeed {
                 return Err(RecError("the capture did not become ready in time".into()));
             }
         }
-        // the watcher: the identity of the source and its tree, every 250 ms, for as long as the capture runs
+        // the watcher: the identity of the source and its tree, every WATCH_PERIOD, for as long as the capture runs
         let (cfg, stop, ch) = (
             self.cfg.clone(),
             Arc::clone(&self.stop),
@@ -695,19 +1071,21 @@ impl AudioFeed for ProcessLoopbackFeed {
         let w = std::thread::Builder::new()
             .name(format!("mf-audio-watch-{}", self.cfg.label))
             .spawn(move || {
-                let mut cache = HashCache::default();
                 while !stop.load(Ordering::Relaxed) && !ch.lock().finished {
                     std::thread::sleep(WATCH_PERIOD);
                     let started = Instant::now();
-                    let r = identity::check(&cfg.target, &cfg.allow, cfg.controller, &mut cache);
+                    let r = {
+                        let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                        identity::check(&cfg.target, &cfg.allow, cfg.controller, &mut c)
+                    };
                     ch.lock().stats.identity_checks += 1;
-                    if r.is_ok() {
-                        ch.verified(started);
-                    }
-                    if let Err(e) = r {
-                        *lost.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(format!("while capturing: {e}"));
-                        break;
+                    match r {
+                        Ok(_) => ch.verified(started),
+                        Err(e) => {
+                            // the first failure taints the source for good; the capture thread ends it as lost
+                            ch.fail(format!("while capturing: {e}"));
+                            break;
+                        }
                     }
                 }
             });
@@ -878,6 +1256,185 @@ mod tests {
         // a target without a creation time is refused before anything is activated
         assert!(f.begin().is_err());
         assert_eq!(detached(), 0);
+    }
+
+    fn channel() -> Channel {
+        Channel {
+            m: Mutex::new(Shared::default()),
+            cv: Condvar::new(),
+            capacity: 64,
+        }
+    }
+
+    fn handed(ch: &Channel) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut s = ch.lock();
+        while s.front_ready() {
+            match s.q.pop_front() {
+                Some((_, AudioEvent::Packet(p))) => out.push(format!("p{}", p.frames)),
+                Some((_, AudioEvent::Lost(w))) => out.push(format!("lost:{w}")),
+                Some((_, AudioEvent::End)) => out.push("end".into()),
+                Some((_, AudioEvent::Idle)) | None => break,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_failed_check_followed_by_a_passing_one_releases_nothing_more_and_the_source_ends_lost() {
+        let ch = channel();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        ch.push_packet_at(ms(0), pkt(100));
+        ch.verified(ms(1)); // covers the first packet
+        ch.push_packet_at(ms(10), pkt(101)); // read after the last good check
+        ch.fail("while capturing: process 7 in the tree of the source runs an executable that is not allowed".into());
+        // the foreign child left the tree; a later check passes - it must not release anything (L-238)
+        ch.verified(ms(200));
+        ch.push_packet_at(ms(210), pkt(102)); // read after the failure: never verifiable
+        ch.verified(ms(300));
+        ch.push_final(AudioEvent::End); // whoever ends it, a tainted source ends as lost
+        let got = handed(&ch);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], "p100");
+        assert!(got[1].starts_with("lost:while capturing"), "{got:?}");
+        assert_eq!(got[2], "end");
+        let st = ch.lock().stats.clone();
+        assert_eq!(
+            (st.unverified_dropped_packets, st.unverified_dropped_frames),
+            (2, 203)
+        );
+        assert_eq!(st.identity_failures, 1);
+        assert!(st.lost_reason.is_some_and(|r| r.contains("not allowed")));
+    }
+
+    #[test]
+    fn a_failure_while_stopping_wins_over_a_pass_at_the_stop() {
+        let ch = channel();
+        let t0 = Instant::now();
+        ch.push_packet_at(t0, pkt(200));
+        // the watcher fails just before the stop; the foreign process leaves; the check at the stop passes
+        ch.fail("while capturing: foreign".into());
+        ch.verified(t0 + Duration::from_millis(5));
+        // what the capture thread computes at the stop (capture_thread): a pass maps to the taint
+        let end = ch.tainted().map_or(AudioEvent::End, AudioEvent::Lost);
+        assert!(matches!(&end, AudioEvent::Lost(w) if w.contains("foreign")));
+        ch.push_final(end);
+        assert_eq!(
+            handed(&ch),
+            vec!["lost:while capturing: foreign".to_string(), "end".into()]
+        );
+        assert_eq!(ch.lock().stats.unverified_dropped_packets, 1);
+    }
+
+    #[test]
+    fn a_loss_with_pending_packets_keeps_what_was_verified_and_discards_the_rest() {
+        let ch = channel();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for (i, at) in [0u64, 10, 20].into_iter().enumerate() {
+            ch.push_packet_at(ms(at), pkt(300 + i as u32));
+        }
+        ch.verified(ms(15)); // covers the first two
+        for (i, at) in [30u64, 40].into_iter().enumerate() {
+            ch.push_packet_at(ms(at), pkt(400 + i as u32));
+        }
+        ch.push_final(AudioEvent::Lost("the source process is not running".into()));
+        assert_eq!(
+            handed(&ch),
+            vec![
+                "p300".to_string(),
+                "p301".into(),
+                "lost:the source process is not running".into(),
+                "end".into()
+            ]
+        );
+        let st = ch.lock().stats.clone();
+        assert_eq!(
+            (st.unverified_dropped_packets, st.unverified_dropped_frames),
+            (3, 302 + 400 + 401)
+        );
+        // a capture thread left behind after the end: its packets and checks change nothing
+        ch.push_packet_at(ms(50), pkt(500));
+        ch.verified(ms(60));
+        assert!(handed(&ch).is_empty());
+        assert_eq!(ch.lock().stats.unverified_dropped_packets, 4);
+    }
+
+    #[test]
+    fn the_activation_wait_completes_times_out_within_its_bound_and_is_cancelled_by_the_stop() {
+        let stop = AtomicBool::new(false);
+        // a completion that comes late but within the timeout
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let sig = Arc::new(Signal::new(tx));
+        let s2 = Arc::clone(&sig);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            s2.fire()
+        });
+        assert_eq!(
+            await_completion(&rx, Duration::from_secs(2), &stop),
+            Wait::Completed
+        );
+        assert!(h.join().expect("join"), "the waiting side got it");
+        assert!(!sig.fire(), "a handler fires at most once");
+        // no completion: the wait ends at the timeout, never later than the bound plus one slice
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let t = Instant::now();
+        assert_eq!(
+            await_completion(&rx, Duration::from_millis(150), &stop),
+            Wait::TimedOut
+        );
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(150) && took < Duration::from_millis(1000),
+            "{took:?}"
+        );
+        // the completion arrives after the wait gave up: it finds nobody, does nothing else, and is counted as late
+        drop(rx);
+        let late = late_completions();
+        let sig = Signal::new(tx);
+        assert!(!sig.fire());
+        assert_eq!(late_completions(), late + 1);
+        // the wait gives up and closes the signal: a completion after the close, or one that fired just before it, is counted as late
+        let (tx, _rx) = mpsc::sync_channel::<()>(1);
+        let sig = Signal::new(tx);
+        let late = late_completions();
+        assert!(!sig.close());
+        assert!(!sig.fire());
+        assert_eq!(late_completions(), late + 1);
+        let (tx, _rx) = mpsc::sync_channel::<()>(1);
+        let sig = Signal::new(tx);
+        assert!(sig.fire());
+        assert!(sig.close(), "fired between the last poll and the close");
+        assert_eq!(late_completions(), late + 2);
+        assert!(!sig.fire(), "fired at most once");
+        // a stop while waiting cancels the wait promptly
+        let (_tx, rx) = mpsc::sync_channel::<()>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let st2 = Arc::clone(&stop);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            st2.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        assert_eq!(
+            await_completion(&rx, Duration::from_secs(5), &stop),
+            Wait::Cancelled
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        h.join().expect("join");
+        // a handler released without being called: the operation is over
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        drop(Signal::new(tx));
+        assert_eq!(
+            await_completion(&rx, Duration::from_secs(5), &AtomicBool::new(false)),
+            Wait::Abandoned
+        );
     }
 
     #[test]
