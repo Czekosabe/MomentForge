@@ -214,3 +214,9 @@ Crate `crates/recording-core` (biblioteka `recording_core`, narzędzie `mf-rec-s
 ## Task 027 — przechwytywanie jednego okna (Phase 06-B; ADR 0059)
 
 `recording-core` dostał granicę `FrameFeed` (źródło obrazów z ograniczoną pulą buforów); `crates/capture-win` implementuje ją przez Windows Graphics Capture dla jednego okna z dowodem tożsamości (HWND, PID, czas utworzenia, znacznik, klasa, tytuł). Przechwytywanie jest oddzielone od kodowania i zapisu (kanał o pojemności 2 → kolejka `DropOldest` → pisarz o stałej liczbie klatek → helper kodera w Job Object); jeden proces roboczy na sesję; `recording-core` pozostaje bez `unsafe`. Szczegóły: [ADR 0059](adr/0059-window-capture-wgc.md), [raport](phases/WINDOW_CAPTURE_INTEGRATION.md).
+
+## Task 029 — przechwytywanie dźwięku niezależnych procesów (Phase 06-C; ADR 0061)
+
+- `recording-core::audio` (bez `unsafe`): cecha `AudioFeed` (źródło pakietów PCM z czasem `Instant`), `Placer` (oś czasu od `t0` obrazu, tolerancja 2 ms, liczone luki/nałożenia/rozgrzewka/po końcu/dopełnienie/przycięcie), `run_tracks` (jeden wątek dla wszystkich ścieżek, zapis z opóźnieniem 500 ms, ≤ 3 s pamięci na ścieżkę). `pipeline::run_live_with_audio` — źródła dźwięku startują przed koderem; ścieżki kończą się dokładnie na długości wideo; mux AAC na ścieżkę.
+- `crates/audio-capture-win` (jedyne `unsafe` dla dźwięku): `identity` (PID + czas utworzenia, ścieżka, SHA-256 z listy dozwolonych, proces kontrolujący, konserwatywne drzewo), `loopback` (WASAPI process loopback wyłącznie INCLUDE, pętla zdarzeń, ograniczona kolejka, nadzorca tożsamości co 100 ms, przekazanie po późniejszej udanej kontroli), `analysis` (niezależna analiza pliku), narzędzia testowe `mf-audiogen`, `mf-audio-worker`, `mf-audio-drive`.
+- Granice: brak mikrofonu, loopbacku urządzenia, trybu EXCLUDE i sterowania urządzeniami/głośnością (statyczna reguła źródeł w testach); brak UI wyboru źródła dźwięku.

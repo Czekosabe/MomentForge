@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod disk;
 pub mod encode;
 pub mod feed;

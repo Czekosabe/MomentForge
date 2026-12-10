@@ -1,0 +1,57 @@
+[package]
+name = "audio-capture-win"
+description = "MomentForge independent process audio capture (Task 029, Phase 06-C): WASAPI process loopback (INCLUDE_TARGET_PROCESS_TREE only) of ONE verified MomentForge test process tree per track, delivered to the recording core through its AudioFeed seam. The only crate of the audio capture path that contains unsafe code. Includes the test tone generator, the recording worker, the driver and the independent analysis of the finished file."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "audio_capture_win"
+path = "src/lib.rs"
+
+[dependencies]
+recording-core = { path = "../recording-core", version = "0.0.0" }
+proc-job = { path = "../proc-job", version = "0.0.0" }
+# the test tone generator plays through the existing WASAPI render output (no second render implementation)
+audio-win = { path = "../audio-win", version = "0.0.0" }
+player = { path = "../player", version = "0.0.0" }
+# the window capture of Phase 06-B for the A/V scenario (our own test window only)
+capture-win = { path = "../capture-win", version = "0.0.0" }
+# SHA-256 of the executables of the sources (safe code, already in the workspace)
+player-ffmpeg = { path = "../player-ffmpeg", version = "0.0.0" }
+# Same versions as the rest of the workspace (already in Cargo.lock); only compile-time feature flags are added (docs/adr/0061-process-audio-capture.md).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+] }
+# the `#[implement]` macro of the completion handler names this crate directly (same version as the one `windows` uses)
+windows-core = { version = "0.62" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true
+
+# TEST FIXTURE: our own quiet test-tone generator (roles A/B/C, child process mode). Never started by the product.
+[[bin]]
+name = "mf-audiogen"
+path = "src/bin/mf-audiogen.rs"
+
+# The recording worker: verifies the audio sources, captures each one into its own track and records through the recording core.
+[[bin]]
+name = "mf-audio-worker"
+path = "src/bin/mf-audio-worker.rs"
+
+# Test driver: starts the generators and the worker (in a Job Object), runs the scenarios and analyses the finished file independently.
+[[bin]]
+name = "mf-audio-drive"
+path = "src/bin/mf-audio-drive.rs"

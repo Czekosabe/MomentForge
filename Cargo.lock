@@ -366,6 +366,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio-capture-win"
+version = "0.0.0"
+dependencies = [
+ "audio-win",
+ "capture-win",
+ "player",
+ "player-ffmpeg",
+ "proc-job",
+ "recording-core",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "audio-win"
 version = "0.0.0"
 dependencies = [

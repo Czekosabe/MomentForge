@@ -491,3 +491,7 @@ Koszt L-220: CAP-28-G CPU potoku 7,2 → 9,6 % jednego rdzenia (limit +5 pp), wo
 | 720p30, 1080p30, 720p60 D3D przed → po | 0 → 0; 0,111 → 0; 0 → 0 % | |
 
 CAP-28-G: CPU potoku 9,7 → 12,2 % jednego rdzenia (limit +5 pp), worker prywatny 87,4 → 143,2 MiB.
+
+## Task 029 — przechwytywanie dźwięku własnych procesów testowych (informacja; zamrożona generacja `aud-g3`, jedna maszyna, nie izolowana)
+
+Długi przebieg A/V 1080p60, 280 s, dwie ścieżki process loopback (próbkowanie ≈ 1 s, `Get-Process`): pracownik nagrywający ≈ 14,8 % jednego rdzenia (z obrazem 1080p60), pamięć prywatna 82,6 → 90,7 MiB (jeden skok, potem płasko; nachylenie 0,31 MiB/min), uchwyty 396–401, wątki ≈ 21; koder ≈ 17,8 % rdzenia; generatory ≤ 0,05 %. Synchronizacja ścieżek −7,5 ms (maks. 10 ms), A/V +9,0 ms (maks. 10,5 ms), dryf ≤ 0,13 ms w 280 s. Aktywacja źródła ≈ 15 ms; opóźnienie odczytu pakietu ≈ 10 ms. Wyniki: `perf-results/task029/official/` (poza Git); raport: [PROCESS_AUDIO_CAPTURE.md](phases/PROCESS_AUDIO_CAPTURE.md).

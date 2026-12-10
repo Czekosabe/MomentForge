@@ -298,9 +298,11 @@ fn read_tail(path: &Path, max: u64) -> String {
 pub struct MuxSpec<'a> {
     pub ffmpeg: &'a Path,
     pub part: &'a Path,
-    /// Raw s16le mono audio tracks, in track order.
+    /// Raw s16le audio tracks (interleaved when `channels` > 1), in track order.
     pub pcm_tracks: &'a [PathBuf],
     pub sample_rate: u32,
+    /// Channels of every track: 1 for the synthetic tones, 2 for captured audio (Task 029, `crate::audio`).
+    pub channels: u32,
     pub out: &'a Path,
     pub trim_to_shortest: bool,
     pub log: &'a Path,
@@ -341,9 +343,9 @@ pub fn mux_segment(m: &MuxSpec<'_>) -> Result<EncodeOutcome, RecError> {
             a.push(s.into());
         }
         a.push(sample_rate.to_string().into());
-        for s in ["-ac", "1", "-i"] {
-            a.push(s.into());
-        }
+        a.push("-ac".into());
+        a.push(m.channels.to_string().into());
+        a.push("-i".into());
         a.push(p.as_os_str().to_owned());
     }
     a.push("-map".into());
@@ -521,6 +523,7 @@ mod tests {
             part: Path::new("a.part"),
             pcm_tracks: &[],
             sample_rate: 48_000,
+            channels: 1,
             out: &out,
             trim_to_shortest: false,
             log: &dir.join("mf-mux-exists.log"),

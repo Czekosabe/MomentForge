@@ -107,6 +107,21 @@ struct Painter {
     decoy: bool,
     /// the number only in small cells between the rows of the recorder's sparse fingerprint (Task 028 round 3, L-220)
     local: bool,
+    /// Task 029 (A/V): `Some(hz)` = a black picture, white during the first tenth of every second (the schedule starts on a whole QPC second)
+    flash: Option<u32>,
+}
+
+/// The whole QPC second (seconds since the QPC epoch) on which the flash schedule starts (Task 029).
+static FLASH_SEC0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The A/V marker picture (Task 029): white during the first tenth of every second of the schedule, black otherwise - except on the QPC seconds divisible
+/// by 5 (the gaps identify the second, as in the clicks of the test-tone generator). True when it was drawn.
+fn fill_flash(buf: &mut [u8], index: u32, flash: Option<u32>) -> bool {
+    let Some(hz) = flash else { return false };
+    let second = FLASH_SEC0.load(std::sync::atomic::Ordering::Relaxed) + u64::from(index / hz);
+    let on = index % hz < (hz / 10).max(1) && !second.is_multiple_of(5);
+    buf.fill(if on { 255 } else { 0 });
+    true
 }
 
 impl Painter {
@@ -125,6 +140,7 @@ impl Painter {
                     });
                 }
             }
+        } else if fill_flash(&mut self.buf, index, self.flash) {
         } else if !(self.local && fill_local_bgra(&mut self.buf, w, h, index)) {
             fill_bgra(&mut self.buf, w, h, index);
         }
@@ -204,10 +220,17 @@ struct D3dPainter {
     buf: Vec<u8>,
     last_seen: u32,
     local: bool,
+    flash: Option<u32>,
 }
 
 impl D3dPainter {
-    fn new(hwnd: HWND, w: i32, h: i32, local: bool) -> Result<D3dPainter, String> {
+    fn new(
+        hwnd: HWND,
+        w: i32,
+        h: i32,
+        local: bool,
+        flash: Option<u32>,
+    ) -> Result<D3dPainter, String> {
         let levels = [D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut ctx: Option<ID3D11DeviceContext> = None;
@@ -261,12 +284,14 @@ impl D3dPainter {
             buf: vec![0u8; (w * h * 4) as usize],
             last_seen: 0,
             local,
+            flash,
         })
     }
 
     /// Draws picture `index` into the back buffer and presents it; returns the present count the swap chain assigned to it.
     fn paint(&mut self, index: u32) -> u32 {
-        if !(self.local && fill_local_bgra(&mut self.buf, self.w, self.h, index)) {
+        if fill_flash(&mut self.buf, index, self.flash) {
+        } else if !(self.local && fill_local_bgra(&mut self.buf, self.w, self.h, index)) {
             fill_bgra(&mut self.buf, self.w, self.h, index);
         }
         // SAFETY: the back buffer belongs to this swap chain and has exactly `w * h * 4` bytes per `w * 4` row pitch; `buf` holds that many bytes and
@@ -355,6 +380,9 @@ fn main() {
     // `--pattern local` (or MF_FIXTURE_PATTERN=local, which the driver sets): the picture number lives only in small cells that the recorder's sparse
     // fingerprint cannot see; everything else is one flat grey (Task 028 round 3, L-220)
     let local = pattern == "local";
+    // `--pattern flash` (Task 029, A/V synchronisation): black, white during the first tenth of every second; the schedule starts on a whole QPC second,
+    // so picture `k * hz` is due exactly on a whole second of the QPC clock - the moment the test-tone generator starts its click
+    let flash = (pattern == "flash").then_some(hz);
     if local && !local_pattern_supported(w as usize, h as usize) {
         eprintln!("the local pattern needs a picture of at least 512 x 256");
         std::process::exit(2);
@@ -423,9 +451,10 @@ fn main() {
         buf: vec![0u8; (w * h * 4) as usize],
         decoy,
         local,
+        flash,
     };
     let mut d3d = if use_d3d {
-        match D3dPainter::new(hwnd, w, h, local) {
+        match D3dPainter::new(hwnd, w, h, local, flash) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("the d3d renderer could not start: {e}");
@@ -436,8 +465,27 @@ fn main() {
         None
     };
     let mut log = String::new();
+    if flash.is_some() {
+        // start the schedule on the next whole second of the QPC clock (sleep to 2 ms before it, then wait actively)
+        let q = capture_win::clock::qpc_ns();
+        let boundary = (q / 1_000_000_000 + 1) * 1_000_000_000;
+        let wait = boundary - q;
+        if wait > 2_000_000 {
+            std::thread::sleep(Duration::from_nanos(wait - 2_000_000));
+        }
+        while capture_win::clock::qpc_ns() < boundary {
+            std::hint::spin_loop();
+        }
+        FLASH_SEC0.store(
+            boundary / 1_000_000_000,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let t0 = Instant::now();
     let t0_qpc = capture_win::clock::qpc_ns();
+    if flash.is_some() {
+        println!("FLASH t0_qpc_ns={t0_qpc}");
+    }
     let abs = |at: Instant| t0_qpc + u64::try_from(at.duration_since(t0).as_nanos()).unwrap_or(0);
     if trace_path.is_some() {
         log.push_str(&format!(

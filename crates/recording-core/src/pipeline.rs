@@ -12,6 +12,7 @@
 //! * after a crash the `.part` and the `.pcm` files are enough to rebuild a playable MP4 ([`recover_dir`]); the helper never outlives the recorder (Job Object).
 
 use crate::RecError;
+use crate::audio::{self, AudioFeed, AudioTrackReport, TrackControl};
 use crate::encode::{EncoderConfig, MuxSpec, VideoEncoder, VideoEncoderKind, mux_segment};
 use crate::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use crate::queue::{BoundedQueue, OverflowPolicy, PopResult, PushResult, QueueStats};
@@ -25,9 +26,9 @@ use crate::trace::{self, Stage};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Who shows up after an outage of the source.
@@ -165,6 +166,9 @@ impl SyntheticConfig {
     }
 }
 
+/// The file that records the format of captured raw tracks (Task 029), read by a recovery.
+pub const AUDIO_FORMAT_FILE: &str = "audio.fmt";
+
 fn pcm_paths(dir: &Path, tracks: u32) -> Vec<PathBuf> {
     (0..tracks).map(|i| dir.join(format!("a{i}.pcm"))).collect()
 }
@@ -291,6 +295,12 @@ pub struct SyntheticReport {
     pub feed: FeedStats,
     /// The number of output slots the recording was planned for when it ended (live sources: where the stop request fell).
     pub frames_planned: u64,
+    /// Length of the written video in nanoseconds (the timeline every captured track is cut or padded to).
+    pub video_ns: u64,
+    /// Captured audio tracks (Task 029; empty for the synthetic tones), in track order.
+    pub audio_tracks: Vec<AudioTrackReport>,
+    /// Live sources: the moment of output slot 0 (the origin of the timeline of the file), for measurements against an external clock.
+    pub origin: Option<Instant>,
 }
 
 impl SyntheticReport {
@@ -304,6 +314,14 @@ impl SyntheticReport {
     /// Fewer than two pictures: the session ended before its clock produced a timeline (stop while the encoder opened or the phase was found).
     pub fn is_degenerate(&self) -> bool {
         self.frames_written < 2
+    }
+
+    /// Every captured audio track is fully accounted (see `crate::audio`) and, for a finalised recording, exactly as long as the video.
+    pub fn audio_accounted(&self) -> bool {
+        let video_frames = audio::frames_of(Duration::from_nanos(self.video_ns));
+        self.audio_tracks.iter().all(|t| {
+            t.counters.accounted() && (!self.finalized || t.counters.file_frames == video_frames)
+        })
     }
 }
 
@@ -341,7 +359,7 @@ fn apply_ctl(session: &mut Session, lost_ms: &mut Option<u64>, c: Ctl) {
 /// Runs one synthetic recording of one segment. See the module documentation.
 pub fn run_synthetic(cfg: &SyntheticConfig) -> Result<SyntheticReport, RecError> {
     cfg.validate()?;
-    run_inner(cfg, None)
+    run_inner(cfg, None, Vec::new())
 }
 
 /// Runs one recording of one segment from a LIVE source (Task 027): the same queue, writer, session, helper, remux and manifest as the synthetic
@@ -351,7 +369,27 @@ pub fn run_live(
     cfg: &SyntheticConfig,
     feed: Box<dyn FrameFeed>,
 ) -> Result<SyntheticReport, RecError> {
+    run_live_with_audio(cfg, feed, Vec::new())
+}
+
+/// [`run_live`] with captured audio (Task 029): one track per feed, in order, on the timeline of the video (see `crate::audio`). `cfg.audio_tracks` must
+/// equal the number of feeds and `cfg.sample_rate` must be [`audio::RATE`]; the synthetic tones are not written. The feeds are started before the video
+/// encoder; a feed that cannot start refuses the whole recording before anything was recorded.
+pub fn run_live_with_audio(
+    cfg: &SyntheticConfig,
+    feed: Box<dyn FrameFeed>,
+    audio_feeds: Vec<Box<dyn AudioFeed>>,
+) -> Result<SyntheticReport, RecError> {
     cfg.validate()?;
+    if !audio_feeds.is_empty()
+        && (cfg.audio_tracks as usize != audio_feeds.len() || cfg.sample_rate != audio::RATE)
+    {
+        return Err(RecError(format!(
+            "captured audio needs audio_tracks = the number of feeds ({}) and a sample rate of {}",
+            audio_feeds.len(),
+            audio::RATE
+        )));
+    }
     if !cfg.paced {
         return Err(RecError(
             "a live source is always recorded in real time (paced)".into(),
@@ -362,18 +400,26 @@ pub fn run_live(
             "simulated outages and skipped frames belong to the synthetic source only".into(),
         ));
     }
-    run_inner(cfg, Some(feed))
+    run_inner(cfg, Some(feed), audio_feeds)
 }
 
 fn run_inner(
     cfg: &SyntheticConfig,
     feed: Option<Box<dyn FrameFeed>>,
+    mut audio_feeds: Vec<Box<dyn AudioFeed>>,
 ) -> Result<SyntheticReport, RecError> {
     fs::create_dir_all(&cfg.out_dir)?;
-    let own_files: Vec<PathBuf> = [cfg.part_path(), cfg.final_path(), cfg.manifest_path()]
-        .into_iter()
-        .chain(cfg.pcm_paths())
-        .collect();
+    let captured = !audio_feeds.is_empty();
+    let fmt_path = cfg.out_dir.join(AUDIO_FORMAT_FILE);
+    let own_files: Vec<PathBuf> = [
+        cfg.part_path(),
+        cfg.final_path(),
+        cfg.manifest_path(),
+        fmt_path.clone(),
+    ]
+    .into_iter()
+    .chain(cfg.pcm_paths())
+    .collect();
     for p in &own_files {
         if p.exists() {
             return Err(RecError(format!(
@@ -383,7 +429,46 @@ fn run_inner(
         }
     }
     // the audio files are created first, with `create_new`: nothing existing can be truncated, and a failure here has started nothing yet
-    let (mut pcm_files, created) = create_pcm_files(&cfg.pcm_paths(), cfg.audio_write_limit_bytes)?;
+    let (mut pcm_files, mut created) =
+        create_pcm_files(&cfg.pcm_paths(), cfg.audio_write_limit_bytes)?;
+    if captured {
+        // the format of the raw tracks, for a recovery after a crash (a captured track is stereo, a synthetic one mono)
+        let w = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fmt_path)
+            .and_then(|mut f| writeln!(f, "s16le {} {}", audio::RATE, audio::CHANNELS));
+        if let Err(e) = w {
+            drop(pcm_files);
+            for q in &created {
+                let _ = fs::remove_file(q);
+            }
+            return Err(e.into());
+        }
+        created.push(fmt_path.clone());
+        // the sources start before the video encoder (an activation takes time); one that cannot start refuses the recording
+        for i in 0..audio_feeds.len() {
+            if let Err(e) = audio_feeds[i].begin() {
+                for f in &mut audio_feeds {
+                    f.stop();
+                }
+                drop(pcm_files);
+                for q in &created {
+                    let _ = fs::remove_file(q);
+                }
+                return Err(RecError(format!(
+                    "the audio source {} could not start: {e}",
+                    audio_feeds[i].label()
+                )));
+            }
+        }
+    }
+    // stops the audio sources on every early return below (idempotent)
+    let stop_audio = |feeds: &mut Vec<Box<dyn AudioFeed>>| {
+        for f in feeds.iter_mut() {
+            f.stop();
+        }
+    };
     let started = Instant::now();
     let me = proc_job::ProcessIdentity::current();
     let live = feed.is_some();
@@ -409,6 +494,7 @@ fn run_inner(
         let _ = fs::remove_file(cfg.manifest_path());
     };
     if let Err(e) = session.apply(Event::Arm(source), 0) {
+        stop_audio(&mut audio_feeds);
         remove_created(pcm_files);
         return Err(RecError(e.to_string()));
     }
@@ -425,6 +511,7 @@ fn run_inner(
     let seg = match started_ledger {
         Ok(seg) => seg,
         Err(e) => {
+            stop_audio(&mut audio_feeds);
             remove_created(pcm_files);
             return Err(e);
         }
@@ -446,6 +533,7 @@ fn run_inner(
         Err(e) => {
             let _ = session.apply(Event::Fault(e.to_string()), 0);
             // nothing was recorded: remove what this call has just created (checked above not to exist before)
+            stop_audio(&mut audio_feeds);
             remove_created(pcm_files);
             return Err(e);
         }
@@ -470,6 +558,44 @@ fn run_inner(
     let planned = Arc::new(AtomicU64::new(cfg.total_frames));
     let pool = BufferPool::new(cfg.queue_capacity + 4, cfg.width * cfg.height * 4);
     let (ctl_tx, ctl_rx) = mpsc::sync_channel::<Ctl>(64);
+    // the moment of output slot 0 (live sources): the origin of the captured audio tracks
+    let origin: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
+    let track_ctl = Arc::new(TrackControl::default());
+    // ---------------- captured audio: one thread places and writes every track
+    let (tone_files, audio_worker) = if captured {
+        let (origin, ctl) = (Arc::clone(&origin), Arc::clone(&track_ctl));
+        let files = std::mem::take(&mut pcm_files);
+        let feeds = std::mem::take(&mut audio_feeds);
+        let h = std::thread::Builder::new()
+            .name("mf-audio-tracks".into())
+            .spawn(move || {
+                audio::run_tracks(feeds, files, &origin, &ctl, audio::DEFAULT_TOLERANCE_FRAMES)
+            });
+        match h {
+            Ok(h) => (Vec::new(), Some(h)),
+            Err(e) => {
+                // the feeds and the track files went down with the closure (the feeds stop when dropped); nothing was recorded
+                let why = format!("the audio thread could not start: {e}");
+                let _ = session.apply(Event::Fault(why.clone()), 0);
+                encoder.kill();
+                let _ = fs::remove_file(cfg.part_path());
+                remove_created(Vec::new());
+                return Err(RecError(why));
+            }
+        }
+    } else {
+        (std::mem::take(&mut pcm_files), None)
+    };
+    let mut pcm_files = tone_files;
+    // whatever way this function is left (a panic included), the track thread is told to give up: it never waits for a target that will not come.
+    // On the orderly paths the thread has been joined before this guard drops, so it changes nothing there.
+    struct AbortTracksOnDrop(Arc<TrackControl>);
+    impl Drop for AbortTracksOnDrop {
+        fn drop(&mut self) {
+            self.0.abort.store(true, Ordering::Relaxed);
+        }
+    }
+    let _abort_tracks = AbortTracksOnDrop(Arc::clone(&track_ctl));
 
     // ---------------- producer: the simulated capture
     let producer = {
@@ -477,11 +603,14 @@ fn run_inner(
         let ready = Arc::clone(&encoder_ready);
         let cfg = cfg.clone();
         let (planned, pool) = (Arc::clone(&planned), Arc::clone(&pool));
+        let origin = Arc::clone(&origin);
         std::thread::spawn(move || -> ProducerOut {
             // the writer must never wait for a producer that is gone, even when it panics
             let _close_on_exit = CloseOnDrop(Arc::clone(&queue));
             if let Some(feed) = feed {
-                return live_producer(feed, &cfg, &queue, &stop, &ready, &ctl_tx, &planned, pool);
+                return live_producer(
+                    feed, &cfg, &queue, &stop, &ready, &ctl_tx, &planned, pool, &origin,
+                );
             }
             let mut t0 = Instant::now();
             let mut warmed = !cfg.paced;
@@ -595,7 +724,7 @@ fn run_inner(
     };
 
     // ---------------- writer: fixed-rate gap filling, audio on the same timeline
-    let tones: Vec<ToneTrack> = (0..cfg.audio_tracks)
+    let tones: Vec<ToneTrack> = (0..if captured { 0 } else { cfg.audio_tracks })
         .map(|i| ToneTrack::for_track(i, cfg.sample_rate))
         .collect();
     let mut audio_pos = 0u64;
@@ -730,6 +859,19 @@ fn run_inner(
             finish_after_loss!(None);
             break 'outer;
         }
+        // a captured audio track could not be written: the recording stops (a full volume is never retried)
+        if let Some(why) = track_ctl
+            .fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            if track_ctl.disk_full.load(Ordering::Relaxed) {
+                disk_full.set(true);
+            }
+            fault = Some(why);
+            break 'outer;
+        }
         let wait = if encoder_ready.load(Ordering::Relaxed) {
             50
         } else {
@@ -816,6 +958,29 @@ fn run_inner(
         }
     }
     drop(pcm_files);
+    // the captured tracks end at exactly the length of the video (the worker drains its sources meanwhile, in parallel with the encoder below)
+    let video_ns = cfg.fps.frame_start_ns(written);
+    if crashed {
+        track_ctl.abort.store(true, Ordering::Relaxed);
+    } else {
+        *track_ctl
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(audio::frames_of(Duration::from_nanos(video_ns)));
+    }
+    let join_audio = |h: Option<std::thread::JoinHandle<Vec<AudioTrackReport>>>,
+                      fault: &mut Option<String>|
+     -> Vec<AudioTrackReport> {
+        match h.map(std::thread::JoinHandle::join) {
+            None => Vec::new(),
+            Some(Ok(r)) => r,
+            Some(Err(_)) => {
+                fault.get_or_insert_with(|| "the audio thread panicked".into());
+                Vec::new()
+            }
+        }
+    };
 
     let mut report = SyntheticReport {
         frames_expected: cfg.total_frames,
@@ -849,9 +1014,13 @@ fn run_inner(
         arm_ms: produced.arm_ms,
         feed: produced.feed,
         frames_planned: planned.load(Ordering::Relaxed),
+        video_ns,
+        audio_tracks: Vec::new(),
+        origin: origin.get().copied(),
     };
 
     if crashed {
+        report.audio_tracks = join_audio(audio_worker, &mut report.fault);
         // a simulated crash: kill the helper, leave the files and the manifest exactly as they are
         encoder.kill();
         report.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -862,6 +1031,43 @@ fn run_inner(
     let end_ms = timeline_ms(written);
     // the helper is closed first: its log may say that it could not write because the volume is full
     let out = encoder.finish(Duration::from_secs(60));
+    report.audio_tracks = join_audio(audio_worker, &mut fault);
+    // a track written beyond the end of the video (its source was lost and the video timeline was not filled) is cut back to the video's length
+    for (rep, path) in report.audio_tracks.iter().zip(cfg.pcm_paths()) {
+        // only ever SHORTENED, and not for a track whose writing failed (its file is short for a reason that is reported, never padded with zeros)
+        if rep.counters.trimmed_frames > 0 && rep.fault.is_none() {
+            let len = rep.counters.file_frames * u64::try_from(audio::BYTES_PER_FRAME).unwrap_or(4);
+            let shorten = |f: fs::File| match f.metadata() {
+                Ok(m) if m.len() > len => f.set_len(len),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(shorten)
+            {
+                fault.get_or_insert(format!(
+                    "cutting captured audio track {} back to the video length failed: {e}",
+                    rep.label
+                ));
+            }
+        }
+    }
+    if let Some(why) = track_ctl
+        .fault
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        if track_ctl.disk_full.load(Ordering::Relaxed) {
+            disk_full.set(true);
+        }
+        fault.get_or_insert(why);
+    }
+    if report.fault.is_none() {
+        report.fault.clone_from(&fault);
+    }
     report.encoder_exit = out.exit_code;
     report.encoder_terminated = out.terminated;
     report.log_tail = out.log_tail;
@@ -900,6 +1106,7 @@ fn run_inner(
             part: &cfg.part_path(),
             pcm_tracks: &cfg.pcm_paths(),
             sample_rate: cfg.sample_rate,
+            channels: if captured { audio::CHANNELS } else { 1 },
             out: &cfg.final_path(),
             trim_to_shortest: false,
             log: &cfg.out_dir.join("mux.log"),
@@ -934,6 +1141,9 @@ fn run_inner(
                                 let _ = fs::remove_file(cfg.part_path());
                                 for p in cfg.pcm_paths() {
                                     let _ = fs::remove_file(p);
+                                }
+                                if captured {
+                                    let _ = fs::remove_file(&fmt_path);
                                 }
                                 report.finalized = true;
                             }
@@ -1033,6 +1243,7 @@ fn live_producer(
     ctl_tx: &mpsc::SyncSender<Ctl>,
     planned: &AtomicU64,
     pool: Arc<BufferPool>,
+    origin: &OnceLock<Instant>,
 ) -> ProducerOut {
     let mut out = ProducerOut::default();
     let ms = |f: u64| cfg.fps.frame_start_ns(f) / 1_000_000;
@@ -1241,6 +1452,8 @@ fn live_producer(
             }
         }
     }
+    // slot 0 of the output is at t0: the origin of the captured audio tracks (Task 029)
+    let _ = origin.set(t0);
     let total = cfg.total_frames;
     let mut k = 1u64;
     let mut ever_lost = false;
@@ -1759,6 +1972,29 @@ pub fn recover_dir(
     let out = dir.join("recovered.mp4");
     let part = dir.join("seg-000000.mp4.part");
     let pcm = pcm_paths(dir, audio_tracks);
+    // a captured recording (Task 029) wrote the format of its raw tracks next to them; without that file the tracks are the synthetic mono ones
+    let (sample_rate, channels) = match fs::read_to_string(dir.join(AUDIO_FORMAT_FILE)) {
+        Err(_) => (sample_rate, 1),
+        Ok(t) => {
+            let f: Vec<&str> = t.split_whitespace().collect();
+            match (
+                f.first(),
+                f.get(1).and_then(|v| v.parse::<u32>().ok()),
+                f.get(2).and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                (Some(&"s16le"), Some(r), Some(c))
+                    if (8_000..=192_000).contains(&r) && (1..=8).contains(&c) =>
+                {
+                    (r, c)
+                }
+                _ => {
+                    return Err(RecError(format!(
+                        "{AUDIO_FORMAT_FILE} is not understood: {t:?}"
+                    )));
+                }
+            }
+        }
+    };
     if let Some(missing) = pcm.iter().find(|p| !p.exists()) {
         // silently renumbering the tracks would put the wrong audio on the wrong track
         return Err(RecError(format!(
@@ -1771,6 +2007,7 @@ pub fn recover_dir(
         part: &part,
         pcm_tracks: &pcm,
         sample_rate,
+        channels,
         out: &out,
         trim_to_shortest: true,
         log: &dir.join("recover.log"),

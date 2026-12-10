@@ -244,6 +244,12 @@ Materiał syntetyczny, izolowane bazy, własne procesy; wyniki: [LIBRARY_EDITOR_
 * **Jednostkowe/integracyjne:** `recording-core` 72 jednostkowe + 29 integracyjnych (`live_feed`: źródło testowe ze skryptem zdarzeń; nowy test utraty podczas otwierania kodera); `capture-win`: 5 jednostkowych (`identity`), 6 testów `tests/identity_windows.rs` na **prawdziwych oknach** własnego fixture'a (okno przyjęte; obca klasa, obcy tytuł, cudzy znacznik, okno znikające po sprawdzeniu odrzucone), 4 testy reguły statycznej `tests/source_rule.rs` (skan wszystkich plików `src/` poza oknem testowym).
 * **Pomiary:** `scripts/measure-task027-capture.ps1` (kryteria REC-WGC-01…06 w nagłówku, zarejestrowane przed przebiegiem oficjalnym); zamrożona generacja `cap-g1`; wynik oficjalny 78 PASS / 0 FAIL / 6 N/A ([PERFORMANCE](PERFORMANCE.md)). Mutacje lokalne (nie bramka): `perf-results/task027/mutation-*.ps1`, szczegóły w raporcie §5.
 
+## Task 029 — przechwytywanie dźwięku własnych procesów (`crates/audio-capture-win`)
+
+- Testy jednostkowe: `recording-core::audio` (umieszczanie, dryf, pakiety ciche, błędy czasu, nałożenia, przycięcie, wątek ścieżek: długość docelowa, utrata źródła, przed-rozbieg bez początku osi, pełny dysk), `audio-capture-win` (drzewo procesu, odmowy tożsamości, ograniczona kolejka, przekazanie po kontroli tożsamości i odrzucenie niepokrytych pakietów, mapowanie QPC, analiza).
+- Statyczna reguła źródeł: `crates/audio-capture-win/tests/source_rule.rs` (jedna aktywacja, wyłącznie process loopback INCLUDE; zakazane API mikrofonu, urządzeń, głośności, EXCLUDE).
+- Scenariusze rzeczywiste (wyłącznie własne procesy testowe, autoryzacja Task 029 §3): `target/release/mf-audio-drive.exe <scenariusz> --ffmpeg … --ffprobe … --out <nowy katalog> [--seconds N ≤ 280]`; pomiar oficjalny: `scripts/measure-task029-audio.ps1 -BinDir <zamrożony> -Generation aud-gN -Out <plik> -Part 1|2` przez `budget-ledger.ps1`. Kryteria — nagłówek `mf-audio-drive.rs` i skryptu.
+
 ## Task 028 — wydajność przechwytywania i rozliczenie obrazów
 
 * **Jednostkowe (`recording-core::pipeline`):** obraz nigdy nie jest użyty przed wyprodukowaniem; dwa różne obrazy jednego slotu zachowane w kolejności; identyczna dostawa scalona; przerzedzenie liczone, kolejka ograniczona; obraz bez stempla; późne powtórzenie ostatnio wybranego obrazu; skrót `fingerprint` (kolejne numery 0…2999 nie dzielą skrótu); `grid_offset_ns` (ujemne/dodatnie/dokładne/skrajne); faza → siatka; `boundary_phase_ns`.
