@@ -54,7 +54,7 @@
 
 | ID | Wymaganie | Pri | Faza |
 |---|---|---|---|
-| REQ-CAP-01 | Nagrywanie gry, wybranej aplikacji/okna, całego ekranu; wiele monitorów | MUST | 01 PoC → 06 |
+| REQ-CAP-01 | Nagrywanie gry, wybranej aplikacji/okna, całego ekranu; wiele monitorów (szczegóły: REQ-SRC-04…12) | MUST | 01 PoC → 06 |
 | REQ-CAP-02 | Ręczny start/stop; automatyczne wykrywanie gier; profile per gra/aplikacja | MUST | 06/07 |
 | REQ-CAP-03 | Konfigurowalne: rozdzielczość, FPS, kodek, bitrate | MUST | 06 |
 | REQ-CAP-04 | Kodowanie sprzętowe (NVENC/AMF/QSV/MF) z kontrolowanym fallbackiem | MUST | 01 PoC → 06 |
@@ -84,7 +84,7 @@ Terminologia (obowiązuje w całym projekcie): **źródło** (source: urządzeni
 
 | ID | Wymaganie | Pri | Faza |
 |---|---|---|---|
-| REQ-REP-01 | Globalny skrót klawiszowy zapisuje ostatnie N sekund/minut (konfigurowalne) | MUST | 07 |
+| REQ-REP-01 | Globalny skrót klawiszowy zapisuje ostatnie N sekund/minut (konfigurowalne); konfiguracja skrótów: REQ-HKY-01…08; działanie dla wszystkich trybów źródła: REQ-SRC-11 | MUST | 07 |
 | REQ-REP-02 | Bufor kołowy **zakodowanych segmentów** (nie surowych klatek); budżet RAM i dysku; polityka retencji | MUST | 01 PoC → 07 |
 | REQ-REP-03 | Segmenty używane przez zapisywany klip są chronione przed usunięciem; wielokrotne użycie skrótu działa poprawnie | MUST | 07 |
 | REQ-REP-04 | Odzyskiwanie możliwie dużej części danych po awarii | MUST | 07 |
@@ -328,7 +328,7 @@ Stan realizacji wymagań edytora (checkpoint rozwojowy, materiał syntetyczny, s
 
 | ID | Typ | Wymaganie | Pri | Faza | Status |
 |---|---|---|---|---|---|
-| REQ-SRC-01 | [W] | Tryby źródła: (1) automatyczne wykrywanie aktywnych gier, (2) ręczny wybór aktualnie otwartego okna, (3) ręczny wybór uruchomionego procesu z listy (jak Menedżer zadań), (4) dodanie nieuruchomionej aplikacji przez wskazanie EXE, folderu lub innej zweryfikowanej tożsamości, (5) nagrywanie wybranego monitora/pulpitu | MUST | 06 | ZAPLANOWANE |
+| REQ-SRC-01 | [W] | Tryby źródła: (1) automatyczne wykrywanie aktywnych gier, (2) ręczny wybór aktualnie otwartego okna, (3) ręczny wybór uruchomionego procesu z listy (jak Menedżer zadań), (4) dodanie nieuruchomionej aplikacji przez wskazanie EXE, folderu lub innej zweryfikowanej tożsamości, (5) nagrywanie wybranego monitora/pulpitu („pulpit” = jeden wybrany monitor; wszystkie monitory naraz poza zakresem — REQ-SRC-08). Uzupełnione 2026-12-11: trzy równorzędne tryby obrazu, wybór okna i monitora, utrata źródła — [§W](#w-źródła-przechwytywania-i-skróty-klawiszowe-wymagania-właściciela-2026-12-11) (REQ-SRC-04…12) | MUST | 06 | ZAPLANOWANE |
 | REQ-SRC-02 | [W] | Proces bez przechwytywalnego okna nie jest automatycznie dostępnym źródłem obrazu | MUST | 06 | ZAPLANOWANE |
 | REQ-SRC-03 | [W] | Aplikacja nie jest identyfikowana wyłącznie po PID ani nazwie EXE; uwzględnić ścieżkę, tożsamość procesu, czas jego utworzenia, okno, drzewo procesów, metadane launchera i reguły użytkownika; zapisane profile działają po ponownym uruchomieniu gry i systemu | MUST | 06 | ZAPLANOWANE |
 | REQ-PRF-01 | [W] | Polityki profilu aplikacji: automatycznie nagrywaj · nagrywaj tylko po ręcznym wyborze · ignoruj podczas automatycznego wykrywania · całkowicie zablokuj jako źródło · tylko obraz · tylko audio; reguły przechwytywania obrazu i audio są rozróżnione | MUST | 06 | ZAPLANOWANE |
@@ -375,3 +375,57 @@ Stan realizacji wymagań edytora (checkpoint rozwojowy, materiał syntetyczny, s
 
 * REQ-EXP-02/03/04/05/07 — zrealizowane lokalnie dla MP4/MKV × H.264/HEVC + AAC (PHASE_05_B §12); AV1/WebM/Opus, Main10/HDR — niezweryfikowane (nie twierdzimy wsparcia). Wymagania §U (Game Discovery, źródła, profile, widoki) **bez zmian i nierozpoczęte**.
 * Kontrola unikalności: identyfikatory REQ-LIB-24…27 występują jednokrotnie (sprawdzono `grep` po całym pliku; brak duplikatów).
+
+## W. Źródła przechwytywania i skróty klawiszowe (wymagania właściciela, 2026-12-11)
+
+Obowiązkowe wymagania przekazane przez właściciela przez koordynatora (checkpoint Documentation Consolidation, D-233, D-234). **Nie są opcjonalne** — pominięcie wymaga zgody właściciela. Uzupełniają (nie powielają) REQ-CAP-01/02/05/07, REQ-SRC-01…03, REQ-PRF-*, REQ-SWT-*, REQ-STS-* i REQ-REP-01. Zapis jest specyfikacją i planem — **nie** autoryzacją przechwytywania nowych źródeł ani wyboru konkretnej technologii (decyzje technologiczne w ADR odpowiednich kroków [ROADMAP](ROADMAP.md#phase-06--recording-engine)). Stan rzeczywisty każdej funkcji: tabela W.0.
+
+### W.0 Stan rzeczywisty na 2026-12-11 (zweryfikowany w kodzie)
+
+Migawka z datą, wykonana na potrzeby specyfikacji (polecenie koordynatora); **nie jest aktualizowana** — bieżący stan komponentów: [PROJECT_STATE](PROJECT_STATE.md#stan-komponentów-kod-w-crates-eksperymenty-w-poc).
+
+| Funkcja | Stan | Dowody i pliki |
+|---|---|---|
+| Automatyczne wykrywanie gier | **częściowo**: silnik klasyfikacji, tożsamość procesu, tracker sesji i wybór źródła (`Selection`) bez integracji z UI i nagrywaniem; rzeczywisty test gry NOT RUN (D-149) | `crates/game-discovery/src/tracker.rs`, [raport Task 025](phases/GAME_DISCOVERY.md), ADR 0057, L-184…L-188 |
+| Przechwytywanie konkretnego okna | **częściowo**: WGC `CreateForWindow` wyłącznie okna własnego procesu testowego (tożsamość PID + czas utworzenia + HWND + klasa + nonce; minimalizacja lub ukrycie okna = utrata źródła; po ograniczonym czasie oczekiwania na powrót tego samego źródła sesja kończy się bez wyboru innego okna); brak listy okien i wyboru przez użytkownika; deweloperskie CLI nagrywa ręcznie wyłącznie własne okno testowe | `crates/capture-win/src/identity.rs`, `crates/capture-win/src/wgc.rs`, `crates/recording-core/src/session.rs`, [Task 027](phases/WINDOW_CAPTURE_INTEGRATION.md), [Task 028](phases/CAPTURE_FINAL_FIXES_R4.md) (L-205, L-221) |
+| Lista okien | **częściowo, do innego celu**: `game-discovery` wylicza widoczne okna najwyższego poziomu do klasyfikacji gier (bez interfejsu wyboru, bez ikon) | `crates/game-discovery/src/win.rs` |
+| Przechwytywanie całego monitora | **tylko PoC** (P01-A: DXGI Desktop Duplication jednego monitora, jednorazowo za zgodą — scenariusz A12, Task 003; P01-AR go nie powtarzał; WGC w PoC wyłącznie dla własnego okna testowego, `CreateForMonitor` nie występuje); w produkcie **zabronione testem** | `poc/capture-poc/src/dxgi_dup.rs`, `crates/capture-win/tests/source_rule.rs` (`no_route_to_a_monitor_the_desktop_or_another_capture_technique_exists`) |
+| Ręczne nagrywanie / Instant Replay dla okna i monitora | **nie istnieje** w produkcie (Phase 07 NOT STARTED); fundamenty: rejestr segmentów z przypinaniem w `recording-core` (model przyszłego bufora), ręczny start/stop w CLI deweloperskim dla własnego okna testowego | `crates/recording-core/src/lib.rs`, [ROADMAP](ROADMAP.md) |
+| Konfigurowalne skróty klawiszowe | **dotychczas nieuwzględnione** w kodzie; wymaganie tylko jako „globalny skrót zapisu” (REQ-REP-01) | brak kodu (`RegisterHotKey` nie występuje w `crates/` ani `poc/`) |
+
+### W.1 Trzy tryby źródła obrazu i wspólny model (rozszerza REQ-CAP-01, REQ-SRC-01)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-SRC-04 | [W] | Trzy **równorzędne** tryby przechwytywania obrazu: (1) automatyczne wykrywanie i przechwytywanie gier, (2) ręczne przechwytywanie konkretnego wybranego okna, (3) przechwytywanie całego wybranego ekranu. Użytkownik nie jest ograniczony do aplikacji sklasyfikowanych jako gry. Wszystkie trzy korzystają z **jednego** wspólnego modelu źródła i jednego silnika nagrywania (bez trzech niezależnych, powielających się silników); szczegóły techniczne — ADR kroku 06-F | MUST | 06-F (model), 06-G/06-H/06-J (tryby) | ZAPLANOWANE |
+| REQ-SRC-07 | [W] | Utrata wybranego źródła (okno zamknięte lub odtworzone przez aplikację, monitor odłączony) **nie** przełącza nagrywania automatycznie na inne okno — nawet o identycznym tytule — ani na inny monitor; przechwytywanie całego ekranu **nie** jest awaryjnym zastępstwem utraconego okna. Stan utraty jest jawny (REQ-STS-01), a ponowne podjęcie wymaga świadomej decyzji użytkownika albo powrotu **tego samego** źródła o zweryfikowanej tożsamości (dla okna — w ograniczonym czasie, bo okno odtworzone przez aplikację jest nowym źródłem; dla monitora — dopiero po zdefiniowaniu tożsamości monitora w ADR 06-H, do tego czasu bez automatycznego wznowienia). Dotyczy trybów ręcznych (okno, monitor); tryb automatyczny gier — REQ-SWT-01…03 i reguły profilu | MUST | 06-F | ZAPLANOWANE (fundament: `recording-core` nie przełącza źródła — Task 026/027) |
+| REQ-SRC-10 | [W] | Wybór źródła obrazu (gra, okno, monitor) **nie** oznacza zgody na przechwytywanie mikrofonu, całego dźwięku systemu ani innych źródeł audio; źródła audio wybiera się i autoryzuje osobno | MUST | 06-F | ZAPLANOWANE |
+| REQ-SRC-11 | [W] | Ręczne nagrywanie (rozpoczęcie i zakończenie) oraz Instant Replay działają dla **każdego** z trzech trybów; interfejs jednoznacznie pokazuje, co jest aktualnie przechwytywane; w trybach ręcznych (okno, monitor) zmiana źródła wyłącznie świadomą akcją użytkownika i nigdy jako niejawne nagrywanie innego okna lub monitora; w trybie automatycznym gier wybór i zmiana źródła wg REQ-SWT-01…03 i reguł profilu (włączonych przez użytkownika), nigdy na pulpit ani monitor. Bezszwowe przełączanie źródła w trakcie sesji **nie** jest wymagane, dopóki architektura nie zapewnia bezpiecznej obsługi (dopuszczalne: zakończenie sesji i nowa sesja) | MUST | 06-F / 07 | ZAPLANOWANE |
+
+### W.2 Ręczny wybór okna (rozszerza REQ-SRC-01 tryb 2, REQ-SWT-01)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-SRC-05 | [W] | Wybór dowolnego okna obsługiwanej aplikacji bez klasyfikacji jako gra, bez wskazywania pliku EXE i bez dodawania do bazy gier. Interfejs: lista dostępnych okien; tytuł okna; nazwa aplikacji; ikona, jeśli dostępna; odświeżanie listy; czytelne rozróżnienie kilku okien tej samej aplikacji; wskazanie aktualnie wybranego źródła; informacja o niedostępności lub braku obsługi okna. Opcjonalny podgląd **wyłącznie wybranego** okna (SHOULD) — podgląd jest przechwytywaniem tego okna: te same zasady tożsamości i autoryzacji, bez zapisu na dysk. Czarna lista ma pierwszeństwo przed wyborem ręcznym (REQ-PRF-02) | MUST | 06-G | ZAPLANOWANE |
+| REQ-SRC-06 | [W] | Zachowanie i scenariusze testowe cyklu życia okna: zmiana rozmiaru; minimalizacja i przywrócenie; zasłonięcie; przeniesienie na inny monitor; zmiana DPI; zamknięcie; ponowne utworzenie okna przez aplikację (nowe okno = nowe źródło, REQ-SRC-07); zmiana trybu pełnoekranowego; kilka okien jednego procesu; okna chronione lub nieobsługiwane (jawny komunikat, bez obchodzenia ochrony — REQ-CAP-08). Dla **każdego** scenariusza ADR kroku 06-G ustala przed implementacją oczekiwany wynik jako kryterium weryfikacji (np. dla minimalizacji: wstrzymanie obrazu z zachowaniem sesji albo utrata źródła po ograniczonym czasie — wybór jawny; obecny kod traktuje minimalizację jako utratę źródła); niezmienne minimum dla wszystkich scenariuszy: brak przełączenia na inne źródło, brak awarii i uszkodzenia nagrania, stan widoczny w interfejsie i logu. Zgodności z „wszystkimi aplikacjami Windows” nie deklaruje się na podstawie testów kontrolowanych okien | MUST | 06-G | ZAPLANOWANE |
+| REQ-SRC-12 | [W] | Przygotowanie listy okien **nie** uruchamia przechwytywania obrazu żadnego okna (ani niejawnych miniatur wszystkich okien); dane listy (tytuły, nazwy procesów) nie są zapisywane w logach domyślnych ani poza bieżącym widokiem | MUST | 06-G | ZAPLANOWANE |
+
+### W.3 Przechwytywanie całego wybranego ekranu (rozszerza REQ-SRC-01 tryb 5, REQ-PRF-03/04)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-SRC-08 | [W] | Świadomy wybór przechwytywania całego ekranu niezależnie od uruchomionych gier; w konfiguracji wielomonitorowej wybór **konkretnego** monitora; lista monitorów z czytelną identyfikacją (np. nazwa, rozdzielczość, oznaczenie monitora głównego). Rozróżnienie przechwytywania okna i monitora jest zachowane w modelu i interfejsie. Jednoczesne przechwytywanie wszystkich monitorów (kompozytor wieloźródłowy) — **poza zakresem**, ewentualnie osobna funkcja | MUST | 06-H | ZAPLANOWANE |
+| REQ-SRC-09 | [W] | Zachowanie i scenariusze: różne rozdzielczości i częstotliwości odświeżania; różne DPI; zmiana rozdzielczości; podłączenie i odłączenie monitora; utrata dostępności źródła (bez automatycznego przełączenia na inny ekran — REQ-SRC-07); blokada sesji (REQ-PRF-04); wymagania wydajności (REQ-CAP-06, REQ-PERF-06) i prywatności (REQ-PRF-03: monitor może zawierać okna innych aplikacji). Oczekiwany wynik każdego scenariusza — jak w REQ-SRC-06 (ADR kroku 06-H przed implementacją; to samo niezmienne minimum) | MUST | 06-H | ZAPLANOWANE |
+
+### W.4 Konfigurowalne skróty klawiszowe (rozszerza REQ-REP-01, REQ-SWT-02)
+
+| ID | Typ | Wymaganie | Pri | Faza | Status |
+|---|---|---|---|---|---|
+| REQ-HKY-01 | [W] | Pełna kontrola użytkownika: zmiana kombinacji każdego skrótu; indywidualne wyłączenie każdego skrótu; **główny przełącznik** wyłączający wszystkie konfigurowalne skróty; ponowne włączenie bez utraty poprzednich przypisań; zapis konfiguracji między uruchomieniami; przywrócenie ustawień domyślnych. Konkretne domyślne kombinacje — **niezatwierdzone** | MUST | 06-I | ZAPLANOWANE |
+| REQ-HKY-02 | [W] | Akcje (co najmniej, gdy dana funkcja istnieje): rozpoczęcie i zakończenie nagrywania; zapis Instant Replay; włączenie i wyłączenie Instant Replay; wyciszenie i przywrócenie mikrofonu; inne akcje uzasadnione rzeczywistymi funkcjami produktu. Akcja (np. wstrzymanie nagrania) powstaje dopiero po zdefiniowaniu prawidłowego kontraktu funkcji, nie dlatego, że można jej przypisać skrót. Skrót startu nagrywania lub zapisu Instant Replay bez wybranego lub przy niedostępnym źródle **nie** wybiera źródła domyślnego (np. monitora) — pokazuje konkretną przyczynę (REQ-STS-02) | MUST | 06-I / 07 | ZAPLANOWANE |
+| REQ-HKY-03 | [W] | Skróty globalne działają także, gdy MomentForge jest w tle, a fokus ma gra lub inna aplikacja | MUST | 06-I | ZAPLANOWANE |
+| REQ-HKY-04 | [W] | Konflikty: wykrywanie kolizji wewnątrz konfiguracji (także z istniejącymi skrótami wewnątrz aplikacji, np. Ctrl+Z/Y w edytorze); wykrywanie kombinacji niedostępnych z powodu rezerwacji systemowej lub przez inne aplikacje; czytelny komunikat o nieudanej rejestracji; **brak** niejawnego zastępowania istniejących skrótów | MUST | 06-I | ZAPLANOWANE |
+| REQ-HKY-05 | [W]/[K] | Jedno naciśnięcie = jedno wyzwolenie akcji (ochrona przed powtórzeniami przy przytrzymaniu klawisza); prawidłowe wyrejestrowanie skrótów po wyłączeniu funkcji, wyłączeniu głównym przełącznikiem i zakończeniu aplikacji | MUST | 06-I | ZAPLANOWANE |
+| REQ-HKY-06 | [W] | Główny przełącznik rzeczywiście dezaktywuje rejestrację skrótów (nie tylko ukrywa ustawienia); wyłączenie wszystkich skrótów **nie** uniemożliwia sterowania nagrywaniem z interfejsu | MUST | 06-I | ZAPLANOWANE |
+| REQ-HKY-07 | [W]/[K] | Prywatność: żadnych mechanizmów rejestrujących treść wpisywanych znaków ani przechwytujących klawiaturę szerzej, niż wymaga obsługa przypisanych kombinacji. Wymagany standardowy mechanizm rejestracji skrótów globalnych systemu Windows (rejestracja konkretnej kombinacji, bez odczytu innych klawiszy), po weryfikacji jego ograniczeń w dokumentacji pierwotnej (D-013); globalny hak niskopoziomowy klawiatury (widzi każde naciśnięcie) **wyłącznie** jako wyjątek uzasadniony w osobnym ADR z zabezpieczeniami i testem, że nie zapisuje ani nie przekazuje naciśnięć | MUST | 06-I | ZAPLANOWANE |
+| REQ-HKY-08 | [W] | Zgodności ze wszystkimi grami i trybami pełnoekranowymi nie deklaruje się bez testów; wynik testów zgodności jest jawny (lista sprawdzonych scenariuszy) | MUST | 06-I / 08 | ZAPLANOWANE |

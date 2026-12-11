@@ -14,7 +14,7 @@
 
 ## Zasada nadrzędna
 
-Powtarzalny błąd **mechaniczny** (stały wzorzec, zakazane API, położenie pliku, format dokumentu, liczba commitów) usuwa się kontrolą automatyczną z testem negatywnym, a nie kolejnym akapitem instrukcji. Instrukcje zostawia się dla decyzji wymagających oceny.
+Powtarzalny błąd **mechaniczny** (stały wzorzec, zakazane API, położenie pliku, format dokumentu, liczba commitów) usuwa się kontrolą automatyczną z testem negatywnym, a nie kolejnym akapitem instrukcji. Instrukcje zostawia się dla decyzji wymagających oceny. Klasa błędu, która wystąpiła co najmniej dwa razy, jest usuwana na najwyższym możliwym poziomie: architektura → typy → kontrola, której komunikat wskazuje właściwe rozwiązanie → dopiero na końcu tekst ([AGENTS.md §6a pkt 6](../../AGENTS.md#6a-procedury-robocze-weryfikacja-kryteriów-i-przegląd-od-task-031-d-219d-221)); przy przeglądzie instrukcji klasyfikuj zdania: powtarza kod lub kontrolę (usuń) / da się wymusić kontrolą (zamień, z dowodem wykrywania) / wymaga oceny (zostaw, krótko). Inspiracja: pstack `correct`, `no-prose` ([EXTERNAL_INSPIRATIONS §10](../research/EXTERNAL_INSPIRATIONS.md)).
 
 ## Format w raporcie fazy
 

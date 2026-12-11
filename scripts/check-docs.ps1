@@ -6,7 +6,7 @@
                        Checked against the baseline COMMIT recorded in docs/BASELINES.md (extracted to a
                        scratch folder), so it keeps working after Rust code appears. -Candidate checks the
                        working tree as a baseline candidate BEFORE the baseline commit exists.
-    -Mode Current    : documentation rules valid for the whole project lifetime (DOC-01..DOC-08 automatic,
+    -Mode Current    : documentation rules valid for the whole project lifetime (DOC-01..DOC-10 automatic,
                        DOC-M1/DOC-M2 manual records). Default.
     -Mode All        : both.
 .DESCRIPTION
@@ -137,8 +137,13 @@ function Test-DocTree([string]$TreeRoot, [string]$Scope, [bool]$HasGit) {
         return $set
     }
     $badLinks = @(); $linkCount = 0
+    # D-237: verbatim archive copies listed in docs/archive/manifest.json keep their ORIGINAL relative links; their content is protected by DOC-10
+    # (SHA-256), so their outgoing links are not checked here. Links INTO the archive and every other file are checked. No manifest = no exemption.
+    . (Join-Path $PSScriptRoot 'mf-docs-integrity.ps1')
+    $verbatim = @(Get-MfArchiveVerbatimPaths $TreeRoot)
     foreach ($f in $mdFiles) {
         $rel = [System.IO.Path]::GetRelativePath($TreeRoot, $f.FullName).Replace('\', '/')
+        if ($verbatim -contains $rel) { continue }
         $text = Remove-Code (Get-Content -LiteralPath $f.FullName -Raw -Encoding utf8)
         foreach ($m in [regex]::Matches($text, '\[[^\]]*\]\(([^)\s]+)\)')) {
             $target = [System.Uri]::UnescapeDataString($m.Groups[1].Value)
@@ -351,6 +356,11 @@ function Invoke-Current {
     $sp = @(Test-MfStateConsistency -Text $stateText)
     if ($sp.Count -eq 0) { $res.Add((New-Result 'DOC-09' 'AUTO' 'PASS' 'PROJECT_STATE.md is consistent (no spliced paragraph; the status row names the newest task)' '')) }
     else { $res.Add((New-Result 'DOC-09' 'AUTO' 'FAIL' 'PROJECT_STATE.md is inconsistent' ($sp -join ' | '))) }
+    # DOC-10 (Documentation Consolidation, D-232/ADR 0064): verbatim archive unchanged, no identifier lost, mandatory safeguards still present
+    . (Join-Path $PSScriptRoot 'mf-docs-integrity.ps1')
+    $di = @(Test-MfDocsIntegrity -Root $Root)
+    if ($di.Count -eq 0) { $res.Add((New-Result 'DOC-10' 'AUTO' 'PASS' 'documentation integrity: archive hashes, identifier sets and mandatory safeguards intact' '')) }
+    else { $res.Add((New-Result 'DOC-10' 'AUTO' 'FAIL' 'documentation integrity broken' ($di -join ' | '))) }
     return $res
 }
 

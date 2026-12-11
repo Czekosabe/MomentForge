@@ -1,6 +1,6 @@
 # PHASE 00 — Project Foundation (raport fazy)
 
-**Data:** 2026-11-30 · **Wykonawca:** Claude Code · **Status: ZAMKNIĘTA — zatwierdzona przez koordynatora, data zamknięcia 2026-11-30** (po wykonaniu kontroli zamykających z Task 002, zob. §Zamknięcie Phase 00). Plan fazy: [ROADMAP.md](../ROADMAP.md#phase-00--project-foundation).
+**Data:** 2026-11-30 · **Wykonawca:** Claude Code · **Status: ZAMKNIĘTA — zatwierdzona przez koordynatora, data zamknięcia 2026-11-30** (po wykonaniu kontroli zamykających z Task 002, zob. §Zamknięcie Phase 00). Plan fazy: [ROADMAP.md](../archive/2026-12-11/ROADMAP-to-2026-12-11.md#phase-00--project-foundation).
 
 > Uwaga o zapisach historycznych: sekcje „Wyniki bramek” i „Propozycja Phase 01” poniżej opisują stan z pierwszej sesji (Task 001) i **nie są przepisywane**; zmiany po przeglądzie koordynatora opisuje §Zamknięcie Phase 00 oraz dokumenty źródłowe (DECISIONS, ENVIRONMENT, QUALITY_GATES).
 

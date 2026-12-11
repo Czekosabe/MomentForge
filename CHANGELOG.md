@@ -4,6 +4,14 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-11 — Documentation Consolidation: struktura wiedzy, procedury agenta i wymagania źródeł obrazu i skrótów (commit 30)
+- **Struktura wiedzy (D-232, ADR 0064):** `PROJECT_STATE.md` jedynym źródłem stanu; krótkie `CLAUDE.md`, `AGENTS.md` (tabela obowiązkowego odczytu przed operacją §2a), `HANDOFF.md` (punkt kontrolny), `ROADMAP.md`; zestaw startowy ≈ 271 KB → ≈ 82 KB (bajty; tokenów nie mierzono).
+- **Procedury:** `docs/procedures/PUBLICATION.md` i `EVIDENCE.md` (treść dosłownie z dawnych `AGENTS.md §4b–§4f` i sekcji GitHub `CLAUDE.md`); uzupełnione `DIAGNOSE.md`, `RETRO.md`; lista kontrolna wiarygodności pomiaru i przyszła metodologia optymalizacji (koncepcje pstack/autoresearch, D-236).
+- **Archiwum dosłowne `docs/archive/`** z `manifest.json` (SHA-256): pięć dawnych dokumentów startowych, 121 wierszy decyzji o statusie ostatecznym i 33 zamknięte ograniczenia jako wiersze indeksu w rejestrach; zbiory ID bez strat.
+- **DOC-10** (`scripts/mf-docs-integrity.ps1`, `check-docs.ps1`; D-237): integralność archiwum, zbiorów ID, numeracji i obowiązkowych zabezpieczeń; `test-gates.ps1`: DI-1…DI-16, N6A.
+- **Wymagania (D-233…D-235):** `REQUIREMENTS.md` sekcja W — trzy równorzędne tryby źródła obrazu, ręczny wybór okna i monitora, brak automatycznego przełączania, ręczne nagrywanie i Instant Replay dla wszystkich trybów (REQ-SRC-04…12), konfigurowalne skróty globalne (REQ-HKY-01…08); stan w kodzie (W.0); kroki ROADMAP 06-E…06-J. Bez implementacji.
+- **Dokumentacja:** raport `docs/phases/DOCS_CONSOLIDATION.md`, EXTERNAL_INSPIRATIONS §10, QUALITY_GATES (DOC-09, DOC-10), KNOWN_ISSUES L-243…L-248.
+
 ### 2026-12-11 — Task 031: jakość audio na nieciągłościach, model zaufania do źródeł i usprawnienia procesu (commit 29)
 - **Final Acceptance (D-228…D-231):** warunkowa akceptacja koordynatora; D-225 rozliczone ograniczonym odstępstwem D-229 (45 dB wyłącznie dla artefaktów własnego sygnału przy lukach AAC 128k, nie dowód izolacji; próg izolacji 60 dB); eksperyment akceptacyjny na syntetycznych PCM/FLAC/AAC (poza Git); ADR 0063 — kierunek przyjęty, decyzje proponowane; L-234, L-241, L-242 otwarte; `aud-g5` ważne; `test-publication` uruchomiony na podstawie rzeczywistych zależności.
 - **L-240 (`recording-core`):** wygładzanie zdarzeń umieszczenia (`Placer::with_smoothing`, domyślnie 10 ms): rampy przy lukach, przenikanie przy nakładaniu w ten sam strumień, wyciszenie przy utracie (nic po utracie, odroczone `source_lost` po umieszczeniu pakietów sprzed utraty); ograniczony dziennik zdarzeń; liczniki i rozliczenie bez zmian; 13 testów, mutacje S1–S10; `SyntheticConfig::audio_placement_smoothing`; pracownik audio: `--no-placement-smoothing` wyłącznie dla kontroli.
