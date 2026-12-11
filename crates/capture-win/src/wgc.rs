@@ -227,7 +227,8 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), RecError> {
 
 impl WgcFeed {
     /// Verifies the target (see [`identity::verify_target`]) and prepares the capture of exactly that window. Nothing is started yet.
-    pub fn open(spec: &TargetSpec, stop: Arc<AtomicBool>) -> Result<WgcFeed, RecError> {
+    /// Visible only inside this crate (Task 033): every capture is opened by `source_window::WindowBackend`, i.e. through the common source model.
+    pub(crate) fn open(spec: &TargetSpec, stop: Arc<AtomicBool>) -> Result<WgcFeed, RecError> {
         let binding = identity::verify_target(spec).map_err(RecError)?;
         keep_process_mta();
         // SAFETY: plain call; the free-threaded frame pool does not depend on the apartment kind of the calling thread.
@@ -588,6 +589,10 @@ impl CopyStage {
 impl FrameFeed for WgcFeed {
     fn binding(&self) -> SourceBinding {
         self.binding
+    }
+
+    fn picture_size(&self) -> Option<(u32, u32)> {
+        Some(self.size)
     }
 
     fn begin(&mut self, pool: Arc<BufferPool>) -> Result<(), RecError> {

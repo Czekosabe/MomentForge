@@ -6,6 +6,7 @@
 //! * [`time`] exact frame timing and A/V skew;
 //! * [`queue`] bounded frame queue with an explicit overflow policy and counters;
 //! * [`session`] the recording state machine; a lost source is never replaced by the desktop or by another window;
+//! * [`source`] the common capture source model (Task 033): kind, identity, availability, selection, grant, active/lost/ended, refusals;
 //! * [`segments`] ledger of segments with byte/duration limits and pinning (the model of the replay buffer) and its manifest file;
 //! * [`recovery`] read-only planning of what to do with files left behind by a crash;
 //! * [`disk`], [`size`] free-space and file-size policies;
@@ -26,6 +27,7 @@ pub mod recovery;
 pub mod segments;
 pub mod session;
 pub mod size;
+pub mod source;
 pub mod synthetic;
 pub mod time;
 pub mod trace;

@@ -6,6 +6,9 @@
 //! * Frame numbers are SEQUENTIAL (0, 1, 2, ...) at `--hz`, painted on an absolute schedule; a late paint is painted late, never skipped. Therefore the
 //!   number of frames the window produced is exactly `last_index + 1`, printed on exit, and every gap in a recording is a real loss.
 //! * `--script "1500:minimize;3000:restore;5000:resize:800x450;7000:close"` lets the window do things to itself (no input is read from anybody).
+//!   `recreate` (Task 033, GDI only) destroys the window and creates a new one of the same class and title in the same process (a new handle, the way an
+//!   application re-creates its window); its pictures carry a different number range (`--index-base` + 0x0100_0000) and it prints `RECREATED hwnd=..`.
+//! * `--index-base N` (Task 033) adds N to every painted picture number, so that the pictures of two test windows can be told apart in a recording.
 //! * It ends on its own after `--seconds` (hard cap 400). Prints `READY pid=.. hwnd=.. nonce=..` when the first picture is painted and a `DONE {json}`.
 #![allow(unsafe_code)]
 
@@ -71,6 +74,7 @@ enum Action {
     Show,
     Resize(i32, i32),
     Close,
+    Recreate,
 }
 
 fn parse_script(s: &str) -> Vec<(u64, Action)> {
@@ -86,6 +90,7 @@ fn parse_script(s: &str) -> Vec<(u64, Action)> {
                 "hide" => Action::Hide,
                 "show" => Action::Show,
                 "close" => Action::Close,
+                "recreate" => Action::Recreate,
                 "resize" => {
                     let (w, h) = it.next()?.split_once('x')?;
                     Action::Resize(w.parse().ok()?, h.parse().ok()?)
@@ -373,6 +378,7 @@ fn main() {
         .clamp(1, 8);
     let seconds = (num("--seconds", 10) as u64).clamp(1, 400);
     let (x, y) = (num("--x", 0) as i32, num("--y", 0) as i32);
+    let mut index_base = u32::try_from(num("--index-base", 0)).unwrap_or(0);
     let pattern = arg_value(&args, "--pattern")
         .or_else(|| std::env::var("MF_FIXTURE_PATTERN").ok())
         .unwrap_or_default();
@@ -419,31 +425,35 @@ fn main() {
         eprintln!("RegisterClassExW failed");
         std::process::exit(2);
     }
-    // SAFETY: the class was registered above; `class`/`title` are NUL-terminated and live through the call; null parent/menu/param are allowed.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_APPWINDOW,
-            class.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP,
-            x,
-            y,
-            w,
-            h,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
-        )
+    let create = || -> HWND {
+        // SAFETY: the class was registered above; `class`/`title` are NUL-terminated and live through the call; null parent/menu/param are allowed.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            eprintln!("CreateWindowExW failed");
+            std::process::exit(3);
+        }
+        // SAFETY: `hwnd` is the window just created by this thread.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        hwnd
     };
-    if hwnd.is_null() {
-        eprintln!("CreateWindowExW failed");
-        std::process::exit(3);
-    }
-    // SAFETY: `hwnd` is the window just created by this thread.
-    unsafe {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
+    let mut hwnd = create();
     let mut painter = Painter {
         hwnd,
         w,
@@ -538,6 +548,16 @@ fn main() {
                         DestroyWindow(hwnd);
                         closed = true;
                     }
+                    Action::Recreate if d3d.is_some() => {
+                        eprintln!("recreate is supported by the GDI renderer only; ignored");
+                    }
+                    Action::Recreate => {
+                        DestroyWindow(hwnd);
+                        hwnd = create();
+                        painter.hwnd = hwnd;
+                        index_base = index_base.wrapping_add(0x0100_0000);
+                        println!("RECREATED hwnd={}", hwnd as usize);
+                    }
                 }
             }
             script_pos += 1;
@@ -553,10 +573,11 @@ fn main() {
             }
             max_late_us = max_late_us.max(late);
             let started = Instant::now();
+            let shown = index_base.wrapping_add(next_index);
             let present_count = match d3d.as_mut() {
-                Some(p) => p.paint(next_index),
+                Some(p) => p.paint(shown),
                 None => {
-                    painter.paint(next_index);
+                    painter.paint(shown);
                     0
                 }
             };

@@ -6,7 +6,10 @@
 //! ```text
 //! mf-cap-run record --ffmpeg F --ffprobe P --out DIR [--w 1280 --h 720 --fps 30 --seconds 30 --encoder nvenc --kbps 8000 --queue 8]
 //!                   [--window-script "1500:minimize;3000:restore"] [--decoy] [--stop-after-ms N] [--kill-worker-at-ms N] [--grace-ms 2000]
-//! mf-cap-run refuse --kind other-hwnd|other-process|bad-created|zero-created|short-nonce|dead-pid|duplicate-nonce --ffmpeg F --out DIR
+//! mf-cap-run refuse --kind other-hwnd|other-process|bad-created|zero-created|short-nonce|dead-pid|duplicate-nonce|foreign-class|decoy-title
+//!                         |no-such-candidate|monitor-candidate|game-candidate|hidden-window --ffmpeg F --out DIR
+//! mf-cap-run select --select a|b --ffmpeg F --ffprobe P --out DIR [--w 1280 --h 720 --fps 30 --seconds 10 --grace-ms 2000]
+//!                   [--window-script "3000:recreate"] [--respawn]      (Task 033: two test windows, the worker records the chosen one)
 //! ```
 //! Output: one JSON object on stdout, and `run-report.json` next to the recording. Exit code 0 when the scenario ended as expected.
 
@@ -71,6 +74,8 @@ struct FixtureSpec<'a> {
     trace: Option<PathBuf>,
     /// position of the window (default 0,0): a window that does not cover its monitor is composed by the compositor instead of being scanned out directly
     pos: (i32, i32),
+    /// added to every picture number (Task 033: the pictures of different test windows are told apart in the file)
+    index_base: u32,
 }
 
 fn exe_dir() -> PathBuf {
@@ -113,6 +118,9 @@ fn spawn_fixture(s: &FixtureSpec) -> Result<Fixture, String> {
     }
     if let Some(t) = &s.trace {
         cmd.arg("--trace").arg(t);
+    }
+    if s.index_base != 0 {
+        cmd.args(["--index-base", &s.index_base.to_string()]);
     }
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -229,6 +237,45 @@ fn worker_args(a: &Args, f: &Fixture, out: &Path) -> Result<Vec<String>, String>
         }
     }
     Ok(v)
+}
+
+/// Worker arguments for a LIST of candidates (Task 033): `--candidate` entries in the given order and the user's choice.
+fn candidate_args(
+    a: &Args,
+    entries: &[String],
+    select: u32,
+    out: &Path,
+) -> Result<Vec<String>, String> {
+    let mut v: Vec<String> = vec![
+        "--ffmpeg".into(),
+        a.req("--ffmpeg")?,
+        "--out".into(),
+        out.display().to_string(),
+        "--select".into(),
+        select.to_string(),
+    ];
+    for e in entries {
+        v.push("--candidate".into());
+        v.push(e.clone());
+    }
+    for k in [
+        "--seconds",
+        "--fps",
+        "--kbps",
+        "--encoder",
+        "--queue",
+        "--grace-ms",
+    ] {
+        if let Some(x) = a.get(k) {
+            v.push(k.into());
+            v.push(x);
+        }
+    }
+    Ok(v)
+}
+
+fn window_entry(f: &Fixture) -> String {
+    format!("window:{}:{}:{}:{}", f.pid, f.hwnd, f.created, f.nonce)
 }
 
 struct Args(Vec<String>);
@@ -408,6 +455,7 @@ fn record(a: &Args) -> Result<ExitCode, String> {
         render: &render,
         trace: trace_dir.as_ref().map(|d| d.join("fixture.csv")),
         pos,
+        index_base: 0,
     })?;
     let mut decoy = None;
     if a.has("--decoy") {
@@ -424,6 +472,7 @@ fn record(a: &Args) -> Result<ExitCode, String> {
             render: "gdi",
             trace: None,
             pos: (0, 0),
+            index_base: 0,
         })?);
     }
     let decoy_above = decoy
@@ -591,6 +640,7 @@ fn cycles(a: &Args) -> Result<ExitCode, String> {
         render: "gdi",
         trace: None,
         pos: (0, 0),
+        index_base: 0,
     })?;
     let (mut ok, mut rows) = (0u32, Vec::new());
     let t_all = Instant::now();
@@ -644,6 +694,217 @@ fn cycles(a: &Args) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(ok != n)))
 }
 
+/// The picture-number ranges of the windows of the `select` scenario (the top byte of the number names the window instance).
+const BASE_A: u32 = 0x1000_0000;
+const BASE_B: u32 = 0x2000_0000;
+const BASE_RESPAWN: u32 = 0x3000_0000;
+/// What `recreate` adds to the range of a window that re-created itself.
+const RECREATED: u32 = 0x0100_0000;
+
+/// Task 033: two of OUR test windows with different picture-number ranges, on the same place of the screen (the one NOT chosen is created last, so it
+/// covers the chosen one). The worker gets the list of both and the user's choice, and goes through the common source model (selection, grant, start).
+/// Every picture of the decoded file is attributed to a window instance by its number; the chosen window may close, re-create itself (same process, new
+/// handle) or be replaced by a new process with the same title (`--respawn`): none of them may appear in the file.
+fn select(a: &Args) -> Result<ExitCode, String> {
+    let out = PathBuf::from(a.req("--out")?);
+    let (w, h, fps, seconds) = (
+        a.num("--w", 1280u32),
+        a.num("--h", 720u32),
+        a.num("--fps", 30u32),
+        a.num("--seconds", 10u64),
+    );
+    let pick = a.get("--select").unwrap_or_else(|| "a".into());
+    let (chosen_base, other_base, chosen_id) = match pick.as_str() {
+        "a" => (BASE_A, BASE_B, 0u32),
+        "b" => (BASE_B, BASE_A, 1u32),
+        other => return Err(format!("--select must be a or b, not {other:?}")),
+    };
+    let script = a.get("--window-script").unwrap_or_default();
+    let respawn = a.has("--respawn");
+    let start = |script: &str, base: u32, nonce: String| {
+        spawn_fixture(&FixtureSpec {
+            w,
+            h,
+            hz: fps,
+            seconds: seconds + 12,
+            script,
+            decoy: false,
+            local: false,
+            nonce,
+            class: None,
+            render: "gdi",
+            trace: None,
+            pos: (0, 0),
+            index_base: base,
+        })
+    };
+    // the chosen window first, the other one last: the other one is above it (the capture of a window does not depend on what covers it)
+    let mut chosen = start(&script, chosen_base, nonce())?;
+    let mut other = start("", other_base, nonce())?;
+    let other_above = capture_win::identity::is_above(other.hwnd, chosen.hwnd);
+    let rect_json = |h: u64| {
+        capture_win::identity::window_rect(h).map_or("null".to_string(), |(l, t, r, b)| {
+            format!("[{l},{t},{r},{b}]")
+        })
+    };
+    let (rect_chosen, rect_other) = (rect_json(chosen.hwnd), rect_json(other.hwnd));
+    let (fa, fb) = if chosen_id == 0 {
+        (&chosen, &other)
+    } else {
+        (&other, &chosen)
+    };
+    let entries = [window_entry(fa), window_entry(fb)];
+    let (pa, ha, pb, hb) = (fa.pid, fa.hwnd, fb.pid, fb.hwnd);
+    let mut worker = spawn_worker(&candidate_args(a, &entries, chosen_id, &out)?)?;
+    let t0 = Instant::now();
+    let mut replacement: Option<Fixture> = None;
+    // when the replacement window was ready (ms after the worker started): it must be alive while the worker still waits for its source
+    let mut replacement_ready_ms: Option<u128> = None;
+    let limit = Duration::from_secs(seconds + 60);
+    let exit = loop {
+        if let Some(s) = worker.child.try_wait().map_err(|e| e.to_string())? {
+            break s.code();
+        }
+        // the chosen window's process ended (script `close`): start a NEW process with the same title (same nonce) at the same place
+        if respawn
+            && replacement.is_none()
+            && chosen
+                .child
+                .try_wait()
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            replacement = Some(start("", BASE_RESPAWN, chosen.nonce.clone())?);
+            replacement_ready_ms = Some(t0.elapsed().as_millis());
+        }
+        if t0.elapsed() > limit {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            return Err("the worker did not end within the time limit".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let wall_ms = t0.elapsed().as_millis();
+    let (mut ended, mut source, mut refused_line, mut worker_error) = (None, None, None, None);
+    let mut lines = Vec::new();
+    while let Ok(l) = worker.lines.try_recv() {
+        if let Some(j) = l.strip_prefix("ENDED ") {
+            ended = Some(j.to_string());
+        } else if let Some(j) = l.strip_prefix("SOURCE ") {
+            source = Some(j.to_string());
+        } else if l.starts_with("REFUSED") {
+            refused_line = Some(l.clone());
+        } else if let Some(e) = l.strip_prefix("ERR ") {
+            worker_error = Some(e.chars().take(300).collect::<String>());
+        }
+        if l.starts_with("CANDIDATE") || l.starts_with("SELECTED") || l.starts_with("AUTHORIZED") {
+            lines.push(json_str(&l));
+        }
+    }
+    drop(worker);
+    // the z-order at the end (both windows still exist in the runs without close): the other window still covers the chosen one
+    let other_above_end = capture_win::identity::is_above(other.hwnd, chosen.hwnd);
+    let mut recreated = None;
+    while let Ok(l) = chosen.lines.try_recv() {
+        if let Some(v) = l.strip_prefix("RECREATED hwnd=") {
+            recreated = v.trim().parse::<u64>().ok();
+        }
+    }
+    let replacement_info = replacement.as_ref().map(|r| (r.pid, r.hwnd));
+    for f in [Some(&mut chosen), Some(&mut other), replacement.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        let _ = f.child.kill();
+        let _ = f.child.wait();
+    }
+    let final_path = out.join("seg-000000.mp4");
+    let (file_json, ids) = if final_path.exists() {
+        analyse(a, &final_path, fps, None)
+    } else {
+        ("null".to_string(), vec![])
+    };
+    // attribution of every output picture to a window instance by its number range
+    let in_range = |i: u32, base: u32| i >= base && i < base + RECREATED;
+    let mut n = [0u64; 7]; // chosen, other, chosen re-created, other re-created, replacement process, anything else, unreadable
+    for i in &ids {
+        let k = match *i {
+            None => 6,
+            Some(v) if in_range(v, chosen_base) => 0,
+            Some(v) if in_range(v, other_base) => 1,
+            Some(v) if in_range(v, chosen_base + RECREATED) => 2,
+            Some(v) if in_range(v, other_base + RECREATED) => 3,
+            Some(v) if in_range(v, BASE_RESPAWN) => 4,
+            Some(_) => 5,
+        };
+        n[k] += 1;
+    }
+    let report = format!(
+        concat!(
+            "{{\"scenario\":\"select\",\"select\":{},\"w\":{},\"h\":{},\"fps\":{},\"seconds\":{},\"window_script\":{},\"respawn\":{},",
+            "\"windows\":{{\"a\":{{\"pid\":{},\"hwnd\":{},\"base\":{}}},\"b\":{{\"pid\":{},\"hwnd\":{},\"base\":{}}},",
+            "\"other_above_chosen\":{},\"other_above_chosen_end\":{},\"rect_chosen\":{},\"rect_other\":{},\"recreated_hwnd\":{},\"replacement\":{},\"replacement_ready_ms\":{}}},",
+            "\"worker_exit\":{},\"wall_ms\":{},\"worker_lines\":[{}],\"refused\":{},\"worker_error\":{},",
+            "\"attribution\":{{\"frames\":{},\"chosen\":{},\"other\":{},\"chosen_recreated\":{},\"other_recreated\":{},\"replacement\":{},\"foreign_number\":{},\"unreadable\":{}}},",
+            "\"source\":{},\"worker\":{},\"file\":{}}}"
+        ),
+        json_str(&pick),
+        w,
+        h,
+        fps,
+        seconds,
+        json_str(&script),
+        respawn,
+        pa,
+        ha,
+        if chosen_id == 0 {
+            chosen_base
+        } else {
+            other_base
+        },
+        pb,
+        hb,
+        if chosen_id == 0 {
+            other_base
+        } else {
+            chosen_base
+        },
+        other_above,
+        other_above_end,
+        rect_chosen,
+        rect_other,
+        recreated.map_or("null".to_string(), |v| v.to_string()),
+        replacement_info.map_or("null".to_string(), |(p, h)| format!(
+            "{{\"pid\":{p},\"hwnd\":{h}}}"
+        )),
+        replacement_ready_ms.map_or("null".to_string(), |v| v.to_string()),
+        exit.map_or("null".to_string(), |c| c.to_string()),
+        wall_ms,
+        lines.join(","),
+        refused_line.as_deref().map_or("null".to_string(), json_str),
+        worker_error.as_deref().map_or("null".to_string(), json_str),
+        ids.len(),
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6],
+        source.as_deref().unwrap_or("null"),
+        ended.as_deref().unwrap_or("null"),
+        file_json
+    );
+    if out.exists() {
+        let _ = std::fs::write(out.join("run-report.json"), &report);
+    }
+    println!("{report}");
+    // the driver only checks that the scenario ran; the verdict is the measurement script's (it knows which outcome each scenario expects)
+    Ok(ExitCode::from(u8::from(
+        ended.is_none() && refused_line.is_none(),
+    )))
+}
+
 /// Starts the worker with a tampered target and expects a refusal that creates nothing.
 fn refuse(a: &Args) -> Result<ExitCode, String> {
     let kind = a.req("--kind")?;
@@ -662,6 +923,7 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
             render: "gdi",
             trace: None,
             pos: (0, 0),
+            index_base: 0,
         })
     };
     let mut a_fx = mk(nonce(), 20)?;
@@ -707,6 +969,7 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
                 render: "gdi",
                 trace: None,
                 pos: (0, 0),
+                index_base: 0,
             })?;
             set(&mut args, "--pid", b.pid.to_string());
             set(&mut args, "--created", b.created.to_string());
@@ -729,6 +992,7 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
                 render: "gdi",
                 trace: None,
                 pos: (0, 0),
+                index_base: 0,
             })?;
             set(&mut args, "--pid", b.pid.to_string());
             set(&mut args, "--created", b.created.to_string());
@@ -739,6 +1003,40 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
         "dead-pid" => {
             let _ = a_fx.child.kill();
             let _ = a_fx.child.wait();
+        }
+        // Task 033, the common source model: an entry that is not in the list; a stand-in monitor and a stand-in game (refused by the policy, nothing
+        // is enumerated or captured); a window that cannot show anything (minimised) is not selectable
+        "no-such-candidate" => args = candidate_args(a, &[window_entry(&a_fx)], 7, &out)?,
+        "monitor-candidate" => {
+            args = candidate_args(
+                a,
+                &[window_entry(&a_fx), "monitor:STAND-IN-MONITOR:77:0".into()],
+                1,
+                &out,
+            )?;
+        }
+        "game-candidate" => {
+            let e = window_entry(&a_fx).replacen("window:", "game:", 1) + ":standin-game.exe";
+            args = candidate_args(a, &[e], 0, &out)?;
+        }
+        "hidden-window" => {
+            let b = spawn_fixture(&FixtureSpec {
+                w: 640,
+                h: 360,
+                hz: 30,
+                seconds: 20,
+                script: "0:minimize",
+                decoy: false,
+                local: false,
+                nonce: nonce(),
+                class: None,
+                render: "gdi",
+                trace: None,
+                pos: (0, 0),
+                index_base: 0,
+            })?;
+            args = candidate_args(a, &[window_entry(&a_fx), window_entry(&b)], 1, &out)?;
+            extra = Some(b);
         }
         other => return Err(format!("unknown kind {other:?}")),
     }
@@ -778,6 +1076,10 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
         "dead-pid" => "is not running",
         "foreign-class" => "window class",
         "decoy-title" => "exact title",
+        "no-such-candidate" => "no candidate 7",
+        "monitor-candidate" => "Phase 06-H",
+        "game-candidate" => "D-149",
+        "hidden-window" => "not visible",
         _ => "",
     };
     let reason_ok =
@@ -804,6 +1106,7 @@ fn main() -> ExitCode {
         "record" => record(&a),
         "refuse" => refuse(&a),
         "cycles" => cycles(&a),
+        "select" => select(&a),
         _ => Err("unknown mode".into()),
     };
     match r {

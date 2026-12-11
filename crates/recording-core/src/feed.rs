@@ -110,6 +110,10 @@ pub trait FrameFeed: Send {
     /// The next event, waiting at most `timeout`.
     fn next(&mut self, timeout: Duration) -> FeedEvent;
     fn stats(&self) -> FeedStats;
+    /// The size of the pictures (width, height) when the feed knows it before [`FrameFeed::begin`] (a live capture does; the recording is set up with it).
+    fn picture_size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 #[cfg(test)]

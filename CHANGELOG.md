@@ -4,6 +4,13 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-11 — Task 033: wspólny model źródła przechwytywania (Phase 06-F; lokalnie, przed oceną koordynatora)
+- **`recording-core::source` (D-239, ADR 0065):** rodzaj źródła (gra/okno/monitor), tożsamość bez etykiety, dostępność, kandydat; `SourceSlot` — wybór → zgoda (`SourcePolicy`/`Grant`, tylko obraz) → start (`CaptureBackend`) → utrata (powrót tej samej tożsamości w karencji) → koniec; odmowy bez zmiany stanu; `DenyByDefault`; `SlotFeed`; `FrameFeed::picture_size`.
+- **`capture-win`:** `source_window` (kandydat okna testowego, `OwnTestWindowsPolicy`, `WindowBackend`, `start_own_test_window`); `WgcFeed::open` `pub(crate)`; `identity::window_rect`; `mf-rec-worker` przez model (`--candidate`, `--select`, linie `CANDIDATE`/`SELECTED`/`AUTHORIZED`/`SOURCE`); tryb okna `mf-audio-worker` przez model; okno testowe `--index-base` i `recreate`; sterownik `mf-cap-run select` i odmowy `no-such-candidate`, `monitor-candidate`, `game-candidate`, `hidden-window`; reguła statyczna rozszerzona.
+- **Pomiar (D-240):** `scripts/measure-task033-source.ps1`, generacja `src-g2`: 130 PASS / 0 FAIL (wybór A/B na zdekodowanym pliku, zasłonięcie, zamknięcie, odtworzenie okna, nowy proces, minimalizacja, 13 odmów, regresja 1080p60); samotest 67 przypadków, mutant wyboru wykryty.
+- **Bramki:** pierwszy pełny `test-gates` przerwany przez środowisko (`NOT RUN`, 718 s, przyczyna nieustalona — L-251); jeden ponowny przebieg na polecenie koordynatora (D-241): 142 przypadki, 0 niezgodnych, kod 0; integralność dowodów (rejestr generacji, manifest `src-g2`, migawki) PASS.
+- **Dokumentacja:** D-238 (akceptacja checkpointu, 06-F przed 06-E), ADR 0064 przyjęty, D-237 przyjęta, ADR 0065, D-241, REQ-SRC-04/07/10/11 częściowo, ROADMAP, L-249, L-250, L-251, raport `docs/phases/COMMON_SOURCE_MODEL.md`.
+
 ### 2026-12-11 — Documentation Consolidation: struktura wiedzy, procedury agenta i wymagania źródeł obrazu i skrótów (commit 30)
 - **Struktura wiedzy (D-232, ADR 0064):** `PROJECT_STATE.md` jedynym źródłem stanu; krótkie `CLAUDE.md`, `AGENTS.md` (tabela obowiązkowego odczytu przed operacją §2a), `HANDOFF.md` (punkt kontrolny), `ROADMAP.md`; zestaw startowy ≈ 271 KB → ≈ 82 KB (bajty; tokenów nie mierzono).
 - **Procedury:** `docs/procedures/PUBLICATION.md` i `EVIDENCE.md` (treść dosłownie z dawnych `AGENTS.md §4b–§4f` i sekcji GitHub `CLAUDE.md`); uzupełnione `DIAGNOSE.md`, `RETRO.md`; lista kontrolna wiarygodności pomiaru i przyszła metodologia optymalizacji (koncepcje pstack/autoresearch, D-236).

@@ -2,38 +2,38 @@
 
 Krótki punkt wznowienia (≈ 6 KB; wzór: decyzje aktywne, odrzucone podejścia, otwarte kroki z oznaczeniem pochodzenia). **Stan projektu** jest wyłącznie w [PROJECT_STATE.md](PROJECT_STATE.md); tutaj tylko to, czego potrzeba do następnego kroku. Pełna dawna treść HANDOFF (zgody historyczne, rekomendacje po każdym zadaniu, pułapki P01): [archiwum](archive/2026-12-11/HANDOFF-to-2026-12-11.md).
 
-**Ostatnia aktualizacja:** 2026-12-11, checkpoint Documentation Consolidation ([raport](phases/DOCS_CONSOLIDATION.md)).
+**Ostatnia aktualizacja:** 2026-12-11, Task 033 — Phase 06-F ([raport](phases/COMMON_SOURCE_MODEL.md)).
 
 ## Gdzie jesteśmy
 
-- Ostatni opublikowany commit przed checkpointem: `17e7e35` (Task 031, commit 29). Checkpoint dokumentacyjny publikowany jako commit 30 `docs: consolidate project knowledge and extend capture requirements` wyłącznie po zaliczeniu wszystkich kontroli (wynik: raport §9).
-- Aktualne zadanie: checkpoint Documentation Consolidation — zakończony lokalnie, do oceny koordynatora; Task 032 nierozpoczęty, czeka na autoryzację mikrofonu przez właściciela.
+- Ostatni opublikowany commit: `cb77846` (commit 30, checkpoint dokumentacyjny — zaakceptowany, D-238).
+- Task 033 (wspólny model źródła, ADR 0065) zakończony lokalnie: kod, testy, generacja `src-g2` (130 PASS / 0 FAIL), review dwuosiowy, bramki (raport §9): pierwszy pełny `test-gates` przerwany przez środowisko (`NOT RUN`, L-251), ponowny (D-241) 142/0, kod 0; integralność dowodów PASS. **Bez commita i pusha** — czeka na końcową akceptację koordynatora; po akceptacji publikacja jako commit 31 wg [PUBLICATION](procedures/PUBLICATION.md) z `-CommitDelta 1`.
+- Task 032 (06-E mikrofon) odroczony (D-238).
 
 ## Aktywne decyzje (obowiązujące teraz)
 
-- Dokumenty startowe skrócone; historia wyłącznie w `docs/archive/` (dosłownie, SHA-256 w `manifest.json`, kontrola DOC-10) — D-232, ADR 0064.
-- Procedury przed ryzykownymi operacjami: [AGENTS.md §2a](../AGENTS.md#2a-obowiązkowy-odczyt-przed-operacją) (EVIDENCE, PUBLICATION, DIAGNOSE, RETRO).
-- Wymagania źródeł przechwytywania i skrótów: [REQUIREMENTS §W](REQUIREMENTS.md#w-źródła-przechwytywania-i-skróty-klawiszowe-wymagania-właściciela-2026-12-11) — specyfikacja i plan, **nie** autoryzacja przechwytywania (D-233, D-234).
-- Odczyt listy urządzeń wejściowych audio bez otwierania strumieni — wykonany w tym checkpoincie; identyfikatory urządzeń tylko lokalnie (`perf-results/docs-consolidation/`, poza Git) i w raporcie dla koordynatora.
+- Kolejność (D-238): 06-F wykonany lokalnie → preferowany następny 06-G (ręczny wybór okna) → 06-I → 06-H → Phase 07 etap 1 → 06-J → Phase 07 etap 2; 06-E wraca po dostępności mikrofonu i autoryzacji. Każdy krok wyłącznie na osobne polecenie.
+- Model źródła (D-239, ADR 0065): wykrycie ≠ wybór ≠ zgoda ≠ sesja; domyślnie odmowa; każde przechwytywanie przez `SourceSlot` i backend rodzaju źródła (`WgcFeed::open` `pub(crate)`); monitor i gra — kontrakty bez backendu.
+- Dokumentacja: ADR 0064 przyjęty w zakresie wdrożonym; bez kolejnej reorganizacji (D-238). Procedury przed ryzykownymi operacjami: [AGENTS.md §2a](../AGENTS.md#2a-obowiązkowy-odczyt-przed-operacją).
+- Wymagania źródeł i skrótów: [REQUIREMENTS §W](REQUIREMENTS.md#w-źródła-przechwytywania-i-skróty-klawiszowe-wymagania-właściciela-2026-12-11) — specyfikacja, **nie** autoryzacja przechwytywania.
 
 ## Odrzucone podejścia (nie powtarzać)
 
-- ~~Automatyczna klasyfikacja ograniczeń jako „zamknięte” po każdym słowie statusu~~ → archiwizowane są tylko wiersze z jednoznacznym statusem zamknięcia; wątpliwe zostają w pełnej treści (ryzyko ukrycia otwartego warunku).
-- ~~Wyłączenie `docs/archive/` z kontroli DOC-03 po katalogu~~ → wyłączone są wyłącznie pliki wymienione w manifeście i chronione skrótem (DOC-10); każdy inny plik archiwum jest sprawdzany.
-- ~~Plik `CLAUDE.md` w archiwum pod oryginalną nazwą~~ → nazwa `CLAUDE-to-2026-12-11.md` (narzędzie ładowałoby zagnieżdżony `CLAUDE.md` jako instrukcje).
-- ~~Instalacja skillsów/pluginów pstack, gstack, wiki/MCP~~ → wyłącznie koncepcje opisane własnymi słowami ([EXTERNAL_INSPIRATIONS](research/EXTERNAL_INSPIRATIONS.md)).
+- ~~Trzy osobne ścieżki nagrywania (gra/okno/monitor)~~ → jeden silnik, wspólny slot i backend na rodzaj (ADR 0065).
+- ~~Reguła statyczna skanująca tekst jednego crate'u jako jedyna ochrona trasy przechwytywania~~ → widoczność `pub(crate)` wymuszana przez kompilator.
+- ~~Zamrażanie generacji przez `budget-ledger -Action Run` z listą binariów~~ → ledger dzieli argumenty po `,`/`;`; `freeze-measurement.ps1` wywoływać bezpośrednio i dopisać czas (`-Action Add`) — generacja `src-g1` stracona.
+- ~~Uruchamianie Sonar jako zastępczego mikrofonu, włączanie wyłączonych urządzeń~~ (D-238).
 
 ## Blokery
 
-- Mikrofon (Task 032): wymagana osobna, wyraźna autoryzacja właściciela — tekst propozycji poniżej.
-- D-149 (rzeczywisty test gry) przed integracją wykrywania gier z nagrywaniem; L-234 przed rzeczywistymi aplikacjami.
+- Brak blokera Task 033 (oczekuje na ocenę). 06-G wymaga: ADR dowodu tożsamości okna aplikacji bez nonce i osobnej zgody właściciela na odczyt listy jego okien.
+- D-149 przed integracją wykrywania gier z nagrywaniem; L-234 przed dźwiękiem rzeczywistych aplikacji; mikrofon — dostępność urządzenia i autoryzacja.
 
 ## Następne kroki
 
-1. Open. Ocena checkpointu przez koordynatora (raport [DOCS_CONSOLIDATION](phases/DOCS_CONSOLIDATION.md)).
-2. Open. Po autoryzacji właściciela: Task 032 wg propozycji niżej; najpierw migawka i budżet ([EVIDENCE](procedures/EVIDENCE.md)).
-3. Open. Bez autoryzacji mikrofonu: Task 032 ograniczony do kodu i testów na źródłach symulowanych.
-4. Open. Kolejność kolejnych etapów (źródła obrazu, Instant Replay, skróty): [ROADMAP](ROADMAP.md#proponowana-kolejność-realizacji-do-decyzji-koordynatora) — do decyzji koordynatora.
+1. Open. Ocena Task 033 przez koordynatora (raport [COMMON_SOURCE_MODEL](phases/COMMON_SOURCE_MODEL.md)); po akceptacji: Authorize → PreCommit → commit 31 → PrePush → push.
+2. Open. Po osobnym poleceniu: 06-G — rekomendowany zakres w raporcie Task 033 §8; najpierw migawka i budżet ([EVIDENCE](procedures/EVIDENCE.md)).
+3. Open. 06-E (Task 032) po dostępności mikrofonu i autoryzacji — propozycja niżej.
 
 ## Task 032 — propozycja (rekomendacja agenta, do decyzji koordynatora i właściciela)
 
@@ -44,5 +44,5 @@ Pierwsze rzeczywiste niezależne źródło audio: **jedno wskazane przez właśc
 ## Pułapki (aktualne)
 
 - Rust wyłącznie po `. .\scripts\env.ps1`; narzędzia cargo w `tools/` (ignorowane).
-- Pełne `test-gates` ≈ 1100–1200 s (L-241): uruchamiać z limitem przyznanym przez koordynatora.
+- Pełne `test-gates` ≈ 1000–1500 s (L-241): uruchamiać z limitem przyznanym przez koordynatora; przerwanie przez środowisko = `NOT RUN`, bez automatycznego ponawiania (L-251, D-241).
 - `docs/archive/` nie edytuje się; zmiana treści archiwum lub usunięcie wiersza indeksu daje DOC-10 FAIL.

@@ -207,10 +207,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         .map_err(|_| "--win-created: invalid number")?,
                     nonce: req("--win-nonce")?,
                 };
-                match capture_win::wgc::WgcFeed::open(&spec, Arc::clone(&stop)) {
-                    Ok(f) => {
-                        let (w, h) = f.size();
-                        (Box::new(f), w as usize, h as usize)
+                // Task 033: the picture of the test window is opened through the common source model (selection, grant, start)
+                match capture_win::source_window::start_own_test_window(&spec, Arc::clone(&stop)) {
+                    Ok((_slot, f)) => {
+                        let Some((w, h)) = f.picture_size() else {
+                            println!("REFUSED start: the backend did not report the picture size");
+                            return Ok(ExitCode::from(3));
+                        };
+                        (f, w as usize, h as usize)
                     }
                     Err(e) => {
                         println!("REFUSED {e}");

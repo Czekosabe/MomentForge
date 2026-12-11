@@ -105,8 +105,8 @@ pub fn is_above(upper: u64, lower: u64) -> bool {
     false
 }
 
-/// Size of the window (its whole rectangle; a borderless test window equals its picture). `None` for a stale handle.
-pub fn window_size(hwnd: u64) -> Option<(u32, u32)> {
+/// The rectangle of the window on the screen (left, top, right, bottom). `None` for a stale handle.
+pub fn window_rect(hwnd: u64) -> Option<(i32, i32, i32, i32)> {
     let mut r = RECT {
         left: 0,
         top: 0,
@@ -115,10 +115,15 @@ pub fn window_size(hwnd: u64) -> Option<(u32, u32)> {
     };
     // SAFETY: `r` is a live local; a stale handle makes the call fail and leave it untouched.
     let ok = unsafe { GetWindowRect(handle(hwnd), &raw mut r) };
-    (ok != 0).then(|| {
+    (ok != 0).then_some((r.left, r.top, r.right, r.bottom))
+}
+
+/// Size of the window (its whole rectangle; a borderless test window equals its picture). `None` for a stale handle.
+pub fn window_size(hwnd: u64) -> Option<(u32, u32)> {
+    window_rect(hwnd).map(|(l, t, r, b)| {
         (
-            u32::try_from(r.right - r.left).unwrap_or(0),
-            u32::try_from(r.bottom - r.top).unwrap_or(0),
+            u32::try_from(r - l).unwrap_or(0),
+            u32::try_from(b - t).unwrap_or(0),
         )
     })
 }

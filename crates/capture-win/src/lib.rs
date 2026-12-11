@@ -3,6 +3,8 @@
 //! * [`identity`] - proves that a window is the one we were told about (process id + process creation time + window handle + a random nonce in the
 //!   title) and watches that identity while recording. Nothing is captured for a window that does not pass.
 //! * [`wgc`] - Windows.Graphics.Capture of exactly that window (`CreateForWindow`), as a [`recording_core::feed::FrameFeed`].
+//! * [`source_window`] - the window backend of the common source model (`recording_core::source`, Task 033): candidates of our own test windows, the
+//!   policy of this build and the backend that opens [`wgc`] for a granted identity. No `unsafe`.
 //!
 //! Source rules (docs/phases/PHASE_06B_PROPOSAL.md, order of Task 027): only a window of a MomentForge test process; never a monitor, the desktop, another
 //! application or a game; no fallback to anything else when the window is lost; no audio. The recording itself (queue, fixed rate, session state machine,
@@ -16,6 +18,7 @@
 pub mod clock;
 pub mod identity;
 pub mod probe;
+pub mod source_window;
 pub mod trace_report;
 pub mod wgc;
 

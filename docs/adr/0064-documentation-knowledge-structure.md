@@ -1,6 +1,6 @@
 # ADR 0064 — Struktura wiedzy projektu: krótkie dokumenty startowe, dosłowne archiwum, kontrola integralności (D-232, D-237)
 
-Status: **PRZYJĘTY** w zakresie kierunku (koordynator, 2026-12-11: akceptacja DOCS_SLIMMING_PLAN i autoryzacja checkpointu Documentation Consolidation); szczegóły wykonania (reguły archiwizacji, D-237) — do przeglądu koordynatora.
+Status: **PRZYJĘTY** (koordynator, 2026-12-11, D-238: akceptacja checkpointu Documentation Consolidation, commit `cb778466a3f1`) **w zakresie faktycznie wdrożonej organizacji wiedzy i zachowania obowiązujących reguł**, łącznie z regułami archiwizacji i D-237. Treść tego ADR sprawdzona w Task 033 z wdrożeniem (manifest: 5 dokumentów i 6 plików wierszy, 154 wiersze; kontrole DOC-10 A1–A5, I1 z kontrolą duplikatów i luk numeracji D/L, G1; DI-1…DI-16, N6A) — zgodna. Przekroczenie rozmiarów dokumentów startowych zaakceptowane (L-244); L-245, L-247, L-248 pozostają udokumentowanymi ograniczeniami. Kolejnej reorganizacji dokumentacji nie rozpoczyna się bez osobnego polecenia.
 
 ## Kontekst
 

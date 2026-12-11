@@ -58,6 +58,7 @@ fn the_scan_covers_every_source_file_of_the_crate() {
         "lib.rs",
         "identity.rs",
         "wgc.rs",
+        "source_window.rs",
         "bin/mf-rec-worker.rs",
         "bin/mf-cap-run.rs",
     ] {
@@ -149,7 +150,7 @@ fn the_recorder_has_no_audio_capture_and_never_records_its_own_process() {
 #[test]
 fn the_full_identity_control_precedes_every_route_to_a_picture() {
     let wgc = src("wgc.rs");
-    let open = wgc.find("pub fn open(").expect("open");
+    let open = wgc.find("pub(crate) fn open(").expect("open");
     let at = |needle: &str| {
         wgc[open..]
             .find(needle)
@@ -173,5 +174,96 @@ fn the_full_identity_control_precedes_every_route_to_a_picture() {
     assert!(
         body.contains("class") && body.contains("title") && body.contains("nonce"),
         "verify_target must check class, title and nonce"
+    );
+}
+
+/// The code of one source file without its comment lines (the rule is about code; documentation may name anything).
+fn code(name: &str) -> String {
+    src(name)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
+}
+
+/// Task 033 (ADR 0065): the only route from a chosen source to a capture is the common source model - discovery, selection, grant, start - and the
+/// window backend is the only caller of the capture. `WgcFeed::open` is visible only inside this crate, so no other crate (e.g. the audio worker) can
+/// open a capture except through `source_window` (the compiler enforces it; this test pins the visibility and the callers inside the crate).
+#[test]
+fn every_capture_starts_through_the_common_source_model() {
+    let wgc = code("wgc.rs");
+    assert!(
+        wgc.contains("pub(crate) fn open("),
+        "WgcFeed::open must stay crate-private"
+    );
+    assert!(
+        !wgc.contains("pub fn open("),
+        "no public constructor of the capture"
+    );
+    let srcs = capture_sources();
+    let openers: Vec<&str> = srcs
+        .iter()
+        .filter(|(n, t)| n != "wgc.rs" && (t.contains("WgcFeed") || t.contains("wgc::")))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(
+        openers,
+        ["source_window.rs"],
+        "only the window backend touches the capture type"
+    );
+    let worker = code("bin/mf-rec-worker.rs");
+    let at = |needle: &str| {
+        assert_eq!(
+            worker.matches(needle).count(),
+            1,
+            "`{needle}` must occur exactly once in the worker"
+        );
+        worker.find(needle).unwrap_or_default()
+    };
+    let (select, authorize, start, wrap, run) = (
+        at("slot.select("),
+        at("slot.authorize("),
+        at("let feed = match slot.start("),
+        at("let feed = SlotFeed::new(feed,"),
+        at("run_live(&cfg, Box::new(feed))"),
+    );
+    assert!(
+        select < authorize && authorize < start && start < wrap && wrap < run,
+        "order must be: select, authorize, start, wrap the started feed, record it"
+    );
+    let sw = code("source_window.rs");
+    let block = |head: &str| {
+        let i = sw
+            .find(head)
+            .unwrap_or_else(|| panic!("`{head}` not found"));
+        let rest = &sw[i..];
+        rest[..rest
+            .find(
+                "
+}
+",
+            )
+            .unwrap_or(rest.len())]
+            .to_string()
+    };
+    for head in [
+        "impl SourcePolicy for OwnTestWindowsPolicy",
+        "impl CaptureBackend for WindowBackend",
+    ] {
+        assert!(
+            block(head).contains("w.class != FIXTURE_CLASS"),
+            "{head}: refuses windows that are not our test windows"
+        );
+    }
+    assert!(
+        block("impl SourcePolicy for OwnTestWindowsPolicy").contains("verify_target("),
+        "the grant needs the full identity proof"
+    );
+    assert!(
+        !sw.contains("EnumWindows") && !sw.contains("windows_with_title_containing"),
+        "the backend module produces no list of the windows of the machine"
     );
 }

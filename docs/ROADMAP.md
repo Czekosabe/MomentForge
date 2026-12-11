@@ -39,8 +39,8 @@ Poza numeracją: Game Discovery — silnik i CLI (Task 025, [raport](phases/GAME
 | 06-B | WGC okna **własnego procesu testowego** + stabilizacja 1080p60 na kontrolowanym źródle D3D (Task 027–028, ADR 0059–0060) | wykonany z ograniczeniami (L-205, L-221), commit 25–26 |
 | 06-C | dźwięk własnych procesów testowych, process loopback INCLUDE, osobne ścieżki (Task 029, ADR 0061) | wykonany warunkowo (D-203), commit 27 |
 | 06-D | zegar audio, korekcja dryfu (zegary symulowane), odporność źródeł; (Task 030, ADR 0062) | wykonany z ograniczeniami, commit 28; uzupełnienie Task 031 (jakość na lukach L-240, ADR 0063 proponowany; L-241, L-242), commit 29 |
-| 06-E | **mikrofon** — pierwsze rzeczywiste niezależne źródło audio i rzeczywisty zegar urządzenia (Task 032) | zaplanowany; wymaga autoryzacji właściciela |
-| 06-F | **wspólny model źródła przechwytywania** (REQ-SRC-04, 07, 10–11): jeden typ opisu źródła (gra / okno / monitor) z tożsamością, stanem dostępności i zasadami utraty, konsumowany przez ten sam `recording-core`; ręczny start/stop i jednoznaczne wskazanie bieżącego źródła | zaplanowany; analiza i ADR przed kodem |
+| 06-E | **mikrofon** — pierwsze rzeczywiste niezależne źródło audio i rzeczywisty zegar urządzenia (Task 032) | **odroczony** (D-238): do dostępności aktywnego fizycznego mikrofonu i osobnej autoryzacji; bez Sonar jako urządzenia zastępczego, bez włączania wyłączonych mikrofonów i zmian ustawień Windows |
+| 06-F | **wspólny model źródła przechwytywania** (REQ-SRC-04, 07, 10–11): jeden typ opisu źródła (gra / okno / monitor) z tożsamością, stanem dostępności, wyborem, zgodą i zasadami utraty, konsumowany przez ten sam `recording-core` (Task 033, ADR 0065) | **wykonany lokalnie, do oceny koordynatora** (Task 033): model + backend okna testowego zweryfikowane; monitor i gra — kontrakty bez backendu |
 | 06-G | **ręczny wybór okna** (REQ-SRC-05, 06, 12): lista okien bez przechwytywania, rozróżnianie okien jednej aplikacji, scenariusze cyklu życia okna; L-234 dotyczy tylko audio, tożsamość okna z Task 027 jest punktem wyjścia. **Warunki wstępne:** decyzja/ADR zmieniająca regułę tożsamości źródła (dziś nonce + klasa okna testowego w `capture-win/src/identity.rs`, test `source_rule.rs` `the_full_identity_control_precedes_every_route_to_a_picture`) dla okien wskazanych przez użytkownika; osobna zgoda właściciela na odczyt listy okien jego pulpitu (tytuły prywatnych okien — dziś nieautoryzowane) | zaplanowany; testy na własnych oknach, rzeczywiste aplikacje po osobnej zgodzie |
 | 06-H | **przechwytywanie wybranego monitora** (REQ-SRC-08, 09; REQ-PRF-03, 04): wybór monitora, zmiany konfiguracji, blokada sesji, bez automatycznego przełączania | zaplanowany; wymaga osobnej autoryzacji przechwytywania monitora |
 | 06-I | **konfigurowalne skróty globalne** (REQ-HKY-01…08): konfiguracja, rejestracja, konflikty, główny przełącznik; najpierw start/stop nagrywania | zaplanowany; analiza mechanizmu Windows przed kodem |
@@ -64,12 +64,12 @@ Poza numeracją: Game Discovery — silnik i CLI (Task 025, [raport](phases/GAME
 - **Zależności:** Phase 08; decyzja licencyjna aplikacji (ADR 0003, D-011).
 - **Akceptacja:** instalacja/aktualizacja/rollback przetestowane na czystym Windows; audyt licencji pakietu; brak telemetrii w buildzie (test sieciowy: brak połączeń bez opt-in).
 
-## Proponowana kolejność realizacji (do decyzji koordynatora)
+## Kolejność realizacji (D-238)
 
-Propozycja agenta z 2026-12-11; nie nadaje numerów zadań i nie zmienia zakresów zakończonych zadań.
+Propozycja agenta z 2026-12-11 (D-235) przyjęta przez koordynatora z modyfikacją (D-238): 06-F przed 06-E; 06-E odroczona do dostępności fizycznego mikrofonu i osobnej autoryzacji (wtedy wraca jako kolejny krok audio). Numerów historycznych zadań nie zmienia się (Task 032 = 06-E, Task 033 = 06-F).
 
-1. **06-E mikrofon (Task 032)** — kontynuacja bieżącego etapu audio; niezależna od źródeł obrazu.
-2. **06-F wspólny model źródła** — przed jakimkolwiek nowym źródłem obrazu; zapobiega trzem osobnym silnikom (jedna sesja `recording-core`; kierunek — różni dostawcy klatek za wspólnym interfejsem — do potwierdzenia w ADR 06-F). Zawiera ręczny start/stop i stan „co jest nagrywane”.
+1. **06-F wspólny model źródła (Task 033)** — przed jakimkolwiek nowym źródłem obrazu; zapobiega trzem osobnym silnikom (jedna sesja `recording-core`; kierunek — różni dostawcy klatek za wspólnym interfejsem — do potwierdzenia w ADR 06-F). Zawiera ręczny start/stop i stan „co jest nagrywane”.
+2. **06-E mikrofon (Task 032)** — odroczona (D-238); niezależna od źródeł obrazu, wraca po dostępności urządzenia i autoryzacji.
 3. **06-G ręczny wybór okna** — najbliżej istniejącego fundamentu (Task 027: tożsamość okna, WGC `CreateForWindow`, brak przełączania po utracie); daje użytkownikowi nagrywanie dowolnej aplikacji bez klasyfikacji jako gra.
 4. **06-I skróty globalne (minimum: start/stop nagrywania)** — równolegle z 06-G lub zaraz po nim; podstawowa obsługa nie jest odkładana do końcowego dopracowania UI.
 5. **06-H wybrany monitor** — osobna autoryzacja przechwytywania monitora; zmiana testu `source_rule.rs` tylko w ramach decyzji/ADR tego kroku.
