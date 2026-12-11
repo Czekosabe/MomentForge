@@ -37,6 +37,27 @@ $env:CARGO_TARGET_DIR = Join-Path $work '_cargo-target'   # shared by all scratc
 if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) { Assert-GateScratch $env:CARGO_TARGET_DIR; Remove-Item -LiteralPath $env:CARGO_TARGET_DIR -Recurse -Force }
 $rows = [System.Collections.Generic.List[object]]::new()
 
+# L-241 (Task 031): per-case timing, estimate from the last COMPLETE run and the reserve against the known per-command limit (informational only:
+# cases, their order, expectations, the result table and the exit code are unchanged). Each row gets 'seconds' = wall time since the previous row
+# was recorded (so shared preparation between cases is attributed to the next case and the per-case times add up to the run time).
+. (Join-Path $PSScriptRoot 'gate-timing.ps1')
+$gateTimingHistory = Join-Path $Root 'perf-results/gate-timing-history.jsonl'
+$gateLimitSeconds = 0.0
+if ($env:MF_GUARD_TIMEOUT_S -and [double]::TryParse($env:MF_GUARD_TIMEOUT_S, [ref]$gateLimitSeconds)) { } else { $gateLimitSeconds = 0.0 }
+# informational: a failure of the timing code can never stop the run or change its result
+$gateEstimate = $null
+try {
+    $gateEstimate = Get-MfGateEstimate (Read-MfGateTimingHistory $gateTimingHistory)
+    Format-MfGateBanner $gateEstimate (Get-MfGateReserve $gateEstimate $gateLimitSeconds) $gateLimitSeconds | ForEach-Object { Write-Host $_ }
+} catch { Write-Host "GATE-TIMING: no estimate ($($_.Exception.Message)); informational only, the run is unchanged" }
+$gateRunClock = [Diagnostics.Stopwatch]::StartNew()
+$gateCaseClock = [Diagnostics.Stopwatch]::StartNew()
+function Add-MfGateRow($row) {
+    $row | Add-Member -NotePropertyName seconds -NotePropertyValue ([math]::Round($script:gateCaseClock.Elapsed.TotalSeconds, 1)) -Force
+    $rows.Add($row)
+    $script:gateCaseClock.Restart()
+}
+
 function New-Copy([string]$name) {
     $dst = Join-Path $work $name
     if (Test-Path -LiteralPath $dst) { Assert-GateScratch $dst; Remove-Item -LiteralPath $dst -Recurse -Force }
@@ -62,7 +83,7 @@ function Test-Case {
     $copy = New-Copy $Id
     try {
         try { & $Inject $copy } catch {
-            $rows.Add([pscustomobject]@{ id = $Id; defect = $Defect; check = $CheckId; expected = "$ExpectedStatus / exit $ExpectedExit"; observed = "INJECTION FAILED: $($_.Exception.Message)"; result = 'FAIL' })
+            Add-MfGateRow ([pscustomobject]@{ id = $Id; defect = $Defect; check = $CheckId; expected = "$ExpectedStatus / exit $ExpectedExit"; observed = "INJECTION FAILED: $($_.Exception.Message)"; result = 'FAIL' })
             Write-Host ('[{0}] FAIL injection failed: {1}' -f $Id, $_.Exception.Message); return
         }
         $saved = @{}
@@ -70,7 +91,7 @@ function Test-Case {
         try { $r = Invoke-Quality $copy $QArgs } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
         $st = Get-Status $r.Out $CheckId
         $ok = ($st -eq $ExpectedStatus) -and ($r.Code -eq $ExpectedExit)
-        $rows.Add([pscustomobject]@{ id = $Id; defect = $Defect; check = $CheckId; expected = "$ExpectedStatus / exit $ExpectedExit"; observed = "$st / exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+        Add-MfGateRow ([pscustomobject]@{ id = $Id; defect = $Defect; check = $CheckId; expected = "$ExpectedStatus / exit $ExpectedExit"; observed = "$st / exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
         Write-Host ('[{0}] {1,-4} {2} -> {3} (expected {4})' -f $Id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $Defect, "$st / exit $($r.Code)", "$ExpectedStatus / exit $ExpectedExit")
         if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 14 | Out-String) }
     } finally { if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -91,7 +112,7 @@ $copy = New-Copy 'P0'
 try {
     $r = Invoke-Quality $copy @('-Mode', 'quick', '-CommitDelta', "$CommitDelta") 'P0'
     $ok = $r.Code -eq 0
-    $rows.Add([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Add-MfGateRow ([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[P0] {0,-4} positive control (pristine copy, quick gate) -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code)
     if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 20 | Out-String) }
 } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
@@ -121,7 +142,7 @@ try {
     $r = Invoke-Quality $copy @('-Only', 'Q-17')
     $st = Get-Status $r.Out 'Q-17'
     $ok = ($st -eq 'FAIL') -and ($r.Code -eq 1)
-    $rows.Add([pscustomobject]@{ id = 'N13'; defect = 'leftover test process'; check = 'Q-17'; expected = 'FAIL / exit 1'; observed = "$st / exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Add-MfGateRow ([pscustomobject]@{ id = 'N13'; defect = 'leftover test process'; check = 'Q-17'; expected = 'FAIL / exit 1'; observed = "$st / exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[N13] {0,-4} leftover test process -> {1} / exit {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $st, $r.Code)
 } finally {
     if ($leftover -and -not $leftover.HasExited) { Stop-Process -Id $leftover.Id -Force -ErrorAction SilentlyContinue }
@@ -138,7 +159,7 @@ Test-Case 'N16' 'undocumented dependency (windows 0.62.2 removed from the regist
 Test-Case 'N17' 'invalid measure scenario argument' 'Q-16' 'FAIL' 1 { param($c) } @('-Mode', 'measure', '-Only', 'Q-16', '-Scenarios', 'NOT-A-SCENARIO')
 # N18: nothing executed (unknown check id) must not be a pass: exit 2.
 $copy = New-Copy 'N18'
-try { $r = Invoke-Quality $copy @('-Only', 'Q-99'); $ok = ($r.Code -eq 2) -and ($r.Out -match 'NO CHECK WAS EXECUTED'); $rows.Add([pscustomobject]@{ id = 'N18'; defect = 'zero checks executed'; check = 'summary'; expected = 'exit 2 + warning'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) }); Write-Host ('[N18] {0,-4} zero checks executed -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code) } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
+try { $r = Invoke-Quality $copy @('-Only', 'Q-99'); $ok = ($r.Code -eq 2) -and ($r.Out -match 'NO CHECK WAS EXECUTED'); Add-MfGateRow ([pscustomobject]@{ id = 'N18'; defect = 'zero checks executed'; check = 'summary'; expected = 'exit 2 + warning'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) }); Write-Host ('[N18] {0,-4} zero checks executed -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code) } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
 # N19/N20: orchestrator that exits 0 without producing a real result, or with an empty result, is a FAIL.
 Test-Case 'N19' 'orchestrator exits 0 but writes no result file' 'Q-16' 'FAIL' 1 { param($c) Set-Content -LiteralPath (Join-Path $c 'scripts/run-p010-measurements.ps1') -Value 'param([string]$ResultsFile, [string]$Scenarios) exit 0' -Encoding utf8 } @('-Mode', 'measure', '-Only', 'Q-16')
 Test-Case 'N20' 'orchestrator exits 0 with a result file that has zero executed scenarios' 'Q-16' 'FAIL' 1 { param($c) Set-Content -LiteralPath (Join-Path $c 'scripts/run-p010-measurements.ps1') -Value 'param([string]$ResultsFile, [string]$Scenarios) New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot ''../perf-results/p010'') | Out-Null; ''{"results":[]}'' | Set-Content (Join-Path $PSScriptRoot "../perf-results/p010/$ResultsFile"); exit 0' -Encoding utf8 } @('-Mode', 'measure', '-Only', 'Q-16')
@@ -147,7 +168,7 @@ Test-Case 'N20' 'orchestrator exits 0 with a result file that has zero executed 
 $harness = Join-Path $Root 'target/release/mf-harness.exe'
 function Test-Cmd([string]$id, [string]$desc, [scriptblock]$body, [scriptblock]$check) {
     try { $o = & $body 2>&1 | Out-String; $c = $LASTEXITCODE; $ok = & $check $c $o } catch { $o = "EXCEPTION $($_.Exception.Message)"; $c = -1; $ok = $false }
-    $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'mf-harness'; expected = 'see case'; observed = "exit $c"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Add-MfGateRow ([pscustomobject]@{ id = $id; defect = $desc; check = 'mf-harness'; expected = 'see case'; observed = "exit $c"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[{0}] {1,-4} {2} -> exit {3}' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $c)
     if (-not $ok) { Write-Host ($o -split "`r?`n" | Select-Object -Last 8 | Out-String) }
 }
@@ -166,8 +187,8 @@ if (Test-Path -LiteralPath $harness) {
         Test-Cmd 'N25' 'bad data format: header only -> no verdict, no crash' { & $harness analyze --in $hdrOnly --warmup-s 10 } { param($c, $o) ($o -notmatch '"verdict": "STABLE"') -and ($o -notmatch 'panicked') }
         Set-Content -LiteralPath (Join-Path $tmp 'garbage.csv') -Value "not,a,csv`n1,2,3" -Encoding utf8
         Test-Cmd 'N26' 'bad data format: foreign file -> clean error, no crash' { & $harness analyze --in (Join-Path $tmp 'garbage.csv') } { param($c, $o) ($c -ne 0 -or $o -match 'INCOMPLETE|INSUFFICIENT') -and ($o -notmatch 'panicked') }
-    } else { $rows.Add([pscustomobject]@{ id = 'N24'; defect = 'corrupted data cases'; check = 'mf-harness'; expected = 'run'; observed = 'NOT RUN: no sample file in perf-results'; result = 'NOT RUN' }); Write-Host '[N24] NOT RUN no sample file available' }
-} else { $rows.Add([pscustomobject]@{ id = 'N21'; defect = 'harness-level cases'; check = 'mf-harness'; expected = 'run'; observed = 'NOT RUN: release binary missing'; result = 'NOT RUN' }); Write-Host '[N21] NOT RUN release binary missing' }
+    } else { Add-MfGateRow ([pscustomobject]@{ id = 'N24'; defect = 'corrupted data cases'; check = 'mf-harness'; expected = 'run'; observed = 'NOT RUN: no sample file in perf-results'; result = 'NOT RUN' }); Write-Host '[N24] NOT RUN no sample file available' }
+} else { Add-MfGateRow ([pscustomobject]@{ id = 'N21'; defect = 'harness-level cases'; check = 'mf-harness'; expected = 'run'; observed = 'NOT RUN: release binary missing'; result = 'NOT RUN' }); Write-Host '[N21] NOT RUN release binary missing' }
 
 # ---------- documentation gate behaviour AFTER Rust code exists (task 4.4) ----------
 $cd = Join-Path $Root 'scripts/check-docs.ps1'
@@ -176,7 +197,7 @@ function Test-Docs([string]$id, [string]$desc, [string]$root, [string[]]$dargs, 
     $out = & pwsh -NoProfile -File $cd -Root $root @dargs 2>&1 | Out-String
     $code = $LASTEXITCODE
     $ok = ($code -eq $expectExit) -and ($out -match [regex]::Escape($expectLine))
-    $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'check-docs'; expected = "exit $expectExit & '$expectLine'"; observed = "exit $code"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Add-MfGateRow ([pscustomobject]@{ id = $id; defect = $desc; check = 'check-docs'; expected = "exit $expectExit & '$expectLine'"; observed = "exit $code"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $code, $expectExit)
     if (-not $ok) { Write-Host ($out -split "`r?`n" | Select-Object -Last 14 | Out-String) }
 }
@@ -225,18 +246,32 @@ $fwdD1 = Get-MfForwardedDelta $script:MfInvocations 'D1'
 $brokenLog = @([pscustomobject]@{ tag = 'P0'; tool = 'quality'; args = @('-Mode', 'quick') }, [pscustomobject]@{ tag = 'D1'; tool = 'check-docs'; args = @('-Mode', 'Current', '-CommitDelta', '0') })
 $canFail = ((Get-MfForwardedDelta $brokenLog 'P0') -like '*without -CommitDelta') -and ((Get-MfForwardedDelta $brokenLog 'D1') -eq '0')
 $okD11 = ("$fwdP0" -eq "$CommitDelta") -and ("$fwdD1" -eq "$CommitDelta") -and $canFail
-$rows.Add([pscustomobject]@{ id = 'D11'; defect = 'positive controls P0 and D1 are started with -CommitDelta = the run parameter (behaviour)'; check = 'test-gates'; expected = "P0 and D1 started with -CommitDelta $CommitDelta; the rule rejects a control started without it"; observed = "P0: $fwdP0; D1: $fwdD1; rule can fail: $canFail"; result = $(if ($okD11) { 'PASS' } else { 'FAIL' }) })
+Add-MfGateRow ([pscustomobject]@{ id = 'D11'; defect = 'positive controls P0 and D1 are started with -CommitDelta = the run parameter (behaviour)'; check = 'test-gates'; expected = "P0 and D1 started with -CommitDelta $CommitDelta; the rule rejects a control started without it"; observed = "P0: $fwdP0; D1: $fwdD1; rule can fail: $canFail"; result = $(if ($okD11) { 'PASS' } else { 'FAIL' }) })
 Write-Host ('[D11] {0,-4} positive controls P0 and D1 were started with -CommitDelta {1} (observed P0={2}, D1={3}; the rule rejects a control without it: {4})' -f $(if ($okD11) { 'PASS' } else { 'FAIL' }), $CommitDelta, $fwdP0, $fwdD1, $canFail)
 # ---------- Q-16 / measurement orchestrator (Task 004, P010R-08 closure) ----------
 . (Join-Path $Root 'scripts/measure-lib.ps1')
-function Test-Fn([string]$id, [string]$desc, [scriptblock]$body) {
+function Test-Fn([string]$id, [string]$desc, [scriptblock]$body, [string]$check = 'measure-lib') {
     try { $ok = [bool](& $body) } catch { $ok = $false }
-    $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-lib'; expected = 'see case'; observed = $(if ($ok) { 'as expected' } else { 'unexpected' }); result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Add-MfGateRow ([pscustomobject]@{ id = $id; defect = $desc; check = $check; expected = 'see case'; observed = $(if ($ok) { 'as expected' } else { 'unexpected' }); result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[{0}] {1,-4} {2}' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc)
 }
 $cargoOut = "running 3 tests`ntest win::tests::alpha ... ok`ntest analysis::tests::beta ... ok`ntest gamma_test ... ok`n`ntest result: ok. 3 passed; 0 failed; 0 ignored`n`nrunning 1 test`ntest delta ... ok`ntest result: ok. 1 passed; 0 failed`n"
 Test-Fn 'N27' 'test-name matcher: names with module prefixes and without are found; counts are summed' { ((Get-MissingNamedTests $cargoOut @('alpha', 'beta', 'gamma_test', 'delta')).Count -eq 0) -and ((Get-PassedTestCount $cargoOut) -eq 4) }
 Test-Fn 'N28' 'test-name matcher: a test that never ran is reported missing' { (Get-MissingNamedTests $cargoOut @('alpha', 'never_ran')) -contains 'never_ran' }
+# L-241 (Task 031): the timing module is informational, but its estimate must come only from COMPLETE runs, its file must stay bounded and its reserve
+# verdict must be able to say OVER / TIGHT / UNKNOWN (fixtures in the gate scratch directory; nothing touches the real history file).
+$gtDir = Join-Path $work '_gt'; New-Item -ItemType Directory -Force -Path $gtDir | Out-Null
+$gtCases = @([pscustomobject]@{ id = 'P0'; seconds = 400.0; result = 'PASS' }, [pscustomobject]@{ id = 'N3'; seconds = 200.0; result = 'PASS' }, [pscustomobject]@{ id = 'N1'; seconds = 5.0; result = 'FAIL' })
+$gtH = Join-Path $gtDir 'h1.jsonl'
+Test-Fn 'GT-1' 'gate timing: no history -> no estimate, reserve UNKNOWN (never a made-up number)' { ($null -eq (Get-MfGateEstimate (Read-MfGateTimingHistory (Join-Path $gtDir 'missing.jsonl')))) -and ((Get-MfGateReserve $null 1800).verdict -eq 'UNKNOWN') } 'gate-timing'
+Test-Fn 'GT-2' 'gate timing: a complete run is recorded and becomes the estimate with its most expensive cases first' { Add-MfGateTimingRecord $gtH $gtCases 605 1 1800; $e = Get-MfGateEstimate (Read-MfGateTimingHistory $gtH); ($e.total_seconds -eq 605) -and ($e.cases -eq 3) -and ($e.top[0].id -eq 'P0') -and ($e.top[1].id -eq 'N3') } 'gate-timing'
+Test-Fn 'GT-3' 'gate timing: incomplete or damaged lines are never used for the estimate (the last COMPLETE run wins)' { Add-Content -LiteralPath $gtH -Value '{"complete":false,"total_seconds":99,"cases":3}'; Add-Content -LiteralPath $gtH -Value '{broken'; (Get-MfGateEstimate (Read-MfGateTimingHistory $gtH)).total_seconds -eq 605 } 'gate-timing'
+Test-Fn 'GT-4' 'gate timing: reserve verdicts OK / TIGHT / OVER and UNKNOWN without a limit' { $e = [pscustomobject]@{ total_seconds = 1000 }; ((Get-MfGateReserve $e 1800).verdict -eq 'OK') -and ((Get-MfGateReserve $e 1100).verdict -eq 'TIGHT') -and ((Get-MfGateReserve $e 900).verdict -eq 'OVER') -and ((Get-MfGateReserve $e 900).reserve_seconds -eq -100) -and ((Get-MfGateReserve $e 0).verdict -eq 'UNKNOWN') } 'gate-timing'
+Test-Fn 'GT-5' 'gate timing: the history file stays bounded at 50 records (newest kept)' { $hb = Join-Path $gtDir 'h2.jsonl'; foreach ($i in 1..55) { Add-MfGateTimingRecord $hb $gtCases $i 0 0 }; $l = @(Get-Content -LiteralPath $hb | Where-Object { $_.Trim() }); ($l.Count -eq 50) -and ((Get-MfGateEstimate (Read-MfGateTimingHistory $hb)).total_seconds -eq 55) } 'gate-timing'
+Test-Fn 'GT-6' 'gate timing: a bootstrap record (no per-case times) gives an estimate labelled with its source and no invented per-case list' { $hc = Join-Path $gtDir 'h3.jsonl'; Set-Content -LiteralPath $hc -Value '{"finished":"x","complete":true,"bootstrap":true,"source":"ledger L","total_seconds":1178,"cases":116,"per_case":null}'; $e = Get-MfGateEstimate (Read-MfGateTimingHistory $hc); $b = (Format-MfGateBanner $e (Get-MfGateReserve $e 1800) 1800) -join ' '; $e.bootstrap -and ($e.top.Count -eq 0) -and ($b -match 'bootstrap record: ledger L') -and ($b -match 'reserve ~622 s') -and ($b -match 'not a guarantee') } 'gate-timing'
+Test-Fn 'GT-7' 'gate timing: every recorded row of THIS run carries its own seconds (no row without a time)' { @($rows | Where-Object { $null -eq $_.seconds }).Count -eq 0 -and $rows.Count -gt 0 } 'gate-timing'
+Test-Fn 'GT-8' 'gate timing: the timing hook does not alter the verdict fields of a row (id/expected/observed/result kept)' { $before = $rows.Count; $probe = [pscustomobject]@{ id = 'probe'; expected = 'e'; observed = 'o'; result = 'FAIL' }; Add-MfGateRow $probe; $last = $rows[$rows.Count - 1]; $rows.RemoveAt($rows.Count - 1); ($rows.Count -eq $before) -and ($last.result -eq 'FAIL') -and ($last.expected -eq 'e') -and ($last.observed -eq 'o') -and ($null -ne $last.seconds) } 'gate-timing'
+Test-Fn 'GT-9' 'gate timing: a history line with a field of the wrong type is skipped without an error (the run cannot be stopped by its history)' { $hd = Join-Path $gtDir 'h4.jsonl'; Set-Content -LiteralPath $hd -Value @('{"complete":true,"total_seconds":"abc","cases":3}', '{"complete":true,"total_seconds":321,"cases":{"x":1}}', '{"finished":"y","complete":true,"total_seconds":77,"cases":3,"per_case":null}'); $e = Get-MfGateEstimate (Read-MfGateTimingHistory $hd); ($null -ne $e) -and ($e.total_seconds -eq 77) } 'gate-timing'
 # Q-22 (Task 024, L-169): the verdict rule of the controlled timing step. The rule must be able to FAIL (quiet machine, limit missed), to be INCONCLUSIVE
 # (busy machine, limit missed) and must never turn "no test ran" into a pass; a pass on a loaded machine stays a pass (it only means the limit was met anyway).
 . (Join-Path $PSScriptRoot 'timing-gate.ps1')
@@ -340,7 +375,7 @@ function Test-Manifest([string]$id, [string]$desc, [int]$expectExit, [scriptbloc
         elseif ($c.Code -ne 0) { $r = @{ Code = -9; Out = "precondition failed: Create returned $($c.Code): $($c.Out)" } }   # a vacuous pass is not a pass
         else { & $mutate $dir; $r = Invoke-Manifest 'Verify' $dir }
         $ok = $r.Code -eq $expectExit
-        $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-manifest'; expected = "exit $expectExit"; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+        Add-MfGateRow ([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-manifest'; expected = "exit $expectExit"; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
         Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $r.Code, $expectExit)
         if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 8 | Out-String) }
     } finally { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -398,7 +433,7 @@ function Test-ManifestHead([string]$id, [string]$desc, [int]$expectExit, [string
             $r = @{ Code = $LASTEXITCODE; Out = $o }
         }
         $ok = $r.Code -eq $expectExit
-        $rows.Add([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-manifest'; expected = "exit $expectExit"; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+        Add-MfGateRow ([pscustomobject]@{ id = $id; defect = $desc; check = 'measure-manifest'; expected = "exit $expectExit"; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
         Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $desc, $r.Code, $expectExit)
         if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 8 | Out-String) }
     } finally { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -415,7 +450,7 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
 function Test-Script([string]$id, [string]$what, [string]$checkLabel, [int]$expectExit, [scriptblock]$body) {
     try { $o = & $body 2>&1 | Out-String; $c = $LASTEXITCODE } catch { $o = "EXCEPTION $($_.Exception.Message)"; $c = -1 }
     $ok = ($c -eq $expectExit)
-    $rows.Add([pscustomobject]@{ id = $id; defect = $what; check = $checkLabel; expected = "exit $expectExit"; observed = "exit $c"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    Add-MfGateRow ([pscustomobject]@{ id = $id; defect = $what; check = $checkLabel; expected = "exit $expectExit"; observed = "exit $c"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
     Write-Host ('[{0}] {1,-4} {2} -> exit {3} (expected {4})' -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $what, $c, $expectExit)
     if (-not $ok) { Write-Host ($o -split "`r?`n" | Select-Object -Last 8 | Out-String) }
 }
@@ -443,7 +478,7 @@ if ($extOk) {
     Test-Script 'N58' 'ext manifest: adapter LUID/identity changed (reboot or other GPU) -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fAdapter }
     Test-Script 'N59' 'ext manifest: vendor library hash changed -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fLib }
     Test-Script 'N60' 'ext manifest: loaded encoder module hash changed -> exit 1' 'manifest-ext' 1 { & pwsh -NoProfile -File $extScript -Action Verify -Path $fMod }
-} else { $rows.Add([pscustomobject]@{ id = 'N56'; defect = 'ext manifest positive/mutation cases'; check = 'manifest-ext'; expected = 'run'; observed = 'NOT RUN: release binaries missing'; result = 'NOT RUN' }); Write-Host '[N56] NOT RUN release binaries missing' }
+} else { Add-MfGateRow ([pscustomobject]@{ id = 'N56'; defect = 'ext manifest positive/mutation cases'; check = 'manifest-ext'; expected = 'run'; observed = 'NOT RUN: release binaries missing'; result = 'NOT RUN' }); Write-Host '[N56] NOT RUN release binaries missing' }
 function New-PsFixture([string]$name, [string]$text) { $f = Join-Path $tx $name; Set-Content -LiteralPath $f -Value $text -Encoding utf8; $f }
 $fClean = New-PsFixture 'clean.ps1' "function Get-MfOne([string]`$Alpha) { `$Alpha }`nGet-MfOne -Alpha 1`n"
 $fCase = New-PsFixture 'case.ps1' "`$p = 1`n`$P = 2`n"
@@ -476,7 +511,12 @@ Test-Case 'N82' 'the SQLite dependency (rusqlite) missing from the register' 'Q-
 # ---------- report ----------
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutJson) | Out-Null
-[pscustomobject]@{ generated = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); cases = $rows } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $OutJson -Encoding utf8
+$gateTotal = [math]::Round($gateRunClock.Elapsed.TotalSeconds, 1)
+$gateTop = Get-MfGateTopCases $rows.ToArray() 10
+[pscustomobject]@{ generated = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); cases = $rows
+    timing = [pscustomobject]@{ total_seconds = $gateTotal; limit_seconds = $gateLimitSeconds; estimate_seconds = $(if ($gateEstimate) { $gateEstimate.total_seconds } else { $null }); top = @($gateTop | ForEach-Object { [pscustomobject]@{ id = $_.id; seconds = $_.seconds } }) } } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $OutJson -Encoding utf8
+try { Add-MfGateTimingRecord $gateTimingHistory $rows.ToArray() $gateTotal $CommitDelta $gateLimitSeconds } catch { Write-Host "GATE-TIMING: history not written ($($_.Exception.Message)); informational only, the result is unchanged" }
+Write-Host ("GATE-TIMING: run took {0} s ({1} cases); most expensive: {2}" -f $gateTotal, $rows.Count, (($gateTop | ForEach-Object { '{0} {1} s' -f $_.id, $_.seconds }) -join ', '))
 $bad = @($rows | Where-Object result -ne 'PASS').Count
 Write-Host ("NEGATIVE TESTS: {0} cases, {1} not as expected. Details: {2}" -f $rows.Count, $bad, $OutJson)
 if ($bad -gt 0) { exit 1 }

@@ -4,6 +4,14 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-11 — Task 031: jakość audio na nieciągłościach, model zaufania do źródeł i usprawnienia procesu (commit 29)
+- **Final Acceptance (D-228…D-231):** warunkowa akceptacja koordynatora; D-225 rozliczone ograniczonym odstępstwem D-229 (45 dB wyłącznie dla artefaktów własnego sygnału przy lukach AAC 128k, nie dowód izolacji; próg izolacji 60 dB); eksperyment akceptacyjny na syntetycznych PCM/FLAC/AAC (poza Git); ADR 0063 — kierunek przyjęty, decyzje proponowane; L-234, L-241, L-242 otwarte; `aud-g5` ważne; `test-publication` uruchomiony na podstawie rzeczywistych zależności.
+- **L-240 (`recording-core`):** wygładzanie zdarzeń umieszczenia (`Placer::with_smoothing`, domyślnie 10 ms): rampy przy lukach, przenikanie przy nakładaniu w ten sam strumień, wyciszenie przy utracie (nic po utracie, odroczone `source_lost` po umieszczeniu pakietów sprzed utraty); ograniczony dziennik zdarzeń; liczniki i rozliczenie bez zmian; 13 testów, mutacje S1–S10; `SyntheticConfig::audio_placement_smoothing`; pracownik audio: `--no-placement-smoothing` wyłącznie dla kontroli.
+- **`audio-capture-win`:** test `placement_spectrum.rs` (kryterium −60 dB na poziomie próbek, przeglądy diagnostyczne `#[ignore]`); sterownik: scenariusze `sim-place-smooth`, `sim-place-hard`, `sim-place-smooth-kind`, `sim-place-hard-kind`, bench zdarzeń; `analysis::WIN` publiczne.
+- **L-241:** `scripts/gate-timing.ps1`, czas przypadków, szacunek, najdroższe przypadki i rezerwa w `test-gates.ps1` (GT-1…GT-9, 125 przypadków), eksport limitu `MF_GUARD_TIMEOUT_S` w `resource-guard.ps1` (G9).
+- **Pomiar:** `scripts/measure-task031-audio.ps1`, generacja `aud-g5`: 56 PASS / 1 FAIL (zachowany; L-242).
+- **Dokumentacja:** raport `docs/phases/AUDIO_QUALITY_SOURCE_TRUST.md`, procedury `docs/procedures/` (DIAGNOSE, RETRO; MIT), ADR 0063 (proponowany), plan `docs/research/DOCS_SLIMMING_PLAN.md`, D-219…D-227, KNOWN_ISSUES L-234/L-240/L-241 zaktualizowane, L-242, QUALITY_GATES §15, TESTING, PERFORMANCE, EXTERNAL_INSPIRATIONS §9, AGENTS.md §6a, CLAUDE.md.
+
 ### 2026-12-10 — Task 030: Phase 06-D — zegar audio, synchronizacja i odporność źródeł (commit 28)
 - **Final Acceptance (D-215…D-218):** akceptacja koordynatora z udokumentowanymi ograniczeniami; ADR 0062 przyjęty w ograniczonym zakresie; L-240 odroczone do Task 031 (jawne odstępstwo dla kontroli bez korekcji); kontrola bezpieczeństwa L-238 bez zmian kodu; dodatkowy budżet akceptacji i jeden pełny `test-gates` z limitem 1800 s.
 - **L-238 (`audio-capture-win`):** trwała utrata po pierwszej nieudanej kontroli tożsamości; ograniczone i przerywane oczekiwanie na aktywację z porzuceniem obiektów i zliczaniem spóźnionych zakończeń; pamięć drzewa źródła z czasem utworzenia (sieroty), ograniczenia fail-closed; błąd końcowego opróżnienia = utrata.

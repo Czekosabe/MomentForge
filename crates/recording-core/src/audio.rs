@@ -40,6 +40,19 @@
 //! [`CORRECTION_RELEASE_PPM`] it disengages and packets pass bit-exact again. It corrects RATE only: a constant offset of the start is placed exactly by
 //! the first packet (lead silence) and never resampled away. Every frame it adds or removes is counted, so the identity becomes
 //! `delivered_frames + correction_added_frames - correction_removed_frames = placed_frames + warmup_frames + overlap_dropped_frames + after_end_frames`.
+//!
+//! **Placement smoothing (Task 031, L-240, [`Placer::with_smoothing`]):** a placement event cuts the waveform, and a cut is broadband (splatter into the
+//! bands of other signals). With smoothing (default [`DEFAULT_SMOOTHING_FRAMES`] = 10 ms, raised-cosine ramps, at most [`MAX_SMOOTHING_FRAMES`]):
+//! * gap: the placed frames before the inserted silence fade OUT and the first frames after it fade IN - the silence itself stays exact zeros;
+//! * overlap: the last placed frames crossfade into the SAME stream `drop` frames later (the frames the overlap drops, then the packet's own), so the
+//!   join is continuous; nothing but this track's own, already accepted frames is ever mixed;
+//! * a lost or rejected source (`source_lost`): the frames already placed fade out; nothing pending after the loss is ever placed.
+//!
+//! It changes only frames that are still HELD (not yet written: the track worker holds [`HOLD`] of every track), so it adds no latency; a ramp
+//! that would reach written frames is shortened and counted (`smoothing_short`). It never changes a count, a position or the length of a track (the
+//! accounting identities are untouched), never amplifies (each gain <= 1, a crossfade's gains sum to 1) and leaves a track without events
+//! bit-exact. Not smoothed: lead silence, packets the source flags as silent, the natural end of a source, the warm-up cut and the end of the video.
+//! Every event is logged (bounded: [`MAX_PLACEMENT_EVENTS`], the rest counted in `placement_events_dropped`).
 
 use crate::RecError;
 use std::collections::VecDeque;
@@ -215,6 +228,16 @@ pub struct TrackCounters {
     /// Transitions back to pass-through: the first packet after a release is resampled once so the output lands exactly on the input grid (no skipped
     /// frame, no jump of phase); its frames are counted in `correction_added_frames` / `correction_removed_frames`.
     pub correction_release_packets: u64,
+    /// Placement smoothing (Task 031, L-240; see [`Placer::with_smoothing`]): ramps that faded placed audio out before an inserted gap or a lost
+    /// source, ramps that faded audio in after a gap, crossfades at a dropped overlap, frames whose samples a ramp changed, and ramps shorter than
+    /// configured (not enough held or new audio). Smoothing never adds, drops or moves a frame: the identities above are unchanged.
+    pub smoothing_fade_outs: u64,
+    pub smoothing_fade_ins: u64,
+    pub smoothing_crossfades: u64,
+    pub smoothing_frames: u64,
+    pub smoothing_short: u64,
+    /// Placement events that did not fit into the bounded event log ([`MAX_PLACEMENT_EVENTS`]).
+    pub placement_events_dropped: u64,
 }
 
 impl TrackCounters {
@@ -542,6 +565,47 @@ struct Corrector {
 /// over; a single outlier (a late scheduling of the capture) is left out of the fit and counted (`correction_outliers`).
 pub const CORRECTION_OFF_LINE_RESET: u32 = 3;
 
+/// Default length of the placement smoothing ramps (Task 031, L-240): 10 ms. Chosen from the measured splatter (`tests/placement_spectrum.rs` of
+/// `audio-capture-win`, worst case over gaps and overlaps of 97..2400 frames, roles A and B, 8 phases): 5 ms left -60.8 dB in the nearest foreign
+/// band (no margin to the 60 dB crosstalk threshold), 8 ms -69.8 dB, 10 ms -71.5 dB; see docs/phases/AUDIO_QUALITY_SOURCE_TRUST.md.
+pub const DEFAULT_SMOOTHING_FRAMES: u64 = 480;
+/// The longest ramp a caller may configure (20 ms): smoothing works on what the track holds anyway ([`HOLD`]), it never holds more.
+pub const MAX_SMOOTHING_FRAMES: u64 = 960;
+/// Bound of the placement event log of one track (the counters keep counting beyond it).
+pub const MAX_PLACEMENT_EVENTS: usize = 256;
+
+/// What happened at a placement event of a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementEventKind {
+    /// Silence was inserted (frames missing).
+    Gap,
+    /// Frames of a packet that overlapped the placed audio were dropped.
+    Overlap,
+    /// The source was lost (identity, capture failure, refused packet): nothing more of it is placed.
+    Loss,
+}
+
+/// One placement event of a track (bounded log, [`MAX_PLACEMENT_EVENTS`]): where on the timeline it happened (frames from the origin), how many frames
+/// it inserted or dropped (0 for a loss) and how many placed frames its smoothing changed (0 without smoothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementEvent {
+    pub kind: PlacementEventKind,
+    pub at_frame: u64,
+    pub frames: u64,
+    pub smoothed_frames: u64,
+}
+
+/// Gain of frame `i` of a rising raised-cosine ramp of `c` frames: strictly between 0 and 1, symmetric, so a fade-out (the same ramp read backwards)
+/// followed by a fade-in sums to a smooth notch and a crossfade `a * (1 - g) + b * g` never leaves the range of its two inputs.
+fn ramp_gain(i: u64, c: u64) -> f64 {
+    0.5 * (1.0 - (std::f64::consts::PI * (i + 1) as f64 / (c + 1) as f64).cos())
+}
+
+fn scaled(v: i16, g: f64) -> i16 {
+    // |v * g| <= |v| for 0 <= g <= 1: no clipping is possible
+    (f64::from(v) * g).round() as i16
+}
+
 /// A piece of a track that is ready to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
@@ -582,6 +646,10 @@ pub struct Placer {
     pub drift: DriftFit,
     finished: bool,
     correction: Option<Corrector>,
+    /// Length of the smoothing ramps in frames (0 = off: placement exactly as in Task 029/030).
+    smoothing: u64,
+    events: Vec<PlacementEvent>,
+    lost: bool,
 }
 
 impl Placer {
@@ -597,7 +665,142 @@ impl Placer {
             drift: DriftFit::default(),
             finished: false,
             correction: None,
+            smoothing: 0,
+            events: Vec::new(),
+            lost: false,
         }
+    }
+
+    /// Smooths the edges of placement events (Task 031, L-240) with raised-cosine ramps of `frames` frames (at most [`MAX_SMOOTHING_FRAMES`]; 0 = off):
+    /// * inserted gap: the placed audio before it fades out, the audio after it fades in (the gap itself stays silence of the same length);
+    /// * dropped overlap: the last placed frames are crossfaded with the time-aligned frames of the SAME packet that the overlap drops (both are frames
+    ///   of this track's own source that reached the placer; nothing of another track is ever used), then the packet continues as before;
+    /// * lost source ([`Placer::source_lost`]): the placed audio fades out; nothing is placed after the loss (no pending, unconfirmed frame is used).
+    ///
+    /// Only frames the track still holds (not yet written) are changed, so a ramp may be shorter than configured (counted). Frame counts, positions
+    /// and the accounting identities are unchanged; a track without placement events is written bit-exact. Lead silence (a source that starts after
+    /// the origin), silence flagged by the source itself, the natural end of a source and the end of the video are not smoothed.
+    #[must_use]
+    pub fn with_smoothing(mut self, frames: u64) -> Placer {
+        self.smoothing = frames.min(MAX_SMOOTHING_FRAMES);
+        self
+    }
+
+    /// The placement events of the track so far (bounded; `counters.placement_events_dropped` counts the rest).
+    #[must_use]
+    pub fn events(&self) -> &[PlacementEvent] {
+        &self.events
+    }
+
+    fn log_event(&mut self, kind: PlacementEventKind, at_frame: u64, frames: u64, smoothed: u64) {
+        if self.events.len() < MAX_PLACEMENT_EVENTS {
+            self.events.push(PlacementEvent {
+                kind,
+                at_frame,
+                frames,
+                smoothed_frames: smoothed,
+            });
+        } else {
+            self.counters.placement_events_dropped += 1;
+        }
+    }
+
+    /// Frames of placed audio data at the end of the held (unwritten) part of the track, up to `max` (stops at any silence).
+    fn held_tail_data(&self, max: u64) -> u64 {
+        let mut n = 0;
+        for (kind, seg) in self.held.iter().rev() {
+            match (kind, seg) {
+                (SegKind::Data, Segment::Data(v)) => {
+                    n += (v.len() / CHANNELS as usize) as u64;
+                    if n >= max {
+                        return max;
+                    }
+                }
+                _ => break,
+            }
+        }
+        n.min(max)
+    }
+
+    /// Applies `f(index in the window, frame)` to the last `c` held data frames (index 0 = the first of them); `c <= held_tail_data(c)`.
+    fn map_tail(&mut self, c: u64, mut f: impl FnMut(u64, &mut [i16])) {
+        let ch = CHANNELS as usize;
+        let mut left = c;
+        for (kind, seg) in self.held.iter_mut().rev() {
+            if left == 0 {
+                break;
+            }
+            let (SegKind::Data, Segment::Data(v)) = (*kind, seg) else {
+                break;
+            };
+            let frames = (v.len() / ch) as u64;
+            let take = left.min(frames);
+            for j in 0..take {
+                let fi = usize::try_from(frames - 1 - j).unwrap_or(0);
+                f(left - 1 - j, &mut v[fi * ch..fi * ch + ch]);
+            }
+            left -= take;
+        }
+    }
+
+    /// Fades the end of the placed audio out (before a gap or at a loss); returns the frames changed.
+    fn fade_out_tail(&mut self) -> u64 {
+        let c = self.held_tail_data(self.smoothing);
+        if c == 0 {
+            return 0;
+        }
+        self.map_tail(c, |i, fr| {
+            let g = ramp_gain(c - 1 - i, c);
+            for s in fr {
+                *s = scaled(*s, g);
+            }
+        });
+        self.counters.smoothing_fade_outs += 1;
+        self.counters.smoothing_frames += c;
+        if c < self.smoothing {
+            self.counters.smoothing_short += 1;
+        }
+        c
+    }
+
+    /// Fades the first frames of `v` (interleaved, about to be placed after a gap or after placed silence) in; returns the frames changed.
+    fn fade_in_head(&mut self, v: &mut [i16]) -> u64 {
+        let ch = CHANNELS as usize;
+        let c = ((v.len() / ch) as u64).min(self.smoothing);
+        if c == 0 {
+            return 0;
+        }
+        for (i, fr) in v
+            .chunks_exact_mut(ch)
+            .take(usize::try_from(c).unwrap_or(0))
+            .enumerate()
+        {
+            let g = ramp_gain(i as u64, c);
+            for s in fr {
+                *s = scaled(*s, g);
+            }
+        }
+        self.counters.smoothing_fade_ins += 1;
+        self.counters.smoothing_frames += c;
+        if c < self.smoothing {
+            self.counters.smoothing_short += 1;
+        }
+        c
+    }
+
+    /// The source of the track is lost (Task 031, L-240): with smoothing, the placed audio fades out (only frames that were already placed - never a
+    /// pending frame of the source); the loss is logged. The caller places nothing of the source afterwards.
+    pub fn source_lost(&mut self) {
+        if self.finished || self.lost {
+            return;
+        }
+        self.lost = true;
+        let smoothed = if self.smoothing > 0 {
+            self.fade_out_tail()
+        } else {
+            0
+        };
+        self.log_event(PlacementEventKind::Loss, self.end, 0, smoothed);
     }
 
     /// A placer that also corrects the drift of its source's clock (see the module documentation).
@@ -838,6 +1041,10 @@ impl Placer {
             return;
         }
         let mut skip = 0u64;
+        // placement event of this packet (Task 031: logged, and smoothed when smoothing is on): (kind, at, frames inserted/dropped, frames smoothed)
+        let mut event: Option<(PlacementEventKind, u64, u64, u64)> = None;
+        let mut fade_in = false;
+        let has_data = !p.silent && p.samples.len() >= (n * u64::from(CHANNELS)) as usize;
         match expected {
             None => self.counters.untimed_packets += 1,
             Some(e) => {
@@ -862,15 +1069,30 @@ impl Placer {
                     } else {
                         SegKind::Gap
                     };
+                    let mut smoothed = 0;
                     if kind == SegKind::Gap {
                         self.counters.gap_events += 1;
+                        if self.smoothing > 0 {
+                            smoothed = self.fade_out_tail();
+                            fade_in = true;
+                        }
                     }
                     self.push(kind, Segment::Silence(e - end));
+                    if kind == SegKind::Gap {
+                        event = Some((PlacementEventKind::Gap, end, e - end, smoothed));
+                    }
                 } else if e + self.tolerance < end {
                     let drop = (end - e).min(n - skip);
+                    let mut smoothed = 0;
+                    if self.smoothing > 0 {
+                        let (s, fi) = self.smooth_overlap(&p, has_data, skip, drop);
+                        smoothed = s;
+                        fade_in = fi;
+                    }
                     skip += drop;
                     self.counters.overlap_dropped_frames += drop;
                     self.counters.overlap_events += 1;
+                    event = Some((PlacementEventKind::Overlap, end, drop, smoothed));
                 } else {
                     self.counters.max_absorbed_error_frames =
                         self.counters.max_absorbed_error_frames.max(e.abs_diff(end));
@@ -878,23 +1100,87 @@ impl Placer {
             }
         }
         let rest = n - skip;
-        if rest == 0 {
-            return;
-        }
-        if p.silent || p.samples.len() < (n * u64::from(CHANNELS)) as usize {
-            // a silent packet's data is never read; a packet without enough samples (never produced by the capture) is placed as silence too
-            self.push(SegKind::Data, Segment::Silence(rest));
-            if let Some((SegKind::Data, Segment::Silence(_))) = self.held.back() {
-                // keep silence-as-data distinct from gaps for the counters (already counted as placed)
+        if rest > 0 {
+            if !has_data {
+                // a silent packet's data is never read; a packet without enough samples (never produced by the capture) is placed as silence too
+                self.push(SegKind::Data, Segment::Silence(rest));
+            } else {
+                let from = (skip * u64::from(CHANNELS)) as usize;
+                let to = (n * u64::from(CHANNELS)) as usize;
+                let mut v = p.samples;
+                v.truncate(to);
+                v.drain(..from);
+                if fade_in {
+                    let c = self.fade_in_head(&mut v);
+                    if let Some(ev) = event.as_mut() {
+                        ev.3 += c;
+                    }
+                }
+                self.push(SegKind::Data, Segment::Data(v));
             }
-        } else {
-            let from = (skip * u64::from(CHANNELS)) as usize;
-            let to = (n * u64::from(CHANNELS)) as usize;
-            let mut v = p.samples;
-            v.truncate(to);
-            v.drain(..from);
-            self.push(SegKind::Data, Segment::Data(v));
         }
+        if let Some((kind, at, frames, smoothed)) = event {
+            self.log_event(kind, at, frames, smoothed);
+        }
+    }
+
+    /// Smoothing of a dropped overlap of `drop` frames (packet frames `skip..skip + drop` lie on already placed audio). The source stream is
+    /// continuous - the packet follows the placed audio - so dropping makes the waveform jump `drop` frames ahead. The last `c` placed frames are
+    /// crossfaded with the SAME stream `skip + drop` frames later: for the window frame `i` that is placed frame `i + skip + drop` of the window while it
+    /// exists, else packet frame `i + skip + drop - c` (a warm-up or dropped frame); the frame placed next (`skip + drop`) continues it seamlessly. All frames
+    /// come from this track's own source. Without placed audio before it the packet fades in; a silent packet after placed audio fades it out.
+    /// Returns (frames changed, whether the packet must fade in).
+    fn smooth_overlap(
+        &mut self,
+        p: &AudioPacket,
+        has_data: bool,
+        skip: u64,
+        drop: u64,
+    ) -> (u64, bool) {
+        let c = self.held_tail_data(self.smoothing);
+        if c == 0 {
+            return (0, has_data);
+        }
+        if !has_data {
+            return (self.fade_out_tail(), false);
+        }
+        let ch = CHANNELS as usize;
+        // the original window (bounded: c <= MAX_SMOOTHING_FRAMES)
+        let mut orig: Vec<i16> = vec![0; usize::try_from(c).unwrap_or(0) * ch];
+        self.map_tail(c, |i, fr| {
+            let at = usize::try_from(i).unwrap_or(0) * ch;
+            orig[at..at + ch].copy_from_slice(fr);
+        });
+        // the stream jumps from the last placed frame to packet frame `skip + drop` (the frames before `skip` are warm-up, the next `drop` are dropped)
+        let jump = skip + drop;
+        let later = |i: u64| -> &[i16] {
+            if i + jump < c {
+                let at = usize::try_from(i + jump).unwrap_or(0) * ch;
+                &orig[at..at + ch]
+            } else {
+                let at = usize::try_from(i + jump - c).unwrap_or(0) * ch;
+                &p.samples[at..at + ch]
+            }
+        };
+        let mixed: Vec<i16> = (0..c)
+            .flat_map(|i| {
+                let g = ramp_gain(i, c);
+                let (a, b) = (&orig[usize::try_from(i).unwrap_or(0) * ch..], later(i));
+                (0..ch).map(move |k| {
+                    (f64::from(a[k]) * (1.0 - g) + f64::from(b[k]) * g).round() as i16
+                })
+            })
+            .collect();
+        self.map_tail(c, |i, fr| {
+            let at = usize::try_from(i).unwrap_or(0) * ch;
+            fr.copy_from_slice(&mixed[at..at + ch]);
+        });
+        self.counters.smoothing_crossfades += 1;
+        self.counters.smoothing_frames += c;
+        if c < self.smoothing {
+            self.counters.smoothing_short += 1;
+        }
+        (c, false)
     }
 
     /// Hands out every placed frame before `limit` (frames from the origin), splitting a segment at the limit.
@@ -1001,6 +1287,8 @@ pub struct AudioTrackReport {
     pub fault: Option<String>,
     /// Packets refused because they disagreed with themselves (the source was not trusted afterwards; never placed).
     pub rejected_packets: u64,
+    /// Placement events of the track (Task 031; bounded, [`MAX_PLACEMENT_EVENTS`]): where gaps were inserted, overlaps dropped and the source lost.
+    pub placement_events: Vec<PlacementEvent>,
 }
 
 /// Interleaved s16 samples as little-endian bytes.
@@ -1084,6 +1372,7 @@ pub fn run_tracks<W: std::io::Write>(
     ctl: &TrackControl,
     tolerance_frames: u64,
     drift_correction: bool,
+    smoothing_frames: u64,
 ) -> Vec<AudioTrackReport> {
     use std::sync::atomic::Ordering;
     let n = feeds.len();
@@ -1094,10 +1383,14 @@ pub fn run_tracks<W: std::io::Write>(
             } else {
                 Placer::new(RATE, tolerance_frames)
             }
+            .with_smoothing(smoothing_frames)
         })
         .collect();
     let mut pre: Vec<VecDeque<AudioPacket>> = (0..n).map(|_| VecDeque::new()).collect();
     let mut pre_frames = vec![0u64; n];
+    // a source lost (or rejected) whose packets delivered BEFORE the loss are still waiting for the origin: those are placed first, then the placed audio
+    // fades out (`source_lost`) - nothing delivered after the loss is ever read
+    let mut loss_pending = vec![false; n];
     let mut live = vec![true; n];
     let mut failed = vec![false; n];
     let mut reports: Vec<AudioTrackReport> = feeds
@@ -1161,6 +1454,7 @@ pub fn run_tracks<W: std::io::Write>(
                             // placed, not even what it still has queued)
                             reports[i].rejected_packets += 1;
                             live[i] = false;
+                            loss_pending[i] = true;
                             feeds[i].stop();
                             reports[i].lost_reason = Some(e.0);
                             reports[i].lost_at_ms = since_origin_ms(Instant::now());
@@ -1185,6 +1479,7 @@ pub fn run_tracks<W: std::io::Write>(
                     }
                     AudioEvent::Lost(why) => {
                         live[i] = false;
+                        loss_pending[i] = true;
                         feeds[i].stop();
                         reports[i].lost_reason = Some(why);
                         reports[i].lost_at_ms = since_origin_ms(Instant::now());
@@ -1205,6 +1500,10 @@ pub fn run_tracks<W: std::io::Write>(
                     place(&mut placers[i], &mut reports[i], q, *o);
                 }
                 pre_frames[i] = 0;
+                if loss_pending[i] {
+                    loss_pending[i] = false;
+                    placers[i].source_lost();
+                }
                 let p = &mut placers[i];
                 // never more than MAX_HELD_FRAMES in memory, whatever the time stamps say
                 let lim = limit.max(p.end().saturating_sub(MAX_HELD_FRAMES));
@@ -1249,6 +1548,7 @@ pub fn run_tracks<W: std::io::Write>(
                                 if check_packet(&p).is_err() {
                                     reports[i].rejected_packets += 1;
                                     live[i] = false;
+                                    placers[i].source_lost();
                                 } else if let Some(o) = origin.get() {
                                     place(&mut placers[i], &mut reports[i], p, *o);
                                 } else {
@@ -1256,6 +1556,8 @@ pub fn run_tracks<W: std::io::Write>(
                                 }
                             }
                             AudioEvent::Lost(why) => {
+                                live[i] = false;
+                                placers[i].source_lost();
                                 reports[i].lost_reason.get_or_insert(why);
                             }
                             AudioEvent::Idle | AudioEvent::End => break,
@@ -1263,6 +1565,10 @@ pub fn run_tracks<W: std::io::Write>(
                     }
                     while let Some(q) = pre[i].pop_front() {
                         placers[i].count_warmup(&q);
+                    }
+                    if loss_pending[i] {
+                        loss_pending[i] = false;
+                        placers[i].source_lost();
                     }
                     let segs = placers[i].finish(if origin.get().is_some() { t } else { 0 });
                     if !failed[i]
@@ -1299,6 +1605,7 @@ pub fn run_tracks<W: std::io::Write>(
         r.drift_points = placers[i].drift.points();
         r.drift_ppm = placers[i].drift.ppm(RATE);
         r.timestamp_rms_us = placers[i].drift.residual_rms_us();
+        r.placement_events = placers[i].events().to_vec();
         if r.lost_reason.is_none() {
             r.lost_reason.clone_from(&r.feed.lost_reason);
         }
@@ -1651,6 +1958,7 @@ mod tests {
             &ctl,
             DEFAULT_TOLERANCE_FRAMES,
             true,
+            DEFAULT_SMOOTHING_FRAMES,
         );
         assert_eq!(reps.len(), 2);
         for r in &reps {
@@ -1688,6 +1996,7 @@ mod tests {
             &ctl,
             DEFAULT_TOLERANCE_FRAMES,
             true,
+            DEFAULT_SMOOTHING_FRAMES,
         );
         assert_eq!(reps[0].counters.warmup_frames, 480_000);
         assert_eq!(reps[0].counters.file_frames, 0);
@@ -1719,6 +2028,7 @@ mod tests {
             &ctl,
             DEFAULT_TOLERANCE_FRAMES,
             true,
+            DEFAULT_SMOOTHING_FRAMES,
         );
         assert!(
             reps[0]
@@ -2255,5 +2565,783 @@ mod tests {
         assert!(r.counters.accounted());
         assert_eq!(r.events_after_warm, 0, "{r:?}");
         assert!(r.counters.correction_added_frames > r.counters.correction_removed_frames);
+    }
+}
+
+/// Task 031 (L-240): placement smoothing. Every case compares a smoothed track with the same packets placed without smoothing: frame counts, positions and
+/// the accounting identities must be identical, samples may differ only inside the ramps of a placement event, and nothing outside the track's own
+/// placed (or overlap-dropped) frames may appear.
+#[cfg(test)]
+mod smoothing_tests {
+    use super::*;
+
+    const L: u64 = DEFAULT_SMOOTHING_FRAMES;
+
+    /// A stereo tone (left, right = `right_sign` * left) at source frame `s`.
+    fn tone(s: u64, hz: f64, amp: f64, right_sign: i16) -> [i16; 2] {
+        let v =
+            (amp * (2.0 * std::f64::consts::PI * hz * s as f64 / 48_000.0).sin()).round() as i16;
+        [v, v.saturating_mul(right_sign)]
+    }
+
+    /// A packet of the continuous source stream starting at source frame `s`.
+    fn stream_pkt(s: u64, n: u32, f: &dyn Fn(u64) -> [i16; 2]) -> AudioPacket {
+        let samples = (0..u64::from(n)).flat_map(|k| f(s + k)).collect();
+        AudioPacket {
+            frames: n,
+            samples,
+            device_position: s,
+            ..AudioPacket::default()
+        }
+    }
+
+    fn ns(frames: i64) -> i128 {
+        i128::from(frames) * 1_000_000_000 / 48_000
+    }
+
+    /// Places `count` packets of 480 frames of the stream `f`; packet k is stamped at its stream position + `offset(k)` frames. Returns the finished
+    /// track (target = `target` frames) and the placer.
+    fn run(
+        pl: Placer,
+        count: u64,
+        offset: &dyn Fn(u64) -> i64,
+        f: &dyn Fn(u64) -> [i16; 2],
+        target: u64,
+    ) -> (Vec<i16>, Placer) {
+        let mut pl = pl;
+        let mut out = Vec::new();
+        for k in 0..count {
+            let s = k * 480;
+            pl.place(stream_pkt(s, 480, f), Some(ns(s as i64 + offset(k))));
+            let lim = pl.end().saturating_sub(24_000);
+            for seg in pl.take_ready(lim) {
+                push_seg(&mut out, seg);
+            }
+        }
+        for seg in pl.finish(target) {
+            push_seg(&mut out, seg);
+        }
+        (out, pl)
+    }
+
+    fn push_seg(out: &mut Vec<i16>, s: Segment) {
+        match s {
+            Segment::Data(d) => out.extend_from_slice(&d),
+            Segment::Silence(n) => out.extend(std::iter::repeat_n(0i16, (n * 2) as usize)),
+        }
+    }
+
+    fn plain() -> Placer {
+        Placer::new(RATE, DEFAULT_TOLERANCE_FRAMES)
+    }
+    fn smooth() -> Placer {
+        Placer::new(RATE, DEFAULT_TOLERANCE_FRAMES).with_smoothing(L)
+    }
+
+    /// Frames (indices) where two tracks differ.
+    fn differing_frames(a: &[i16], b: &[i16]) -> Vec<u64> {
+        a.as_chunks::<2>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<2>().0)
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .map(|(i, _)| i as u64)
+            .collect()
+    }
+
+    fn counts_equal(a: &TrackCounters, b: &TrackCounters) -> bool {
+        (
+            a.delivered_frames,
+            a.placed_frames,
+            a.gap_silence_frames,
+            a.gap_events,
+            a.overlap_dropped_frames,
+            a.overlap_events,
+            a.file_frames,
+            a.tail_pad_frames,
+        ) == (
+            b.delivered_frames,
+            b.placed_frames,
+            b.gap_silence_frames,
+            b.gap_events,
+            b.overlap_dropped_frames,
+            b.overlap_events,
+            b.file_frames,
+            b.tail_pad_frames,
+        )
+    }
+
+    /// The largest difference between neighbouring frames of either channel.
+    fn max_step(v: &[i16]) -> i32 {
+        v.as_chunks::<2>()
+            .0
+            .windows(2)
+            .map(|w| {
+                (i32::from(w[1][0]) - i32::from(w[0][0]))
+                    .abs()
+                    .max((i32::from(w[1][1]) - i32::from(w[0][1])).abs())
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn without_a_placement_event_the_smoothed_track_is_bit_exact() {
+        let f = |s| tone(s, 1370.0, 9000.0, 1);
+        let (a, pa) = run(plain(), 200, &|_| 0, &f, 96_000);
+        let (b, pb) = run(smooth(), 200, &|_| 0, &f, 96_000);
+        assert_eq!(a, b);
+        assert_eq!(pa.counters, pb.counters);
+        assert!(pb.events().is_empty());
+        // also with the drift correction engaged (the resampled packets themselves are not placement events)
+        let fast = |k: u64| -((k * 480) as f64 * 250e-6).round() as i64;
+        let (c, pc) = run(
+            Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES),
+            1000,
+            &fast,
+            &f,
+            480_000,
+        );
+        let (d, pd) = run(
+            Placer::with_drift_correction(RATE, DEFAULT_TOLERANCE_FRAMES).with_smoothing(L),
+            1000,
+            &fast,
+            &f,
+            480_000,
+        );
+        // the correction absorbs 250 ppm without a placement event (unconditional: a run with an event would not test this case)
+        assert_eq!(
+            pc.counters.gap_events + pc.counters.overlap_events,
+            0,
+            "{:?}",
+            pc.counters
+        );
+        assert_eq!(
+            pd.counters.gap_events + pd.counters.overlap_events,
+            0,
+            "{:?}",
+            pd.counters
+        );
+        assert!(
+            pd.counters.correction_packets > 0,
+            "the correction must be engaged in this case"
+        );
+        assert_eq!(c, d, "no event: the corrected track must not change");
+        assert_eq!(pd.counters.smoothing_frames, 0);
+        assert!(pd.counters.accounted());
+    }
+
+    #[test]
+    fn a_gap_of_any_size_fades_out_and_in_only_around_itself_and_keeps_every_count() {
+        let f = |s| tone(s, 523.0, 9000.0, 1); // not a divisor of the packet grid: the plain cut does not fall on a zero crossing
+        for gap in [97i64, 150, 480, 2400] {
+            // packet 40 onwards is stamped `gap` frames later: one gap event
+            let off = move |k: u64| if k >= 40 { gap } else { 0 };
+            let (a, pa) = run(plain(), 100, &off, &f, 48_000);
+            let (b, pb) = run(smooth(), 100, &off, &f, 48_000);
+            assert!(
+                counts_equal(&pa.counters, &pb.counters),
+                "gap {gap}: {:?} vs {:?}",
+                pa.counters,
+                pb.counters
+            );
+            assert!(pb.counters.accounted());
+            assert_eq!(
+                (
+                    pb.counters.gap_events,
+                    pb.counters.smoothing_fade_outs,
+                    pb.counters.smoothing_fade_ins
+                ),
+                (1, 1, 1)
+            );
+            let at = 40 * 480;
+            let diff = differing_frames(&a, &b);
+            assert!(!diff.is_empty());
+            // only the L frames before the gap and the L frames after it changed; the gap itself is the same silence
+            assert!(
+                diff.iter().all(|i| (at - L..at).contains(i)
+                    || (at + gap as u64..at + gap as u64 + L).contains(i)),
+                "gap {gap}"
+            );
+            assert!(
+                b[(at * 2) as usize..((at + gap as u64) * 2) as usize]
+                    .iter()
+                    .all(|s| *s == 0)
+            );
+            // the edges are continuous: the largest step is the tone's own (no cut)
+            assert!(
+                max_step(&b) <= max_step(&a[..(at * 2) as usize]) + 100,
+                "gap {gap}: step {} vs {}",
+                max_step(&b),
+                max_step(&a)
+            );
+            assert!(
+                max_step(&a) > max_step(&a[..(at * 2) as usize]) + 100,
+                "control: the plain gap cuts, gap {gap}"
+            );
+            let ev = pb.events();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(
+                (
+                    ev[0].kind,
+                    ev[0].at_frame,
+                    ev[0].frames,
+                    ev[0].smoothed_frames
+                ),
+                (PlacementEventKind::Gap, at, gap as u64, 2 * L)
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlap_of_any_size_crossfades_with_the_same_stream_and_keeps_every_count() {
+        let f = |s| tone(s, 1373.0, 9000.0, 1); // off the packet grid: the plain splice never lands on a zero crossing
+        for drop in [97i64, 150, 480, 2400] {
+            let off = move |k: u64| if k >= 40 { -drop } else { 0 };
+            let (a, pa) = run(plain(), 100, &off, &f, 40_000);
+            let (b, pb) = run(smooth(), 100, &off, &f, 40_000);
+            assert!(counts_equal(&pa.counters, &pb.counters), "drop {drop}");
+            assert!(pb.counters.accounted());
+            // an overlap longer than a packet drops whole packets first (one event each); every event crossfades towards the newest dropped frames, so
+            // the window always ends on the frames that precede the next placed frame in the source stream
+            assert_eq!(
+                pb.counters.overlap_events,
+                (drop as u64).div_ceil(480).max(1)
+            );
+            assert_eq!(pb.counters.smoothing_crossfades, pb.counters.overlap_events);
+            let at = 40 * 480; // the splice: the end of the placed track when packet 40 arrives (its first `drop` frames are dropped)
+            let diff = differing_frames(&a, &b);
+            assert!(
+                diff.iter().all(|i| (at - L..at).contains(i)),
+                "drop {drop}: only the L placed frames before the splice change"
+            );
+            assert!(
+                max_step(&b) <= max_step(&a[..(at * 2) as usize]) + 100,
+                "drop {drop}: step {} (plain {})",
+                max_step(&b),
+                max_step(&a)
+            );
+            assert!(
+                max_step(&a) > max_step(&a[..(at * 2) as usize]) + 100,
+                "the plain splice should jump (control), drop {drop}"
+            );
+            assert_eq!(pb.events()[0].kind, PlacementEventKind::Overlap);
+        }
+    }
+
+    #[test]
+    fn crossfades_and_fades_never_exceed_their_inputs_impulses_are_not_amplified_and_opposite_phase_channels_stay_opposite()
+     {
+        // full-scale square stream (the hardest case for a crossfade: the two inputs are of opposite sign) with right = -left
+        let sq = |s: u64| {
+            let v = if (s / 7).is_multiple_of(2) {
+                i16::MAX
+            } else {
+                -i16::MAX
+            };
+            [v, v.saturating_neg()]
+        };
+        let off = |k: u64| match k {
+            0..=19 => 0,
+            20..=39 => -151,
+            40..=59 => -151 + 333,
+            _ => -151 + 333 - 2400,
+        };
+        let (b, pb) = run(smooth(), 100, &off, &sq, 40_000);
+        assert!(pb.counters.accounted());
+        assert_eq!(pb.counters.correction_clipped_samples, 0);
+        assert!(
+            b.iter()
+                .all(|s| s.unsigned_abs() <= i16::MAX.unsigned_abs())
+        );
+        for fr in b.as_chunks::<2>().0 {
+            assert!(
+                (i32::from(fr[0]) + i32::from(fr[1])).abs() <= 1,
+                "opposite-phase channels must stay opposite: {fr:?}"
+            );
+        }
+        // an impulse in the frames an overlap drops is never louder in the result than in its source
+        let imp = |s: u64| {
+            if s == 40 * 480 + 50 {
+                [20_000, -20_000]
+            } else {
+                [0, 0]
+            }
+        };
+        let (c, pc) = run(
+            smooth(),
+            80,
+            &|k| if k >= 40 { -480 } else { 0 },
+            &imp,
+            30_000,
+        );
+        assert!(pc.counters.accounted());
+        // the plain track never contains the dropped impulse; the smoothed one only inside the crossfade window, scaled by the ramp gain (< 1) of its
+        // window frame: frame 50 of the window crossfades with stream frame 40 * 480 + 50 (the drop is 480 frames)
+        let (a, _) = run(
+            plain(),
+            80,
+            &|k| if k >= 40 { -480 } else { 0 },
+            &imp,
+            30_000,
+        );
+        assert!(a.iter().all(|s| *s == 0));
+        let nz: Vec<u64> = differing_frames(&a, &c);
+        let at = 40 * 480 - L + 50;
+        assert_eq!(nz, vec![at]);
+        let want = (20_000.0 * ramp_gain(50, L)).round() as i16;
+        assert_eq!(c[(at * 2) as usize], want);
+        assert_eq!(c[(at * 2 + 1) as usize], -want);
+        assert!(want > 0 && want < 20_000);
+    }
+
+    #[test]
+    fn several_events_are_each_smoothed_logged_and_accounted() {
+        let f = |s| tone(s, 830.0, 6000.0, 1);
+        // a slow then a fast clock: gaps, then overlaps
+        let off = |k: u64| {
+            if k < 200 {
+                (k * 8 / 5) as i64
+            } else {
+                320 - ((k - 200) * 8 / 5) as i64
+            }
+        };
+        let (a, pa) = run(plain(), 400, &off, &f, 180_000);
+        let (b, pb) = run(smooth(), 400, &off, &f, 180_000);
+        assert!(counts_equal(&pa.counters, &pb.counters));
+        let events = pb.counters.gap_events + pb.counters.overlap_events;
+        assert!(events >= 2, "{:?}", pb.counters);
+        assert_eq!(pb.events().len() as u64, events);
+        assert_eq!(pb.counters.smoothing_fade_outs, pb.counters.gap_events);
+        assert_eq!(pb.counters.smoothing_crossfades, pb.counters.overlap_events);
+        let natural = max_step(&(0..48_000u64).flat_map(f).collect::<Vec<_>>());
+        assert!(
+            max_step(&b) <= natural + 100,
+            "smoothed step {} vs natural {natural}",
+            max_step(&b)
+        );
+        assert!(
+            max_step(&a) > natural + 100,
+            "control: the plain track has cuts"
+        );
+    }
+
+    #[test]
+    fn silence_is_never_smoothed_and_audio_after_placed_silence_fades_in() {
+        // a silent packet (flagged by the source) before an overlap: nothing to fade out, the data after it fades in
+        let mut pl = smooth();
+        let mut out = Vec::new();
+        pl.place(
+            stream_pkt(0, 480, &|s| tone(s, 500.0, 9000.0, 1)),
+            Some(ns(0)),
+        );
+        pl.place(
+            AudioPacket {
+                frames: 4800,
+                silent: true,
+                device_position: 480,
+                ..AudioPacket::default()
+            },
+            Some(ns(480)),
+        );
+        pl.place(
+            stream_pkt(5280, 4800, &|s| tone(s, 500.0, 9000.0, 1)),
+            Some(ns(5280 - 200)),
+        );
+        for seg in pl.finish(10_000) {
+            push_seg(&mut out, seg);
+        }
+        assert_eq!(pl.counters.overlap_events, 1);
+        assert_eq!(
+            (
+                pl.counters.smoothing_crossfades,
+                pl.counters.smoothing_fade_outs,
+                pl.counters.smoothing_fade_ins
+            ),
+            (0, 0, 1)
+        );
+        // the flagged silence stays exact zeros; the first placed frame after it is quiet (fade-in), not a cut
+        assert!(out[480 * 2..5280 * 2].iter().all(|s| *s == 0));
+        assert!(out[5280 * 2].unsigned_abs() < 200, "{}", out[5280 * 2]);
+        assert!(pl.counters.accounted());
+        // a track of silent packets with a gap: nothing to smooth at all
+        let mut q = smooth();
+        q.place(
+            AudioPacket {
+                frames: 480,
+                silent: true,
+                ..AudioPacket::default()
+            },
+            Some(ns(0)),
+        );
+        q.place(
+            AudioPacket {
+                frames: 480,
+                silent: true,
+                device_position: 480,
+                ..AudioPacket::default()
+            },
+            Some(ns(2000)),
+        );
+        assert_eq!((q.counters.gap_events, q.counters.smoothing_frames), (1, 0));
+    }
+
+    #[test]
+    fn already_written_audio_is_never_changed_and_the_short_ramp_is_counted() {
+        let mut pl = smooth();
+        pl.place(
+            stream_pkt(0, 480, &|s| tone(s, 500.0, 9000.0, 1)),
+            Some(ns(0)),
+        );
+        let written = pl.take_ready(480 - 100); // all but 100 frames are written
+        assert_eq!(written.iter().map(Segment::frames).sum::<u64>(), 380);
+        pl.place(
+            stream_pkt(480, 480, &|s| tone(s, 500.0, 9000.0, 1)),
+            Some(ns(480 + 1000)),
+        );
+        assert_eq!(pl.counters.smoothing_fade_outs, 1);
+        assert!(pl.counters.smoothing_short >= 1);
+        assert_eq!(
+            pl.events()[0].smoothed_frames,
+            100 + L,
+            "fade-out over the 100 held frames only, fade-in over L"
+        );
+    }
+
+    #[test]
+    fn a_lost_source_fades_out_only_what_was_placed_and_nothing_pending_is_ever_written() {
+        let origin = std::sync::OnceLock::new();
+        let o = Instant::now() - Duration::from_secs(2);
+        let _ = origin.set(o);
+        let f = |s: u64| tone(s, 500.0, 9000.0, 1);
+        let mut ev: VecDeque<AudioEvent> = (0..50u64)
+            .map(|k| {
+                let mut p = stream_pkt(k * 480, 480, &f);
+                p.at = Some(o + Duration::from_nanos(k * 480 * 1_000_000_000 / 48_000));
+                AudioEvent::Packet(p)
+            })
+            .collect();
+        ev.push_back(AudioEvent::Lost("identity changed".into()));
+        // packets the source still had pending after the loss: never placed (their samples are loud and recognisable)
+        for k in 50..60u64 {
+            ev.push_back(AudioEvent::Packet(AudioPacket {
+                frames: 480,
+                samples: vec![31_000; 960],
+                at: Some(o + Duration::from_nanos(k * 480 * 1_000_000_000 / 48_000)),
+                device_position: k * 480,
+                ..AudioPacket::default()
+            }));
+        }
+        let run_with = |smoothing: u64, events: VecDeque<AudioEvent>| {
+            let ctl = TrackControl::default();
+            *ctl.target.lock().expect("lock") = Some(48_000);
+            let feeds: Vec<Box<dyn AudioFeed>> = vec![Box::new(super::tests_support::Script {
+                events,
+                stopped: false,
+            })];
+            let mut files = vec![Vec::<u8>::new()];
+            let reps = run_tracks_into(feeds, &mut files, &origin, &ctl, smoothing);
+            (files.remove(0), reps.into_iter().next().expect("one track"))
+        };
+        let (plain_bytes, plain_rep) = run_with(0, ev.iter().map(clone_event).collect());
+        let (bytes, rep) = run_with(L, ev);
+        let s: Vec<i16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        let p: Vec<i16> = plain_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(s.len(), 96_000);
+        assert!(rep.counters.accounted() && plain_rep.counters.accounted());
+        assert_eq!(
+            rep.counters.placed_frames, 24_000,
+            "nothing after the loss is placed"
+        );
+        assert!(
+            s.iter().all(|v| *v != 31_000),
+            "a pending sample of the lost source was written"
+        );
+        assert!(
+            s[24_000 * 2..].iter().all(|v| *v == 0),
+            "after the loss the track is silence"
+        );
+        let diff = differing_frames(&p, &s);
+        assert!(
+            diff.iter().all(|i| (24_000 - L..24_000).contains(i)),
+            "only the placed frames before the loss fade out"
+        );
+        assert!(
+            s[(24_000 - 1) * 2].unsigned_abs() < 200,
+            "the end before the loss is quiet: {}",
+            s[(24_000 - 1) * 2]
+        );
+        assert_eq!(rep.counters.smoothing_fade_outs, 1);
+        assert_eq!(
+            rep.placement_events.last().map(|e| e.kind),
+            Some(PlacementEventKind::Loss)
+        );
+        assert_eq!(plain_rep.counters.smoothing_frames, 0);
+    }
+
+    #[test]
+    fn the_natural_end_of_a_source_and_the_end_of_the_video_are_not_smoothed() {
+        let origin = std::sync::OnceLock::new();
+        let o = Instant::now() - Duration::from_secs(2);
+        let _ = origin.set(o);
+        let f = |s: u64| tone(s, 500.0, 9000.0, 1);
+        let mk = || -> VecDeque<AudioEvent> {
+            let mut v: VecDeque<AudioEvent> = (0..50u64)
+                .map(|k| {
+                    let mut p = stream_pkt(k * 480, 480, &f);
+                    p.at = Some(o + Duration::from_nanos(k * 480 * 1_000_000_000 / 48_000));
+                    AudioEvent::Packet(p)
+                })
+                .collect();
+            v.push_back(AudioEvent::End);
+            v
+        };
+        let go = |smoothing: u64| {
+            let ctl = TrackControl::default();
+            *ctl.target.lock().expect("lock") = Some(36_000);
+            let feeds: Vec<Box<dyn AudioFeed>> = vec![Box::new(super::tests_support::Script {
+                events: mk(),
+                stopped: false,
+            })];
+            let mut files = vec![Vec::<u8>::new()];
+            let r = run_tracks_into(feeds, &mut files, &origin, &ctl, smoothing);
+            (files.remove(0), r)
+        };
+        let (a, _) = go(0);
+        let (b, r) = go(L);
+        assert_eq!(
+            a, b,
+            "a natural end is the source's own signal: written exactly"
+        );
+        assert_eq!(r[0].counters.smoothing_frames, 0);
+    }
+
+    #[test]
+    fn the_event_log_is_bounded_and_counts_what_it_drops() {
+        let mut pl = smooth();
+        let f = |s| tone(s, 500.0, 9000.0, 1);
+        // a gap after every packet: more events than the log holds
+        for k in 0..(MAX_PLACEMENT_EVENTS as u64 + 10) {
+            pl.place(
+                stream_pkt(k * 480, 480, &f),
+                Some(ns((k * (480 + 200)) as i64)),
+            );
+            let lim = pl.end().saturating_sub(24_000);
+            let _ = pl.take_ready(lim);
+        }
+        assert_eq!(pl.events().len(), MAX_PLACEMENT_EVENTS);
+        assert_eq!(pl.counters.gap_events, MAX_PLACEMENT_EVENTS as u64 + 9);
+        assert_eq!(pl.counters.placement_events_dropped, 9);
+    }
+
+    #[test]
+    fn the_ramp_length_is_bounded() {
+        let pl = Placer::new(RATE, DEFAULT_TOLERANCE_FRAMES).with_smoothing(1_000_000);
+        assert_eq!(pl.smoothing, MAX_SMOOTHING_FRAMES);
+    }
+
+    /// A feed that sets the recording's origin when the loss is read (the loss arrives while the earlier packets still wait for the origin).
+    struct OriginAtLoss {
+        events: VecDeque<AudioEvent>,
+        origin: &'static std::sync::OnceLock<Instant>,
+        o: Instant,
+    }
+
+    impl AudioFeed for OriginAtLoss {
+        fn label(&self) -> String {
+            "o".into()
+        }
+        fn begin(&mut self) -> Result<(), RecError> {
+            Ok(())
+        }
+        fn next(&mut self, _t: Duration) -> AudioEvent {
+            let e = self.events.pop_front().unwrap_or(AudioEvent::End);
+            if matches!(e, AudioEvent::Lost(_)) {
+                let _ = self.origin.set(self.o);
+            }
+            e
+        }
+        fn stop(&mut self) {}
+        fn stats(&self) -> AudioFeedStats {
+            AudioFeedStats::default()
+        }
+    }
+
+    fn tone_packets(o: Instant, count: u64) -> VecDeque<AudioEvent> {
+        (0..count)
+            .map(|k| {
+                let mut p = stream_pkt(k * 480, 480, &|s| tone(s, 500.0, 9000.0, 1));
+                p.at = Some(o + Duration::from_nanos(k * 480 * 1_000_000_000 / 48_000));
+                AudioEvent::Packet(p)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_loss_before_the_origin_places_the_packets_delivered_before_it_and_then_fades_them_out() {
+        let go = |smoothing: u64| {
+            let origin: &'static std::sync::OnceLock<Instant> =
+                Box::leak(Box::new(std::sync::OnceLock::new()));
+            let o = Instant::now() - Duration::from_secs(2);
+            let mut events = tone_packets(o, 20);
+            events.push_back(AudioEvent::Lost("identity changed".into()));
+            let ctl = TrackControl::default();
+            *ctl.target.lock().expect("lock") = Some(24_000);
+            let feeds: Vec<Box<dyn AudioFeed>> = vec![Box::new(OriginAtLoss { events, origin, o })];
+            let mut files = vec![Vec::<u8>::new()];
+            let reps = run_tracks_into(feeds, &mut files, origin, &ctl, smoothing);
+            let s: Vec<i16> = files[0]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            (s, reps.into_iter().next().expect("one track"))
+        };
+        let (p, _) = go(0);
+        let (s, rep) = go(L);
+        assert!(rep.counters.accounted());
+        assert_eq!(
+            rep.counters.placed_frames, 9_600,
+            "the packets delivered before the loss are placed"
+        );
+        let loss = rep.placement_events.last().expect("the loss is logged");
+        assert_eq!(
+            (loss.kind, loss.at_frame),
+            (PlacementEventKind::Loss, 9_600),
+            "the loss is at the end of the placed audio, after the late placement"
+        );
+        assert_eq!(rep.counters.smoothing_fade_outs, 1);
+        assert!(
+            differing_frames(&p, &s)
+                .iter()
+                .all(|i| (9_600 - L..9_600).contains(i))
+        );
+        assert!(
+            s[(9_600 - 1) * 2].unsigned_abs() < 200,
+            "the placed audio fades out: {}",
+            s[(9_600 - 1) * 2]
+        );
+        assert!(s[9_600 * 2..].iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn a_loss_read_while_the_track_is_drained_ends_the_source_at_once() {
+        let origin = std::sync::OnceLock::new();
+        let o = Instant::now() - Duration::from_secs(2);
+        let _ = origin.set(o);
+        // 101 packets reach the target (48_000 frames) before the loss is read: the loss is read by the final drain, the loud packets after it never
+        let mut events = tone_packets(o, 101);
+        events.push_back(AudioEvent::Idle);
+        events.push_back(AudioEvent::Lost("identity changed".into()));
+        for k in 101..111u64 {
+            events.push_back(AudioEvent::Packet(AudioPacket {
+                frames: 480,
+                samples: vec![31_000; 960],
+                at: Some(o + Duration::from_nanos(k * 480 * 1_000_000_000 / 48_000)),
+                device_position: k * 480,
+                ..AudioPacket::default()
+            }));
+        }
+        let ctl = TrackControl::default();
+        *ctl.target.lock().expect("lock") = Some(48_000);
+        let feeds: Vec<Box<dyn AudioFeed>> = vec![Box::new(super::tests_support::Script {
+            events,
+            stopped: false,
+        })];
+        let mut files = vec![Vec::<u8>::new()];
+        let rep = run_tracks_into(feeds, &mut files, &origin, &ctl, L).remove(0);
+        assert!(rep.counters.accounted());
+        assert_eq!(
+            rep.counters.delivered_frames,
+            101 * 480,
+            "nothing after the loss is read: {:?}",
+            rep.counters
+        );
+        assert!(rep.lost_reason.is_some());
+        assert_eq!(
+            rep.placement_events.last().map(|e| e.kind),
+            Some(PlacementEventKind::Loss)
+        );
+        assert!(
+            files[0]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|b| i16::from_le_bytes(*b) != 31_000)
+        );
+    }
+
+    fn clone_event(e: &AudioEvent) -> AudioEvent {
+        match e {
+            AudioEvent::Packet(p) => AudioEvent::Packet(p.clone()),
+            AudioEvent::Lost(s) => AudioEvent::Lost(s.clone()),
+            AudioEvent::Idle => AudioEvent::Idle,
+            AudioEvent::End => AudioEvent::End,
+        }
+    }
+
+    /// `run_tracks` with byte-vector files that the caller keeps.
+    fn run_tracks_into(
+        feeds: Vec<Box<dyn AudioFeed>>,
+        files: &mut [Vec<u8>],
+        origin: &std::sync::OnceLock<Instant>,
+        ctl: &TrackControl,
+        smoothing: u64,
+    ) -> Vec<AudioTrackReport> {
+        let writers: Vec<&mut Vec<u8>> = files.iter_mut().collect();
+        run_tracks(
+            feeds,
+            writers,
+            origin,
+            ctl,
+            DEFAULT_TOLERANCE_FRAMES,
+            false,
+            smoothing,
+        )
+    }
+}
+
+/// Test feeds shared by the test modules of this file.
+#[cfg(test)]
+mod tests_support {
+    use super::*;
+
+    pub(super) struct Script {
+        pub(super) events: VecDeque<AudioEvent>,
+        pub(super) stopped: bool,
+    }
+
+    impl AudioFeed for Script {
+        fn label(&self) -> String {
+            "s".into()
+        }
+        fn begin(&mut self) -> Result<(), RecError> {
+            Ok(())
+        }
+        fn next(&mut self, _t: Duration) -> AudioEvent {
+            self.events.pop_front().unwrap_or(if self.stopped {
+                AudioEvent::End
+            } else {
+                AudioEvent::Idle
+            })
+        }
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+        fn stats(&self) -> AudioFeedStats {
+            AudioFeedStats::default()
+        }
     }
 }

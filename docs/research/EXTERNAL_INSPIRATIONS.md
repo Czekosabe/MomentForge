@@ -69,3 +69,20 @@ Narzędzie agentowego przeszukiwania serwisów społecznościowych z użyciem kl
 * Nie instalujemy żadnych wtyczek ani zestawów umiejętności; nie dodajemy zależności uruchomieniowych.
 * Zasady bezpieczeństwa i jakości projektu pozostają niezależne od zewnętrznych materiałów.
 * Backlog: inteligentne kolekcje; raporty generowane z danych; weryfikacja korelacyjna A/V; obsługa HDR; lokalne umiejętności Claude Code (po sprawdzeniu ładowania).
+
+## 9. Task 031 — Matt Pocock Skills, Hallmark, Anatomy (analiza tylko do odczytu; nic nie zainstalowano)
+
+| Źródło | Wersja | Licencja | Ocena |
+|---|---|---|---|
+| Matt Pocock Skills (`skills/engineering/diagnosing-bugs`, `retro`, `code-review`) | `de544d8daf3a6da0c6e55fee8b0c136bef0b1b8e` | MIT, © 2026 Matt Pocock | **adaptacja** — krótkie procedury [DIAGNOSE](../procedures/DIAGNOSE.md) i [RETRO](../procedures/RETRO.md) z zachowaną atrybucją (pełny tekst licencji: [RETRO.md](../procedures/RETRO.md#licencja-źródła)); bez pluginu |
+| Hallmark | `04977e15…` (`04977e1`) | MIT, © 2026 Hallmark contributors | **źródło zasad na przyszły etap UI**, bez instalacji |
+| Anatomy | `1482e846…` (`1482e84`) | MIT, © 2026 Ryan | **nie przyjęte** |
+
+**Hallmark — ustalenia do wykorzystania w przyszłym etapie UI** (zasady, nie narzędzie). Hallmark to umiejętność projektowania interfejsów stron i aplikacji.
+- Dzieli kontrole na dwie grupy. Twarda „podłoga” jest nieprzekraczalna: kontrast, widoczny fokus, `prefers-reduced-motion`, brak wymyślonych faktów, układ działający na wąskim oknie. Odruchy domyślne modeli (np. etykieta nad każdym nagłówkiem, rozstrzelone wersaliki) można uchylić tylko z zapisanym uzasadnieniem.
+- Projektuje jeden główny cel na ekran.
+- Lintuje wynik w rzeczywistej przeglądarce (`sloplint.mjs`, Node).
+
+Dla MomentForge (natywne okno Windows, nie strona WWW) przydatne są: podłoga dostępności jako lista kontrolna przyszłego `UI_STATES.md` (odroczone do etapu UI); zasada „jeden cel na ekran” dla biblioteki, odtwarzacza i edytora; uchylanie reguły tylko z zapisem. **Nieprzyjęte:** krok korzystający z zewnętrznej usługi (`TOGETHER_API_KEY`), zdjęcia z sieci, generowanie motywów, lint w przeglądarce (inna technologia UI) — sprzeczne z zasadą „bez kont i usług zewnętrznych” albo nieprzenośne.
+
+**Anatomy — nieprzyjęte.** Anatomy przedstawia pojęcia jako wymyślone, szczegółowo cieniowane urządzenia fizyczne (metafora mechanizmu). Dla dokumentacji technicznej MomentForge preferowane są **proste diagramy techniczne generowane z rzeczywistych danych** (przepływ danych, oś czasu, wyniki pomiarów) — metafora wizualna nie jest dowodem i może wprowadzać w błąd.

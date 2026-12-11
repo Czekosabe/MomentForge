@@ -8,6 +8,7 @@
 //! scenarios: a-alone b-alone ab abc child stop-one patterns late repeat av video-lost
 //!            neg-not-allowed neg-wrong-created neg-dead neg-wrong-hash neg-uncontrolled neg-same-twice exit-early fault-disk
 //!            Task 030: neg-orphan sim-drift sim-drift-nocorr (--sim-ppm P, |P| <= 300) sim-fault (--sim-fault KIND) bench-correction
+//!            Task 031: sim-place-smooth sim-place-hard sim-place-smooth-kind sim-place-hard-kind (--sim-ppm P, |P| <= 3000)
 //! ```
 //! Prints `RESULT {json}`; exit 0 = every check of the scenario passed, 1 = a check failed, 2 = the scenario could not run.
 //!
@@ -29,6 +30,7 @@
 //!   tolerance, i.e. at least 60 s at 50 ppm and 30 s at 100 ppm); a run too short to discriminate FAILS (never PASS). --sim-ppm is limited to +-300: beyond that more than
 //!   one placement event happens before the fit is reliable (5 s), so `sim-placement-events` would fail by construction.
 //! * sim-drift-nocorr: the same with placement only (the control): nothing resampled; its markers are reported, not judged.
+//!   Task 031: it keeps the hard placement of Task 030 (`--no-placement-smoothing`), so it stays the historical control of aud-g4.
 //! * sim-fault: track 0 = generator A (real), track 1 = a simulated source with ONE injected fault (synthetic picture): lost-device, lost-format,
 //!   lost-capture (explicit loss with a "simulated" reason; `fault-nothing-after-loss`: placed frames <= the loss time + 100 ms, AND in the file no
 //!   window of track 1 from 1 s after the loss has B less than 60 dB below the track's reference - tightened after the independent review, the first
@@ -39,6 +41,30 @@
 //!   counted, and become a gap), hang (never delivers: the whole track is silence, lead + tail). Track 0 keeps every check; track 1 keeps accounting and absence of foreign roles (for faults that create gaps: outside the
 //!   windows where B dips 3 dB below its reference); its coverage / usable / continuity checks do not apply.
 //! * bench-correction: CPU time of placement only, placement with correction and pass-through over 600 s of simulated audio (reported, no threshold).
+//!   Task 031: also placement with many events (2500 ppm) without and with smoothing (`events-plain`, `events-smoothed`; reported, no threshold).
+//!
+//! Task 031 (L-240; registered BEFORE the official runs of generation aud-g5, docs/phases/AUDIO_QUALITY_SOURCE_TRUST.md; every Task 029 / 030 threshold
+//! is unchanged). Official at --sim-ppm 2500 (a fast source: overlaps) and -2500 (a slow source: gaps), -SimSeconds each:
+//! * sim-place-smooth (FIRST FORM, registered before the first development run and unchanged since): like sim-drift-nocorr (placement only, no drift
+//!   correction) with the default placement smoothing, a source fast enough to force many placement events. Judged: every Task 029 check of both
+//!   tracks INCLUDING the absence of every foreign role on track 1 in every usable window (60 dB below the reference); `place-events-exercised`
+//!   (>= 20 events, all of them in the worker's event log, none dropped from it), `place-smoothed` (every logged event smoothed, frames > 0),
+//!   `place-crosstalk-outside-events` (windows more than one window away from any logged event: highest foreign role <= reference - 60 dB: crosstalk
+//!   of a real foreign source) and `place-splatter-at-events` (windows of a logged event +-1: the same 60 dB: splatter of the track's own signal).
+//!   The first development series showed gaps at 49..52 dB in the decoded file (sample level before the codec: 86..88 dB; the codec turns the smoothed
+//!   dip of a silence gap into own-signal components whatever the ramp; diagnosis in the phase report): at -2500 this form is expected to FAIL; it
+//!   is run unchanged and its result is kept.
+//! * sim-place-hard (FIRST FORM): the same with `--no-placement-smoothing` (the discriminating control): `place-hard-unsmoothed`,
+//!   `place-events-exercised`, `place-crosstalk-outside-events` (judged: hard cuts must not look like crosstalk away from events) and
+//!   `place-control-splatter-visible` (some event window exceeds reference - 60 dB: the measurement sees splatter); the all-window track-1 absence
+//!   checks are reported (`track1_absence_all_windows_reported`), not judged.
+//! * sim-place-smooth-kind / sim-place-hard-kind (NEW scenarios, registered after the first development series - AGENTS.md 4e.1: a changed
+//!   criterion is a new scenario): the same checks, but each event window is judged by the kind of event in it: a window within one window of a gap
+//!   (or a loss) at PLACE_GAP_SPLATTER_DB = 45 dB, a window near overlaps only at 60 dB (a crossfade keeps the envelope flat). smooth-kind: every event
+//!   window within its limit; the all-window track-1 absence checks are judged when the run has no gap window, else reported (the event windows are
+//!   judged by their limits and the rest by `place-crosstalk-outside-events`, as the gap faults of sim-fault in Task 030). hard-kind: some event
+//!   window exceeds its own limit. Crosstalk away from events stays 60 dB in every form; the sample-level test (placement_spectrum.rs) stays 60 dB
+//!   for gaps and overlaps.
 //!
 //! Acceptance thresholds (registered before the official runs, Task 029 §10; see docs/phases/PROCESS_AUDIO_CAPTURE.md):
 //! * levels are judged RELATIVE to the track itself (the captured level of a -30 dBFS tone depends on the audio engine's path - the first run measured
@@ -94,6 +120,13 @@ const COVERAGE_BELOW_DB: f64 = 20.0;
 const MIN_USABLE_SHARE: f64 = 0.5;
 /// Task 030: placement events (gap + overlap) the drift-corrected simulated track may have over a whole run (the start-up before the fit is reliable).
 const SIM_MAX_EVENTS: f64 = 1.0;
+/// Task 031: the fewest placement events a `sim-place-*` run must contain (a 2500 ppm source makes about 74 a minute).
+const PLACE_MIN_EVENTS: f64 = 20.0;
+/// Task 031: how far below the reference the foreign roles must stay in the windows of GAP events of `sim-place-smooth` (in the decoded file). Set in
+/// the pre-freeze development series, before any official run: the codec (AAC 128k) turns the smoothed dip of a silence gap into -50..-56 dB of the
+/// track's own signal whatever the ramp (10, 15, 20 ms), while the same track before the codec is 86..88 dB clean and hard gaps are 38..42 dB
+/// (perf-results/task031/diag). Overlaps keep CROSSTALK_DB; crosstalk away from events keeps CROSSTALK_DB.
+const PLACE_GAP_SPLATTER_DB: f64 = 45.0;
 /// Task 030: the markers of the drift-corrected simulated track on the QPC clock: |median| offset from the whole second, largest deviation from the
 /// median, and drift (means of the thirds), in ms. Placement alone keeps the track within the 2 ms tolerance; the correction must do better.
 const SIM_PHASE_MS: f64 = 2.0;
@@ -990,10 +1023,14 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
             // Task 030: the cost of the drift correction, measured in this (release) binary on a simulated source: placement only vs placement with
             // the resampler engaged, 600 s of audio each; reported as CPU-time per second of audio (no threshold: a measurement)
             let mut parts = Vec::new();
-            for (name, correct, ppm) in [
-                ("placement-only", false, 250.0),
-                ("correction", true, 250.0),
-                ("pass-through", true, 0.0),
+            // Task 031 (L-240): placement with many events (a 2500 ppm source: an overlap about every 0.8 s) without and with smoothing
+            let smooth = recording_core::audio::DEFAULT_SMOOTHING_FRAMES;
+            for (name, correct, ppm, smoothing) in [
+                ("placement-only", false, 250.0, 0),
+                ("correction", true, 250.0, 0),
+                ("pass-through", true, 0.0, 0),
+                ("events-plain", false, 2500.0, 0),
+                ("events-smoothed", false, 2500.0, smooth),
             ] {
                 let mut src = recording_core::audio_sim::SimSource::new(
                     recording_core::audio_sim::SimSpec {
@@ -1009,7 +1046,7 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                     let (p, at) = src.packet();
                     pkts.push((p, at.map(|a| a.round() as i128)));
                 }
-                let mut pl = if correct {
+                let pl = if correct {
                     recording_core::audio::Placer::with_drift_correction(
                         48_000,
                         recording_core::audio::DEFAULT_TOLERANCE_FRAMES,
@@ -1020,6 +1057,7 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                         recording_core::audio::DEFAULT_TOLERANCE_FRAMES,
                     )
                 };
+                let mut pl = pl.with_smoothing(smoothing);
                 let t = std::time::Instant::now();
                 for (p, at) in pkts {
                     pl.place(p, at);
@@ -1035,7 +1073,7 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                     },
                     String::new(),
                 );
-                parts.push(format!("\"{name}\":{{\"audio_s\":600,\"cpu_s\":{secs:.4},\"core_percent\":{:.4},\"resampled_packets\":{}}}", secs / 600.0 * 100.0, pl.counters.correction_packets));
+                parts.push(format!("\"{name}\":{{\"audio_s\":600,\"cpu_s\":{secs:.4},\"core_percent\":{:.4},\"resampled_packets\":{},\"events\":{},\"smoothed_frames\":{}}}", secs / 600.0 * 100.0, pl.counters.correction_packets, pl.counters.gap_events + pl.counters.overlap_events, pl.counters.smoothing_frames));
             }
             json.push(format!("\"bench\":{{{}}}", parts.join(",")));
         }
@@ -1279,7 +1317,14 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
             }
             json.push(format!("\"repeats\":[{}]", all.join(",")));
         }
-        "av" | "video-lost" | "sim-drift" | "sim-drift-nocorr" => {
+        "av"
+        | "video-lost"
+        | "sim-drift"
+        | "sim-drift-nocorr"
+        | "sim-place-smooth"
+        | "sim-place-hard"
+        | "sim-place-smooth-kind"
+        | "sim-place-hard-kind" => {
             let n = nonce();
             let win = exe_dir().join("mf-capwin.exe");
             let wargs: Vec<String> = [
@@ -1309,7 +1354,7 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                 .find_map(|t| t.strip_prefix("hwnd="))
                 .unwrap_or("0")
                 .to_string();
-            let sim = scn.starts_with("sim-drift");
+            let sim = scn.starts_with("sim-drift") || scn.starts_with("sim-place");
             let mut a = start_gen(&job, "A", gs, &click)?;
             // sim-drift (Task 030): track 1 is a SIMULATED source with its own clock (c.sim_ppm), markers on QPC, the tone of role B; not a process
             let mut b = if sim {
@@ -1345,8 +1390,12 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
                     "--sim-source".to_string(),
                     format!("label=S,ppm={},jitter_us=200,hz=1370,click=1", c.sim_ppm),
                 ]);
-                if scn == "sim-drift-nocorr" {
+                if scn != "sim-drift" {
                     extra.push("--no-drift-correction".into());
+                }
+                // Task 031: the Task 030 control keeps its hard placement (no smoothing), and so does the L-240 control
+                if scn == "sim-drift-nocorr" || scn.starts_with("sim-place-hard") {
+                    extra.push("--no-placement-smoothing".into());
                 }
                 json.push(format!("\"sim_ppm\":{}", c.sim_ppm));
             }
@@ -1390,6 +1439,9 @@ fn run(scn: &str, c: &Cfg) -> Result<(bool, String), String> {
             let t = analyse(c, &file, &[&["A"], &["B"]], &mut checks, &mut json);
             if t.len() == 2 {
                 track_sync(&t[0].0, &t[1].0, &mut checks, &mut json);
+            }
+            if scn.starts_with("sim-place") {
+                place_checks(scn, &r, &t, &mut checks, &mut json);
             }
             let flashes = analysis::flash_onsets(
                 &analysis::decode_video_brightness(&c.ffmpeg, &file).unwrap_or_default(),
@@ -2045,9 +2097,14 @@ fn main() -> ExitCode {
     let sim_ppm: f64 = arg_value(&args, "--sim-ppm")
         .and_then(|v| v.parse().ok())
         .unwrap_or(250.0);
-    if sim_ppm.abs() > 300.0 {
+    let ppm_limit = if scn.starts_with("sim-place") {
+        3000.0
+    } else {
+        300.0
+    };
+    if sim_ppm.abs() > ppm_limit {
         eprintln!(
-            "--sim-ppm must be within +-300 (beyond it the criteria of sim-drift fail by construction)"
+            "--sim-ppm must be within +-{ppm_limit} (sim-drift: beyond 300 its criteria fail by construction; sim-place-*: 3000)"
         );
         return ExitCode::from(2);
     }
@@ -2076,5 +2133,213 @@ fn main() -> ExitCode {
             );
             ExitCode::from(2)
         }
+    }
+}
+
+/// The worker's placement-event log of track 1: (kind, at frame, frames smoothed) per event.
+fn placement_log(e: &str) -> Vec<(String, f64, f64)> {
+    let Some(t) = track_obj(e, 1) else {
+        return Vec::new();
+    };
+    let Some(start) = t.find("\"placement_events\":[") else {
+        return Vec::new();
+    };
+    let mut rest = &t[start..];
+    let mut out = Vec::new();
+    while let Some(o) = sub_obj(rest, "") {
+        if !o.contains("\"kind\":") {
+            break;
+        }
+        let kind = o
+            .split("\"kind\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("")
+            .to_string();
+        out.push((
+            kind,
+            jnum(o, "at_frame").unwrap_or(f64::NAN),
+            jnum(o, "smoothed").unwrap_or(f64::NAN),
+        ));
+        rest = &rest[rest.find(o).map_or(rest.len(), |p| p + o.len())..];
+        if !rest.trim_start().starts_with(',') {
+            break;
+        }
+    }
+    out
+}
+
+/// Task 031 (L-240) checks of `sim-place-smooth[-kind]` / `sim-place-hard[-kind]` (criteria in the header). Track 1 holds ONLY the simulated source
+/// (role B), so a foreign role in it is either splatter of B's own signal at a placement event or crosstalk of a real foreign source; the two are told
+/// apart by WHERE the energy is: the windows of the worker's placement-event log (+-1 window) against all other windows. The first forms (no suffix)
+/// judge every event window at CROSSTALK_DB; the `-kind` forms (registered after the first development series, as new scenarios) judge each event
+/// window by the kind of event in it: a window near a gap (or a loss) at PLACE_GAP_SPLATTER_DB, a window near overlaps only at CROSSTALK_DB.
+fn place_checks(
+    scn: &str,
+    r: &Run,
+    t: &[(TrackLevels, Option<f64>)],
+    checks: &mut Checks,
+    json: &mut Vec<String>,
+) {
+    let e = r.ended.clone().unwrap_or_default();
+    let t1 = |k: &str| t1_num(&e, k);
+    let smooth = scn.starts_with("sim-place-smooth");
+    let by_kind = scn.ends_with("-kind");
+    let events = t1("gap_events") + t1("overlap_events");
+    let log = placement_log(&e);
+    checks.add(
+        "place-events-exercised",
+        events >= PLACE_MIN_EVENTS
+            && t1("smoothing.events_dropped") == 0.0
+            && log.len() as f64 == events,
+        format!(
+            "{events} placement events on track 1, {} in the log",
+            log.len()
+        ),
+    );
+    // every logged event smoothed (smooth) / none (hard), per event
+    let smoothed_events = log.iter().filter(|x| x.2 > 0.0).count();
+    if smooth {
+        checks.add(
+            "place-smoothed",
+            !log.is_empty() && smoothed_events == log.len() && t1("smoothing.frames") > 0.0,
+            format!(
+                "{smoothed_events} of {} logged events smoothed; {} fade-outs, {} crossfades, {} fade-ins, {} frames, {} short ramps",
+                log.len(),
+                t1("smoothing.fade_outs"),
+                t1("smoothing.crossfades"),
+                t1("smoothing.fade_ins"),
+                t1("smoothing.frames"),
+                t1("smoothing.short")
+            ),
+        );
+    } else {
+        checks.add(
+            "place-hard-unsmoothed",
+            smoothed_events == 0 && t1("smoothing.frames") == 0.0,
+            format!(
+                "{smoothed_events} logged events smoothed, {} frames",
+                t1("smoothing.frames")
+            ),
+        );
+    }
+    let Some((m, Some(reference))) = t.get(1) else {
+        checks.add(
+            "place-track1-measured",
+            false,
+            "track 1 not measured".into(),
+        );
+        return;
+    };
+    let nw = m.windows.len();
+    // per window: 0 = away from events, 1 = near overlaps only, 2 = near a gap or a loss
+    let mut near = vec![0u8; nw];
+    let mut outside_file = 0usize;
+    for (kind, at, _) in &log {
+        let k = (*at / analysis::WIN as f64) as usize;
+        if !at.is_finite() || *at < 0.0 || k >= nw {
+            outside_file += 1;
+            continue;
+        }
+        let v = if kind == "overlap" { 1 } else { 2 };
+        for w in &mut near[k.saturating_sub(1)..(k + 2).min(nw)] {
+            *w = (*w).max(v);
+        }
+    }
+    let limit_db = |w: u8| {
+        if by_kind && w == 2 {
+            PLACE_GAP_SPLATTER_DB
+        } else {
+            CROSSTALK_DB
+        }
+    };
+    let foreign = |k: usize| {
+        ["A", "C", "K"]
+            .iter()
+            .map(|r| (m.windows[k][role_index(r)], *r))
+            .fold((-200.0f64, ""), |a, b| if b.0 > a.0 { b } else { a })
+    };
+    // (windows, worst level, its window/role, worst excess over the window's own limit)
+    let stat = |sel: &dyn Fn(u8) -> bool| {
+        let mut s = (0usize, -200.0f64, String::new(), f64::NEG_INFINITY);
+        for k in (0..nw).filter(|k| m.usable[*k] && sel(near[*k])) {
+            let (v, role) = foreign(k);
+            s.0 += 1;
+            if v > s.1 {
+                s.1 = v;
+                s.2 = format!("{role} in window {k}");
+            }
+            s.3 = s.3.max(v - (reference - limit_db(near[k])));
+        }
+        s
+    };
+    let outside = stat(&|w| w == 0);
+    let ov = stat(&|w| w == 1);
+    let gp = stat(&|w| w == 2);
+    let ev = stat(&|w| w > 0);
+    json.push(format!(
+        "\"placement\":{{\"events\":{events},\"by_kind\":{by_kind},\"events_outside_file\":{outside_file},\"overlap_windows\":{},\"overlap_worst_below_reference_db\":{:.2},\"gap_windows\":{},\"gap_worst_below_reference_db\":{:.2},\"outside_windows\":{},\"outside_worst_below_reference_db\":{:.2}}}",
+        ov.0, reference - ov.1, gp.0, reference - gp.1, outside.0, reference - outside.1
+    ));
+    let limit = reference - CROSSTALK_DB;
+    // crosstalk proper: away from every placement event no foreign role may be within 60 dB of the reference - in every form
+    checks.add(
+        "place-crosstalk-outside-events",
+        outside.0 > 0 && outside.1 <= limit,
+        format!(
+            "highest {:.1} dBFS ({}) in {} windows away from events (<= {limit:.1})",
+            outside.1, outside.2, outside.0
+        ),
+    );
+    let detail = format!(
+        "overlap windows {}: {:.1} dB below the reference; gap windows {}: {:.1} dB below; worst {} dB over its window's limit ({})",
+        ov.0,
+        reference - ov.1,
+        gp.0,
+        reference - gp.1,
+        if ev.3.is_finite() {
+            format!("{:+.1}", ev.3)
+        } else {
+            "n/a".into()
+        },
+        if by_kind {
+            format!("{CROSSTALK_DB} dB near overlaps, {PLACE_GAP_SPLATTER_DB} dB near gaps")
+        } else {
+            format!("{CROSSTALK_DB} dB at every event window")
+        }
+    );
+    if smooth {
+        checks.add("place-splatter-at-events", ev.0 > 0 && ev.3 <= 0.0, detail);
+    } else {
+        // the control: the same measurement must SEE the splatter of hard cuts (else a smoothed PASS would prove nothing)
+        checks.add(
+            "place-control-splatter-visible",
+            ev.0 > 0 && ev.3 > 0.0,
+            detail,
+        );
+    }
+    // the all-window absence checks of track 1 (Task 029): judged in the first smoothed form (as registered) and in the -kind form without gap windows;
+    // otherwise reported (the event windows are judged above, the rest by place-crosstalk-outside-events - as the gap faults of sim-fault, Task 030)
+    if !smooth || (by_kind && gp.0 > 0) {
+        let moved: Vec<String> = checks
+            .items
+            .iter()
+            .filter(|i| i.0.starts_with("track1-") && i.0.ends_with("-absent"))
+            .map(|i| {
+                format!(
+                    "{{\"check\":{},\"would_pass\":{},\"detail\":{}}}",
+                    json_str(&i.0),
+                    i.1,
+                    json_str(&i.2)
+                )
+            })
+            .collect();
+        checks
+            .items
+            .retain(|i| !(i.0.starts_with("track1-") && i.0.ends_with("-absent")));
+        json.push(format!(
+            "\"track1_absence_all_windows_reported\":[{}]",
+            moved.join(",")
+        ));
     }
 }

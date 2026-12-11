@@ -93,6 +93,7 @@ fn record(a: &Args) -> Result<bool, String> {
             audio_write_limit_bytes: None,
             hold_writer_until_source_done: false,
             audio_drift_correction: true,
+            audio_placement_smoothing: true,
         };
         let r = run_synthetic(&cfg).map_err(|e| e.to_string())?;
         println!(

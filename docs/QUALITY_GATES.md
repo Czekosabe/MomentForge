@@ -193,3 +193,11 @@ Od Phase 02-A kod produktowy leży w `crates/` obok eksperymentalnego `poc/`. Do
 * **Migawki (PUB-R03):** `scripts/mf-store.ps1` (Create/Verify/DiffLive/Restore/List; magazyn adresowany treścią w `perf-results/store`), `scripts/test-store.ps1` (18 przypadków). Migawka na granicy każdego zadania jest obowiązkowa (CLAUDE.md).
 * **Zamrażanie generacji (FREEZE-R01):** `freeze-measurement.ps1` tworzy też migawkę `gen-<id>` z dokładnymi kopiami źródeł, skryptów, ewaluatorów, binariów i bibliotek natywnych; `test-freeze.ps1` (17 przypadków). Generacja nigdy nie jest nadpisywana; nieudana próba (np. `task016-g1`) zostaje nieużywana i niezarejestrowana.
 * **Pomiary Task 016:** `scripts/measure-task016.ps1` (grupy Caps/Formats/Size/Mix/Preset/Safety/Resources) i `scripts/measure-task016-ui.ps1` (UI Automation własnego okna) uruchamiane na zamrożonych binariach; kryteria zarejestrowane przed pomiarem (PHASE_05_B §3).
+
+## 15. Task 031 — przewidywalność `test-gates` (L-241), weryfikacja kryteriów przed zamrożeniem i przegląd dwuosiowy
+
+* **Czas bramek (D-222):** `scripts/test-gates.ps1` zapisuje czas każdego przypadku (`seconds`) i sekcję `timing` w JSON. Przed startem drukuje szacunek z ostatniego **pełnego** przebiegu („estimate, not a guarantee”; rekord startowy ma podane źródło), 5 najdroższych przypadków i rezerwę względem limitu polecenia (`MF_GUARD_TIMEOUT_S`, ustawiany przez `resource-guard.ps1` wyłącznie dla procesu potomnego) z werdyktem OK / TIGHT (< 15 %) / OVER / UNKNOWN. Historia: `perf-results/gate-timing-history.jsonl`, maks. 50 rekordów. Moduł `scripts/gate-timing.ps1` jest informacyjny: jego błąd nie zatrzymuje przebiegu i nie zmienia wyniku. Znaczenie wyników, kody wyjścia, kolejność i zbiór przypadków bez zmian.
+  - Nowe przypadki: GT-1…GT-9 (125 przypadków zamiast 116).
+  - `test-resource-guard.ps1`: przypadek G9 (eksport limitu do potomka; 13 przypadków).
+* **Przed zamrożeniem (D-220, AGENTS.md §6a):** dla każdego nowego lub istotnie zmienionego kryterium wymagane są dowód wykrywania błędu (mutacja / test negatywny), przebieg deweloperski i warunki PASS/FAIL/BLOCKED/NOT RUN. Zmiana kryterium oznacza nowy, osobno nazwany scenariusz (§4e.1).
+* **Przegląd (D-221):** dwie osie — A: polecenie i kryteria; B: architektura, bezpieczeństwo, UNSAFE_INVENTORY. Domyślnie jeden recenzent ze świeżym kontekstem.

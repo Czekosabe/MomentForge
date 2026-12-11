@@ -87,6 +87,9 @@ pub struct SyntheticConfig {
     /// Correct the clock drift of captured audio sources by resampling (Task 030; see `audio`): on by default in every caller, off only for a
     /// placement-only control measurement.
     pub audio_drift_correction: bool,
+    /// Smooth the edges of placement events of captured audio tracks (Task 031, L-240; `audio::Placer::with_smoothing`): on by default in every caller,
+    /// off only for the comparison measurement of plain placement.
+    pub audio_placement_smoothing: bool,
 }
 
 /// Upper bounds of the synthetic harness: memory stays bounded whatever the configuration says.
@@ -568,6 +571,11 @@ fn run_inner(
     let (tone_files, audio_worker) = if captured {
         let (origin, ctl) = (Arc::clone(&origin), Arc::clone(&track_ctl));
         let drift_correction = cfg.audio_drift_correction;
+        let smoothing = if cfg.audio_placement_smoothing {
+            audio::DEFAULT_SMOOTHING_FRAMES
+        } else {
+            0
+        };
         let files = std::mem::take(&mut pcm_files);
         let feeds = std::mem::take(&mut audio_feeds);
         let h = std::thread::Builder::new()
@@ -580,6 +588,7 @@ fn run_inner(
                     &ctl,
                     audio::DEFAULT_TOLERANCE_FRAMES,
                     drift_correction,
+                    smoothing,
                 )
             });
         match h {
@@ -2063,6 +2072,7 @@ mod tests {
             audio_write_limit_bytes: None,
             hold_writer_until_source_done: false,
             audio_drift_correction: true,
+            audio_placement_smoothing: true,
         }
     }
 

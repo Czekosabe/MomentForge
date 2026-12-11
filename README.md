@@ -78,6 +78,10 @@ Silnik nagrywania potrafi przechwycić dźwięk **wybranych, zweryfikowanych pro
 
 Każda ścieżka dźwięku śledzi tempo swojego źródła i — gdy zegar źródła odbiega od zegara nagrywania o co najmniej 20 ppm — koryguje je ograniczonym resamplingiem (±1000 ppm), bez skoków przebiegu i z rozliczeniem każdej dodanej lub usuniętej ramki; bez dryfu dźwięk przechodzi bez zmian. Przechwytywanie process loopback nie udostępnia zegara urządzenia (`IAudioClock`: brak interfejsu), dlatego korekcję sprawdzono na deterministycznych źródłach symulowanych (±50…±250 ppm, także 280 s przy 1080p60: znaczniki ≤ 0,5 ms od zegara, 0 skoków); rzeczywisty niezależny zegar (np. mikrofon) nie był mierzony. Utrata źródła, nieciągłości, błędne znaczniki i przeciążenie kończą się jawnie i są liczone; dźwięk nigdy nie przechodzi na inne źródło.
 
+### Ciągłość dźwięku na nieciągłościach zegara (Task 031; kandydat rozwojowy — **sprawdzone wyłącznie na źródłach symulowanych**)
+
+Gdy dźwięk źródła musi zostać dopasowany do osi czasu (luka — wstawiona cisza, nakładanie — odrzucone ramki, utrata źródła), krawędzie są łagodzone krótkimi rampami 10 ms zbudowanymi wyłącznie z próbek tej samej ścieżki: cisza luki pozostaje ciszą, utrata danych jest nadal liczona i zapisywana, po utracie źródła nic nie trafia do nagrania, a bez takich zdarzeń dźwięk przechodzi bit w bit. Na pliku AAC 128 kb/s pozostaje artefakt kodeka przy lukach (≈ 50 dB poniżej sygnału; udokumentowane ograniczenie L-242); próg izolacji niezależnych źródeł pozostaje 60 dB.
+
 ### Planowane (jeszcze nieimplementowane)
 
 Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
@@ -92,7 +96,7 @@ Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi
 | 03 | Odtwarzacz | Faza 03-A i 03-A2/B wykonane jako checkpointy rozwojowe; nieukończona (PLY-13R-V FAIL, LIB-14R2 FAIL; HEVC tylko przez `mf-playtool`, eksperymentalnie) |
 | 04 | Edytor klipów | Fazy 04-A i 04-B wykonane jako checkpointy rozwojowe; nieukończona (EDIT-14: FAIL w historii) |
 | 05 | Silnik eksportu | Faza 05-A wykonana jako checkpoint rozwojowy (limit rozmiaru pliku); nieukończona |
-| 06 | Silnik nagrywania | Planowana |
+| 06 | Silnik nagrywania | W toku: kroki 06-A…06-D i Task 031 jako kandydaci rozwojowi (źródła syntetyczne, własne okno testowe, dźwięk własnych procesów testowych); bez gier i mikrofonu |
 | 07 | Instant Replay | Planowana |
 | 08 | Wydajność i niezawodność | Planowana |
 | 09 | Wydanie i integracje | Planowana |
@@ -110,6 +114,7 @@ Wszystkie liczby pochodzą z rzeczywistych uruchomień na jednym laptopie (Ryzen
 | Dokładne przewijanie (seek) | p95 = 114 ms, 0 błędnych klatek | Pliki syntetyczne o znanej strukturze |
 | Dźwięk dwóch własnych procesów testowych + obraz 1080p60, 280 s (Task 029) | 2 ścieżki o długości wideo, 0 luk; synchronizacja ścieżek −7,5 ms, A/V +9,0 ms (maks. 10,5 ms); przesłuch ≥ 72 dB poniżej sygnału | Tylko własne generatory (process loopback INCLUDE); 280 s, nie 300 s; rozdzielczość A/V = 1 klatka; fizyczny dryf zegara urządzenia nieobserwowalny (L-230); poziom w pliku ≈ 13 dB niższy (silnik Windows, L-232) |
 | Korekcja dryfu zegara dźwięku (Task 030; źródło symulowane +250 ppm + rzeczywisty generator + obraz 1080p60, 280 s) | 3357 z 3360 ramek skorygowanych płynnie, 0 skoków, znaczniki 0,14 ms od zegara (rozrzut 0,5 ms), koszt 0,25 % rdzenia na ścieżkę | Zegar **symulowany**; process loopback nie udostępnia zegara urządzenia; brak pomiaru mikrofonu |
+| Wygładzanie zdarzeń umieszczenia dźwięku (Task 031; źródło symulowane ±2500 ppm, 36 zdarzeń / 30 s, plik AAC 128k) | nakładania: 43 → 85–90 dB poniżej sygnału; luki: 38–40 → 50–52 dB (przed kodekiem 86–88 dB); koszt +0,004 % rdzenia, 0 opóźnienia | Źródło symulowane, jedna maszyna; artefakt kodeka przy lukach (L-242); bez rzeczywistych aplikacji |
 | Lista 50 000 syntetycznych wpisów | p99 interwału klatki 7,8 ms przy 144 Hz, 28 narysowanych kart | Dane sztuczne w pamięci, nie prawdziwa biblioteka; podgląd wideo skalowany do 960×540 |
 
 Biblioteka (Phase 02-A, checkpoint rozwojowy): 1000 rzeczywistych plików testowych — pierwsza strona 757 ms, przewijanie z medianą odstępu klatek 6,9 ms (monitor 144 Hz); 50 000 rekordów w SQLite — zapytania P95 ≈ 80 ms; **ale** dekodowanie miniatur w procesie okna kosztowało ≈ +580 MiB i dwa scenariusze pamięci (LIB-12, LIB-14) mają wynik FAIL, który pozostaje w rejestrze.

@@ -34,6 +34,7 @@ Agent nie zatwierdza samodzielnie ostatecznej architektury i nie rozpoczyna kole
 | Identyfikacja wizualna | `docs/BRANDING.md` | tak |
 | Historia zmian | `CHANGELOG.md` | — |
 | Raporty faz | `docs/phases/` | — |
+| Procedury robocze (diagnoza, retrospektywa) | `docs/procedures/` (§6a) | — |
 | Kod biblioteki (Phase 02-A) | `crates/` (`media-core`, `library`, `library-app`); eksperymenty — `poc/` | — |
 
 Zasada: nie kopiuj treści między dokumentami — linkuj (`docs/X.md#sekcja`). Gdy zmieniasz fakt, zmień go w źródle prawdy i sprawdź linki zwrotne.
@@ -118,7 +119,16 @@ Konkretne reguły, bez nowego systemu zabezpieczeń:
 
 ## 6. Definicja „zrobione” dla zadania
 
-Zadanie jest zakończone, gdy: kryteria akceptacji z zadania spełnione **i udowodnione poleceniami**; bramki z `QUALITY_GATES.md` właściwe dla zakresu mają statusy (nie `NOT RUN` bez uzasadnienia); dokumentacja stanu zaktualizowana (protokół zakończenia w `CLAUDE.md`); agent zatrzymał się na granicy zadania.
+Zadanie jest zakończone, gdy: kryteria akceptacji z zadania spełnione **i udowodnione poleceniami**; bramki z `QUALITY_GATES.md` właściwe dla zakresu mają statusy (nie `NOT RUN` bez uzasadnienia); dokumentacja stanu zaktualizowana (protokół zakończenia w `CLAUDE.md`); retrospektywa wg [RETRO.md](docs/procedures/RETRO.md) zapisana w raporcie fazy (≤ 10 linii); agent zatrzymał się na granicy zadania.
+
+### 6a. Procedury robocze, weryfikacja kryteriów i przegląd (od Task 031, D-219…D-221)
+
+Procedury nie mają pierwszeństwa przed zasadami tego dokumentu, `CLAUDE.md` ani zakresem zadania.
+
+1. **Diagnoza:** przy błędzie, niezaliczonym teście/bramce, regresji lub nieoczekiwanym wyniku — [docs/procedures/DIAGNOSE.md](docs/procedures/DIAGNOSE.md) (objaw i kontrakt → szybka reprodukcja → minimalizacja → hipotezy → eksperymenty → pomiar → minimalna poprawka z testem regresji → weryfikacja pierwotnego scenariusza). Tymczasowa instrumentacja oznaczona `MF-DIAG-…`, usunięta przed zamrożeniem.
+2. **Weryfikacja kryterium przed zamrożeniem:** każde nowe lub istotnie zmienione kryterium automatyczne (test, kontrola skryptu, warunek scenariusza pomiarowego) przed oficjalnym zamrożeniem ma: (a) dowód, że wykrywa odpowiednie nieprawidłowe zachowanie (mutacja, kontrolowane błędne dane, test negatywny); (b) deweloperski przebieg reprezentatywnego scenariusza; (c) zapisane warunki PASS / FAIL / BLOCKED / NOT RUN. Dla testów sprzętowych, których nie da się bezpiecznie wymusić, opisz dowód zastępczy i jego ograniczenia (bez awarii komputera i bez naruszeń prywatności). Przebiegi deweloperskie nie zastępują oficjalnych; kryterium nie zmienia się po niekorzystnym wyniku (§4e).
+3. **Przegląd niezależny — dwie osie:** (A) zgodność z poleceniem, wymaganiami i kryteriami akceptacji; (B) zgodność z architekturą, standardami projektu, bezpieczeństwem i [UNSAFE_INVENTORY](docs/UNSAFE_INVENTORY.md). Domyślnie jeden recenzent ze świeżym kontekstem ocenia obie osie, z osobnymi sekcjami wyników (osie się nie znoszą); dwóch recenzentów tylko przy ryzyku i zakresie uzasadniającym koszt. Raport zwięzły (cel ≈ 400 słów, bez pomijania istotnych ustaleń).
+4. **Retrospektywa:** [docs/procedures/RETRO.md](docs/procedures/RETRO.md) — rekomenduje, nie autoryzuje zmian instrukcji, bramek ani kontraktów; błędy mechaniczne usuwa się testami, nie kolejnymi instrukcjami.
 
 ### 4e. Kryteria przed pomiarem, własne skrypty oceniające i kontrola publikacji (od Task 014)
 

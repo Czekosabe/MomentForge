@@ -155,9 +155,11 @@ try {
     # the child-only limit on compile parallelism (process-scoped environment; the guard's own caller environment is restored below)
     $oldJobs = $env:CARGO_BUILD_JOBS
     $oldGuarded = $env:MF_RESOURCE_GUARDED
+    $oldTimeout = $env:MF_GUARD_TIMEOUT_S
     if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = [string]$CargoJobs }
     $env:MF_RESOURCE_GUARDED = '1'   # tells quality.ps1 / test-gates.ps1 that this guard already ran the precheck
-    try { $child = Start-Process @psi } finally { $env:CARGO_BUILD_JOBS = $oldJobs; $env:MF_RESOURCE_GUARDED = $oldGuarded }
+    $env:MF_GUARD_TIMEOUT_S = [string]$TimeoutSec   # L-241 (Task 031): the child may report its time reserve (informational; 0 = no limit)
+    try { $child = Start-Process @psi } finally { $env:CARGO_BUILD_JOBS = $oldJobs; $env:MF_RESOURCE_GUARDED = $oldGuarded; $env:MF_GUARD_TIMEOUT_S = $oldTimeout }
     $ident = Get-MfProcessIdentity -ProcessId $child.Id
     Write-MfGuardLog -Event 'child-started' -Snapshot $snap -Extra @{ childPid = $child.Id; cargoJobs = $CargoJobs }
     $strikes = 0

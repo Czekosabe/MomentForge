@@ -14,7 +14,7 @@ $guard = Join-Path $PSScriptRoot 'resource-guard.ps1'
 # MF_RESOURCE_GUARDED; inherited here they made G7, G8a and G8b judge the parent's environment instead of their own (9 of 12 PASS when run inside a guard,
 # 12 of 12 directly). The cases now start from a clean environment and the caller's values are restored afterwards. No check is weakened: the guard
 # and quality.ps1 run their full resource precheck in the cases that test it, and the enclosing guard's protection of this process is untouched.
-$savedGuardEnv = @{ MF_RESOURCE_GUARDED = $env:MF_RESOURCE_GUARDED; CARGO_BUILD_JOBS = $env:CARGO_BUILD_JOBS }
+$savedGuardEnv = @{ MF_RESOURCE_GUARDED = $env:MF_RESOURCE_GUARDED; CARGO_BUILD_JOBS = $env:CARGO_BUILD_JOBS; MF_GUARD_TIMEOUT_S = $env:MF_GUARD_TIMEOUT_S }
 Remove-Item -LiteralPath Env:\MF_RESOURCE_GUARDED -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath Env:\CARGO_BUILD_JOBS -ErrorAction SilentlyContinue
 if (-not $StateRoot) { $StateRoot = Join-Path $repo 'perf-results/task015' }
@@ -50,6 +50,7 @@ Set-Content -LiteralPath (Join-Path $kids 'sleep.ps1') -Value 'Start-Sleep -Seco
 Set-Content -LiteralPath (Join-Path $kids 'exit0.ps1') -Value 'exit 0'
 Set-Content -LiteralPath (Join-Path $kids 'exit7.ps1') -Value 'exit 7'
 Set-Content -LiteralPath (Join-Path $kids 'jobs.ps1') -Value 'Write-Output "jobs=$env:CARGO_BUILD_JOBS"'
+Set-Content -LiteralPath (Join-Path $kids 'limit.ps1') -Value 'Write-Output "limit=$env:MF_GUARD_TIMEOUT_S"'
 Set-Content -LiteralPath (Join-Path $kids 'mark1.ps1') -Value "Set-Content -LiteralPath '$mark1' -Value x"
 Set-Content -LiteralPath (Join-Path $kids 'mark2.ps1') -Value "Set-Content -LiteralPath '$mark2' -Value x"
 # first token of -ArgumentList must not start with a dash (the guard's own parameter binder would take it for a parameter name):
@@ -116,6 +117,14 @@ try {
     $r = Invoke-MfGuard @('-Action', 'Run', '-Name', 'g7', '-Class', 'Light', '-StateDir', $sd, '-LogPath', $outLog, '-CargoJobs', '3', '-FilePath', 'pwsh', '-ArgumentList', (Get-MfKidArgs 'jobs.ps1'))
     $txt = if (Test-Path -LiteralPath $outLog) { (Get-Content -LiteralPath $outLog -Raw).Trim() } else { '' }
     Add-MfGuardTestResult 'G7' 'child sees CARGO_BUILD_JOBS=3; this process is unchanged' (($txt -eq 'jobs=3') -and ($env:CARGO_BUILD_JOBS -eq $before)) "child said '$txt'"
+
+    # G9 (Task 031, L-241) the effective time limit reaches the child as MF_GUARD_TIMEOUT_S (informational); the caller's environment is unchanged
+    $sd = Join-Path $scratch 'g9'
+    $outLog9 = Join-Path $kids 'child9.log'
+    $before9 = $env:MF_GUARD_TIMEOUT_S
+    $r = Invoke-MfGuard @('-Action', 'Run', '-Name', 'g9', '-Class', 'Light', '-StateDir', $sd, '-LogPath', $outLog9, '-TimeoutSec', '77', '-FilePath', 'pwsh', '-ArgumentList', (Get-MfKidArgs 'limit.ps1'))
+    $txt9 = if (Test-Path -LiteralPath $outLog9) { (Get-Content -LiteralPath $outLog9 -Raw).Trim() } else { '' }
+    Add-MfGuardTestResult 'G9' 'child sees MF_GUARD_TIMEOUT_S=77; this process is unchanged' (($txt9 -eq 'limit=77') -and ($env:MF_GUARD_TIMEOUT_S -eq $before9)) "child said '$txt9'"
 
     # G8 quality.ps1 does not start ANY check when the resource precheck fails (exit 2, BLOCKED); negative control: the
     # same call without the impossible criterion is not blocked by RES-01 (only the Q-21 line is inspected, -Only Q-03 = cheap logo check)

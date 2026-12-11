@@ -85,6 +85,7 @@ fn cfg(
         audio_write_limit_bytes: None,
         hold_writer_until_source_done: false,
         audio_drift_correction: true,
+        audio_placement_smoothing: true,
     }
 }
 

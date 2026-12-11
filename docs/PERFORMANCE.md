@@ -495,3 +495,17 @@ CAP-28-G: CPU potoku 9,7 → 12,2 % jednego rdzenia (limit +5 pp), worker prywat
 ## Task 029 — przechwytywanie dźwięku własnych procesów testowych (informacja; zamrożona generacja `aud-g3`, jedna maszyna, nie izolowana)
 
 Długi przebieg A/V 1080p60, 280 s, dwie ścieżki process loopback (próbkowanie ≈ 1 s, `Get-Process`): pracownik nagrywający ≈ 14,8 % jednego rdzenia (z obrazem 1080p60), pamięć prywatna 82,6 → 90,7 MiB (jeden skok, potem płasko; nachylenie 0,31 MiB/min), uchwyty 396–401, wątki ≈ 21; koder ≈ 17,8 % rdzenia; generatory ≤ 0,05 %. Synchronizacja ścieżek −7,5 ms (maks. 10 ms), A/V +9,0 ms (maks. 10,5 ms), dryf ≤ 0,13 ms w 280 s. Aktywacja źródła ≈ 15 ms; opóźnienie odczytu pakietu ≈ 10 ms. Wyniki: `perf-results/task029/official/` (poza Git); raport: [PROCESS_AUDIO_CAPTURE.md](phases/PROCESS_AUDIO_CAPTURE.md).
+
+## Task 031 — koszt wygładzania zdarzeń umieszczenia (informacja; zamrożona generacja `aud-g5`, jedna maszyna, nie izolowana)
+
+- **Bench** (`B-bench-correction`, kompilacja release, 600 s audio, 725 zdarzeń, 2500 ppm): bez wygładzania 0,0255 s CPU (0,0042 % rdzenia), z wygładzaniem 0,0487 s (0,0081 % rdzenia; 348 000 ramek w rampach). Dla porównania korekcja dryfu: 1,53 s (0,25 %).
+- **Pamięć:** ≤ 960 ramek kopii na jedno przenikanie plus dziennik zdarzeń ≤ 256 wpisów (stałe ograniczenia w kodzie). Pamięć prywatna pracownika w przebiegach `P-*`: 35,0–35,7 MiB, z wygładzaniem i bez — bez mierzalnej różnicy.
+- **Opóźnienie:** 0. Wygładzanie zmienia wyłącznie ramki wstrzymane (HOLD 500 ms), więc nie przesuwa chwili zapisu.
+- **Jakość** (zdekodowany plik, AAC 128k; dB poniżej odniesienia w pasmach obcych ról):
+
+| Zdarzenia | Twarde | Wygładzone |
+|---|---|---|
+| nakładania | 43,0–44,3 dB | 85,5–90,1 dB |
+| luki | 38,0–39,6 dB | 50,3–52,5 dB |
+
+  Na poziomie próbek luki osiągają 86–88 dB, co wskazuje na artefakt kodeka (L-242). Szczegóły: [raport Task 031 §9](phases/AUDIO_QUALITY_SOURCE_TRUST.md).

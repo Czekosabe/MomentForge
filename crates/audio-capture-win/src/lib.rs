@@ -157,5 +157,33 @@ pub fn track_json(t: &recording_core::audio::AudioTrackReport) -> String {
         f.sample_count,
         if f.clock.is_empty() { "null" } else { &f.clock },
     );
-    format!("{},{extra}}}", &base[..base.len() - 1])
+    // Task 031 (L-240): placement smoothing and the bounded placement event log (frame positions on the track timeline)
+    let events: Vec<String> = t
+        .placement_events
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"kind\":\"{}\",\"at_frame\":{},\"frames\":{},\"smoothed\":{}}}",
+                match e.kind {
+                    recording_core::audio::PlacementEventKind::Gap => "gap",
+                    recording_core::audio::PlacementEventKind::Overlap => "overlap",
+                    recording_core::audio::PlacementEventKind::Loss => "loss",
+                },
+                e.at_frame,
+                e.frames,
+                e.smoothed_frames
+            )
+        })
+        .collect();
+    let smooth = format!(
+        "\"smoothing\":{{\"fade_outs\":{},\"fade_ins\":{},\"crossfades\":{},\"frames\":{},\"short\":{},\"events_dropped\":{}}},\"placement_events\":[{}]",
+        c.smoothing_fade_outs,
+        c.smoothing_fade_ins,
+        c.smoothing_crossfades,
+        c.smoothing_frames,
+        c.smoothing_short,
+        c.placement_events_dropped,
+        events.join(",")
+    );
+    format!("{},{extra},{smooth}}}", &base[..base.len() - 1])
 }

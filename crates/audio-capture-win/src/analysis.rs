@@ -20,7 +20,7 @@ pub const ROLE_HZ: [(&str, f64); 4] = [("A", 500.0), ("B", 1370.0), ("C", 3110.0
 pub const NOISE_HZ: f64 = 2330.0;
 pub const CLICK_HZ: f64 = 6000.0;
 const RATE: f64 = 48_000.0;
-const WIN: usize = 4800;
+pub const WIN: usize = 4800;
 
 /// Amplitude (dBFS) of the component at `hz` in `x` (Hann window, Goertzel).
 #[must_use]

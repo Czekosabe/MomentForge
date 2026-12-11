@@ -7,11 +7,12 @@
 //!                 (--src-label L --src-pid P --src-created FILETIME --src-exe PATH --src-sha SHA256)+     one group per track, in track order
 //!                 [--seconds 10] [--fps 30] [--video synthetic|window] [--w 640 --h 360]
 //!                 [--win-pid P --win-hwnd H --win-created FILETIME --win-nonce N] [--encoder nvenc|amf|openh264] [--kbps 4000] [--queue-packets 512]
-//!                 [--sim-source SPEC]... [--no-drift-correction]
+//!                 [--sim-source SPEC]... [--no-drift-correction] [--no-placement-smoothing]
 //! ```
 //! Task 030: `--sim-source` adds a track from a fully SIMULATED source with its own clock (`recording_core::audio_sim`; the spec is documented there),
 //! after the captured tracks - the controlled stand-in for an independent clock and for faults; its markers run on QPC. `--no-drift-correction` records
 //! with placement only (the control measurement of the correction).
+//! Task 031: `--no-placement-smoothing` writes placement events as hard cuts (the comparison measurement of L-240; smoothing is on by default).
 //! The parent of this worker is the controller: every source must be a child of it (controlled origin). Control: one line `STOP` on stdin ends the
 //! recording in an orderly way (end of stdin too). Output: `REFUSED <why>` (nothing recorded), `STARTED pid=..`, `ENDED <json>`. Exit code: 0 = finished
 //! without a fault and every track accounted, 1 = ended with a fault, 2 = bad command line, 3 = refused.
@@ -245,6 +246,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             .map_err(|_| "--audio-write-limit: invalid number")?,
         hold_writer_until_source_done: false,
         audio_drift_correction: !args.iter().any(|a| a == "--no-drift-correction"),
+        // Task 031 (L-240): placement smoothing is on unless the comparison measurement of plain placement asks for it to be off
+        audio_placement_smoothing: !args.iter().any(|a| a == "--no-placement-smoothing"),
     };
     println!("STARTED pid={} tracks={n} size={w}x{h}", std::process::id());
     let r = match run_live_with_audio(&cfg, video, feeds) {
