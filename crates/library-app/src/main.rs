@@ -9,6 +9,7 @@
 //!        [--ui-review DIR] [--window-size WxH] [--ffmpeg-dir DIR] [--editor-selftest FILE]
 //!        [--rec-ffmpeg FFMPEG.EXE] [--rec-worker MF-REC-WORKER.EXE] [--rec-out DIR] [--rec-scope own:<pid>:<created>[+...]|session] [--rec-event-log FILE]
 //!        [--rec-seconds 1..300] [--rec-encoder nvenc|amf|openh264] [--rec-fps N]   (Task 034: the window picker, "Nagrywanie okna")
+//!        | --hotkey-probe   (Task 035: test tool of the global hotkeys in an own process; F13-F24 combinations only)
 //!        | --io-probe FILE... [--out FILE]
 //!        | --render-probe none|wgpu|empty [--backend default|dx12|vulkan|gl] [--idle-secs S] [--anim-secs S] [--out FILE]` (`--ui-review`: scripted review of this window with screenshots of the window only; use synthetic data)
 //! Without `--bench` it is an interactive window. Data lives in `%LOCALAPPDATA%\MomentForge` (Known Folder) unless `--data-dir DIR` (structured
@@ -26,6 +27,10 @@ mod editor_ui;
 mod explorer;
 mod export_ui;
 mod fswatch;
+mod hotkey_probe;
+mod hotkey_sys;
+mod hotkey_ui;
+mod hotkeys;
 mod ioprobe;
 mod memprofile;
 mod org_ui;
@@ -260,6 +265,11 @@ fn main() -> eframe::Result {
         .and_then(|i| std::env::args().nth(i + 1))
     {
         std::process::exit(memprofile::run(&mode));
+    }
+    // test tool of the global hotkeys (Task 035): real registrations in an own process without a window, see `hotkey_probe`; it posts only to its
+    // own registrar thread (L-260: no mode of this executable posts to a thread given from outside)
+    if std::env::args().any(|a| a == "--hotkey-probe") {
+        std::process::exit(hotkey_probe::run());
     }
     // read-volume probe of the thumbnail path (L-57), see `ioprobe`
     if std::env::args().any(|a| a == "--io-probe") {

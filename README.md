@@ -86,13 +86,17 @@ Gdy dźwięk źródła musi zostać dopasowany do osi czasu (luka — wstawiona 
 
 Gra, wybrane okno i wybrany monitor korzystają z jednego opisu źródła i jednego silnika nagrywania: wykrycie, świadomy wybór, zgoda (domyślnie odmowa), start, utrata i zakończenie są rozdzielonymi krokami, a utracone źródło nigdy nie jest zastępowane innym oknem ani monitorem. W tym etapie nagrywać można **wyłącznie okna własnych procesów testowych**; monitor i gra mają tylko kontrakt (bez przechwytywania), listy okien użytkownika jeszcze nie ma. Wybór właściwego okna potwierdzono na zdekodowanych plikach (generacja `src-g2`: 130 PASS / 0 FAIL, w tym regresja 1080p60); regresję dźwięku potwierdzono tylko częściowo, przebiegiem deweloperskim (D-242). Szczegóły: [raport Task 033](docs/phases/COMMON_SOURCE_MODEL.md), [ADR 0065](docs/adr/0065-common-capture-source-model.md).
 
-### Wybór okna i ręczne nagrywanie (Task 034, Phase 06-G; kandydat rozwojowy — **przed oceną koordynatora, sprawdzone wyłącznie na własnych oknach testowych**)
+### Wybór okna i ręczne nagrywanie (Task 034, Phase 06-G; commit 32 — **sprawdzone wyłącznie na własnych oknach testowych**)
 
 W `mf-library` przycisk „Nagrywanie okna” otwiera listę okien (ikona, tytuł, aplikacja i rozróżnienie okien jednej aplikacji). Zaznaczenie okna niczego nie nagrywa; nagranie zaczyna dopiero „Rozpocznij nagrywanie”, a stan „Nagrywanie” pojawia się po otrzymaniu pierwszego obrazu. Nagrywany jest wyłącznie obraz wybranego okna (bez dźwięku), także gdy jest zasłonięte; po zamknięciu, ponownym utworzeniu lub długiej minimalizacji okna nagranie kończy się i nie przechodzi na inne okno ani monitor. Okno jest rozpoznawane po procesie, czasie jego uruchomienia, uchwycie, klasie i pliku programu — nie po tytule. Ograniczenia tego etapu: jedno nagranie naraz, do 300 s, plik nie trafia automatycznie do biblioteki; pełna lista okien sesji nie była jeszcze testowana na rzeczywistych aplikacjach. Szczegóły: [raport](docs/phases/WINDOW_PICKER.md).
 
+### Konfigurowalne skróty globalne (Task 035, Phase 06-I; commit 33 — **bez dowodu fizycznego naciśnięcia i bez testu w grach**)
+
+Panel „Skróty klawiszowe” w `mf-library`: główny przełącznik (domyślnie wyłączony — skróty trzeba świadomie włączyć), zmiana kombinacji, wyłączenie pojedynczej akcji, przywrócenie domyślnych przypisań i czytelny stan rejestracji (także konflikt z inną aplikacją — bez zastępowania cudzych skrótów). Na razie jedna akcja: rozpoczęcie i zatrzymanie nagrywania wybranego okna — skrót przechodzi przez te same kontrole co przycisk (bez wybranego okna nagranie się nie zaczyna). Rejestracja przez standardowy mechanizm Windows, bez odczytu innych klawiszy. Sprawdzono rzeczywistą rejestrację, konflikty i zwolnienie między własnymi procesami oraz obsługę skrótu przy zminimalizowanym oknie; fizycznego naciśnięcia podczas gry nie testowano. Szczegóły: [raport](docs/phases/GLOBAL_HOTKEYS.md).
+
 ### Planowane (jeszcze nieimplementowane)
 
-Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
+Pełna obsługa języka polskiego i angielskiego (wybór według języka Windows i ręcznie w ustawieniach; dziś interfejs jest tylko po polsku), wybrany monitor jako źródło, dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
 
 ## Roadmapa
 
@@ -104,7 +108,7 @@ Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi
 | 03 | Odtwarzacz | Faza 03-A i 03-A2/B wykonane jako checkpointy rozwojowe; nieukończona (PLY-13R-V FAIL, LIB-14R2 FAIL; HEVC tylko przez `mf-playtool`, eksperymentalnie) |
 | 04 | Edytor klipów | Fazy 04-A i 04-B wykonane jako checkpointy rozwojowe; nieukończona (EDIT-14: FAIL w historii) |
 | 05 | Silnik eksportu | Faza 05-A wykonana jako checkpoint rozwojowy (limit rozmiaru pliku); nieukończona |
-| 06 | Silnik nagrywania | W toku: kroki 06-A…06-D i Task 031 jako kandydaci rozwojowi (źródła syntetyczne, własne okno testowe, dźwięk własnych procesów testowych); bez gier i mikrofonu |
+| 06 | Silnik nagrywania | W toku: kroki 06-A…06-D, Task 031, 06-F (model źródła), 06-G (wybór okna), 06-I (skróty globalne) jako kandydaci rozwojowi (źródła syntetyczne, własne okna i procesy testowe); bez gier, monitora i mikrofonu |
 | 07 | Instant Replay | Planowana |
 | 08 | Wydajność i niezawodność | Planowana |
 | 09 | Wydanie i integracje | Planowana |

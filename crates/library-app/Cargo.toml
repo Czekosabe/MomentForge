@@ -11,6 +11,12 @@ default-run = "mf-library"
 name = "mf-library"
 path = "src/main.rs"
 
+# Task 035 (L-260): TEST TOOL ONLY, never started by the product and not part of a product distribution - posts one WM_HOTKEY to the registrar
+# thread of an own mf-library under test after verifying the target (image next to the tool, same parent, thread of that process).
+[[bin]]
+name = "mf-hotkey-post"
+path = "src/bin/mf-hotkey-post.rs"
+
 [dependencies]
 library = { path = "../library", version = "0.0.0" }
 media-core = { path = "../media-core", version = "0.0.0" }
@@ -44,11 +50,15 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     # Task 017-V (L-129): events for overlapped directory notifications; feature flag of the pinned package, no new package
     "Win32_System_Threading",
+    # Task 035 (L-260): parent process ids for the target check of the test tool mf-hotkey-post; feature flag of the pinned package, no new package
+    "Win32_System_Diagnostics_ToolHelp",
     # Task 023: the local UTC offset for "last N days" and month groups (GetTimeZoneInformation); feature flag of the pinned package, no new package
     "Win32_System_Time",
     "Win32_System_Com",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    # Task 035 (ADR 0067): RegisterHotKey/UnregisterHotKey of the global hotkeys; feature flag of the pinned package, no new package
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

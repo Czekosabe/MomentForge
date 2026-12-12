@@ -462,6 +462,8 @@ pub struct App {
     about: crate::about::About,
     /// Task 034: the window picker ("Nagrywanie okna").
     recorder: crate::recorder_ui::Recorder,
+    /// Task 035 (ADR 0067): the global hotkeys (settings panel + dispatcher); nothing is registered unless the settings switch hotkeys on.
+    hotkeys: crate::hotkey_ui::HotkeyPanel,
     /// State of the seek-series benchmark.
     seek_series: SeekSeries,
     /// Time of the last fast preview seek sent while the seek bar is dragged (Task 020: at most one every 120 ms).
@@ -652,6 +654,7 @@ impl App {
             filters_open: false,
             about: crate::about::About::default(),
             recorder: crate::recorder_ui::Recorder::new(args.recorder.clone()),
+            hotkeys: crate::hotkey_ui::HotkeyPanel::new(&args.dirs.settings),
             seek_series: SeekSeries::default(),
             seek_preview_at: None,
             ui_master: (1.0, false),
@@ -1554,6 +1557,13 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 .clicked()
             {
                 self.recorder.toggle();
+            }
+            if ui
+                .button("Skróty klawiszowe")
+                .on_hover_text("Globalne skróty klawiszowe: przypisania, włączanie i wyłączanie")
+                .clicked()
+            {
+                self.hotkeys.toggle();
             }
             if ui
                 .button("O programie")
@@ -4156,9 +4166,43 @@ fn paint_star(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
 }
 
 impl eframe::App for App {
+    /// Runs before every frame and also while the window is hidden or minimised (eframe calls it after `request_repaint`, which the hotkey
+    /// registrar thread sends with every trigger): global hotkeys work while MomentForge is in the background (Task 035, ADR 0067 §6).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for action in self.hotkeys.poll(ctx) {
+            match action {
+                crate::hotkeys::HotkeyAction::ToggleRecording => {
+                    self.recorder.command(
+                        crate::recorder_ui::RecCommand::Toggle,
+                        crate::recorder_ui::CommandOrigin::Hotkey,
+                        ctx,
+                    );
+                }
+                // not implemented: never registered, so never triggered (ADR 0067 §1)
+                crate::hotkeys::HotkeyAction::SaveReplay
+                | crate::hotkeys::HotkeyAction::ToggleReplay
+                | crate::hotkeys::HotkeyAction::ToggleMicMute => {}
+            }
+        }
+        for (kind, fields) in self.hotkeys.take_log() {
+            self.recorder.log_event(&kind, &fields);
+        }
+        self.recorder.pump();
+    }
+
+    /// Program end: the global hotkeys are released (bounded wait) and the result goes to the event log (REQ-HKY-05).
+    fn on_exit(&mut self) {
+        self.hotkeys.shutdown();
+        for (kind, fields) in self.hotkeys.take_log() {
+            self.recorder.log_event(&kind, &fields);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t_start = Instant::now();
         let ctx = ui.ctx().clone();
+        // while a hotkey combination is edited, its keys are read (and consumed) here, before any other shortcut of the window sees them
+        self.hotkeys.capture_keys(&ctx);
         if self.rec.on
             && let Some(l) = self.last_start
         {
@@ -4268,6 +4312,7 @@ impl eframe::App for App {
         }
         self.about.show(ui.ctx());
         self.recorder.show(ui.ctx());
+        self.hotkeys.show(ui.ctx());
         let left_r = egui::Panel::left("folders")
             .default_size(230.0)
             .show(ui, |ui| self.folder_panel(ui))

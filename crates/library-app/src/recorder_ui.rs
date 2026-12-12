@@ -12,6 +12,11 @@
 //! * titles, icons and image paths are shown on screen only: the optional event log (`--rec-event-log`) contains states, process ids and handles.
 //!
 //! One recording at a time, at most [`MAX_SECONDS`] seconds; the list holds at most `window_list::MAX_ENTRIES` entries.
+//!
+//! Task 035 (ADR 0067 §6): the buttons and the global hotkey use ONE action contract, [`Recorder::command`]: `Start` and `Stop` from the buttons,
+//! `Toggle` from the hotkey. All of them go through the same start check, the same fresh description of the chosen window and the same worker
+//! with `UserSelectedWindowPolicy`; the hotkey has no start path of its own. `Toggle` is ignored while starting or stopping, and hotkey commands
+//! closer than [`HOTKEY_MIN_INTERVAL`] to the previous accepted one are ignored (counted in the event log).
 
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
@@ -33,6 +38,56 @@ pub const GRACE_MS: u64 = 5000;
 const MAX_WORKER_LINES: usize = 64;
 /// At most this many events are written to the event log of one run.
 const MAX_LOG_EVENTS: usize = 20_000;
+/// The shortest time between two accepted hotkey commands (a burst of `WM_HOTKEY` is one command).
+pub const HOTKEY_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the user asks the recorder to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecCommand {
+    Start,
+    Stop,
+    /// Start when nothing is recorded, stop when a recording runs (the hotkey).
+    Toggle,
+}
+
+/// Where a command came from (event log; the hotkey gets the burst protection and a visible refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandOrigin {
+    Button,
+    Hotkey,
+}
+
+impl CommandOrigin {
+    fn key(self) -> &'static str {
+        match self {
+            CommandOrigin::Button => "button",
+            CommandOrigin::Hotkey => "hotkey",
+        }
+    }
+}
+
+/// What a command did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// The worker was started (the state is "Uruchamianie…" until the first picture).
+    Started,
+    StopRequested,
+    /// Not started: the reason in Polish (also shown as the state).
+    Refused(String),
+    /// Nothing done: why.
+    Ignored(&'static str),
+}
+
+impl CommandOutcome {
+    fn key(&self) -> &'static str {
+        match self {
+            CommandOutcome::Started => "started",
+            CommandOutcome::StopRequested => "stop-requested",
+            CommandOutcome::Refused(_) => "refused",
+            CommandOutcome::Ignored(w) => w,
+        }
+    }
+}
 
 /// Configuration from the command line.
 #[derive(Debug, Clone)]
@@ -133,6 +188,8 @@ pub struct Recorder {
     log_events: usize,
     t0: Instant,
     run_no: u32,
+    /// The last accepted hotkey command (burst protection).
+    last_hotkey: Option<Instant>,
 }
 
 impl Recorder {
@@ -160,6 +217,7 @@ impl Recorder {
             log_events: 0,
             t0: Instant::now(),
             run_no: 0,
+            last_hotkey: None,
         }
     }
 
@@ -168,6 +226,102 @@ impl Recorder {
         self.event("window", &format!("\"open\":{}", self.open));
         if self.open {
             self.refresh_pending = true;
+        }
+    }
+
+    /// An event of another part of the window (hotkeys) in the same event log; the fields are JSON members without titles or key presses.
+    pub fn log_event(&mut self, kind: &str, fields: &str) {
+        self.event(kind, fields);
+    }
+
+    /// The one action contract of the buttons and the hotkey (ADR 0067 §6). Every start goes through [`Recorder::start_blocker`] and
+    /// [`Recorder::start`] (fresh description of the chosen window, the worker with the selection policy, identity proof and one-time grant).
+    pub fn command(
+        &mut self,
+        cmd: RecCommand,
+        origin: CommandOrigin,
+        ctx: &egui::Context,
+    ) -> CommandOutcome {
+        let outcome = self.command_inner(cmd, origin, ctx);
+        let c = match cmd {
+            RecCommand::Start => "start",
+            RecCommand::Stop => "stop",
+            RecCommand::Toggle => "toggle",
+        };
+        self.event(
+            "command",
+            &format!(
+                "\"cmd\":\"{c}\",\"origin\":\"{}\",\"outcome\":\"{}\"",
+                origin.key(),
+                outcome.key()
+            ),
+        );
+        outcome
+    }
+
+    fn command_inner(
+        &mut self,
+        cmd: RecCommand,
+        origin: CommandOrigin,
+        ctx: &egui::Context,
+    ) -> CommandOutcome {
+        if origin == CommandOrigin::Hotkey
+            && self
+                .last_hotkey
+                .is_some_and(|t| t.elapsed() < HOTKEY_MIN_INTERVAL)
+        {
+            return CommandOutcome::Ignored("ignored-burst");
+        }
+        let resolved = match cmd {
+            RecCommand::Toggle => match (&self.state, self.session.is_some()) {
+                // a refusal whose worker has not exited yet is also a transition: a toggle must not turn it into a stop and hide the reason
+                (RecState::Starting | RecState::Stopping, _) | (RecState::Refused { .. }, true) => {
+                    return CommandOutcome::Ignored("ignored-transition");
+                }
+                (_, true) => RecCommand::Stop,
+                (_, false) => RecCommand::Start,
+            },
+            c => c,
+        };
+        if origin == CommandOrigin::Hotkey {
+            self.last_hotkey = Some(Instant::now());
+        }
+        match resolved {
+            RecCommand::Stop => {
+                if self.session.as_ref().is_some_and(|s| s.stdin.is_some()) {
+                    self.stop();
+                    CommandOutcome::StopRequested
+                } else {
+                    CommandOutcome::Ignored("ignored-no-recording")
+                }
+            }
+            _ => {
+                if let Some(why) = self.start_blocker() {
+                    if origin == CommandOrigin::Hotkey {
+                        // the reason must be visible: the window opens (nothing else is chosen, nothing starts)
+                        self.set_state(RecState::Refused {
+                            why: format!("Skrót klawiszowy: {why}"),
+                            detail: String::new(),
+                        });
+                        if !self.open {
+                            self.toggle();
+                        }
+                    }
+                    return CommandOutcome::Refused(why);
+                }
+                self.start(ctx);
+                match &self.state {
+                    RecState::Starting => CommandOutcome::Started,
+                    RecState::Refused { why, .. } => {
+                        let why = why.clone();
+                        if origin == CommandOrigin::Hotkey && !self.open {
+                            self.toggle();
+                        }
+                        CommandOutcome::Refused(why)
+                    }
+                    _ => CommandOutcome::Refused("Nagrywanie nie zostało rozpoczęte.".into()),
+                }
+            }
         }
     }
 
@@ -475,8 +629,8 @@ impl Recorder {
         }
     }
 
-    /// Takes the worker's lines and turns them into the shown state.
-    fn pump(&mut self) {
+    /// Takes the worker's lines and turns them into the shown state (also called from `App::logic` while the window is hidden).
+    pub fn pump(&mut self) {
         let mut msgs = Vec::new();
         if let Some(s) = self.session.as_mut() {
             loop {
@@ -653,11 +807,11 @@ impl Recorder {
                 }
             }
             Some(Action::Start) => {
-                if self.start_blocker().is_none() {
-                    self.start(ctx);
-                }
+                self.command(RecCommand::Start, CommandOrigin::Button, ctx);
             }
-            Some(Action::Stop) => self.stop(),
+            Some(Action::Stop) => {
+                self.command(RecCommand::Stop, CommandOrigin::Button, ctx);
+            }
             None => {}
         }
         if !open {
@@ -953,6 +1107,58 @@ mod tests {
     fn start_needs_a_selection_of_an_available_window() {
         let r = Recorder::new(cfg());
         assert!(r.start_blocker().unwrap().contains("wybierz okno"));
+    }
+
+    #[test]
+    fn the_hotkey_uses_the_button_contract_refuses_without_a_choice_and_ignores_bursts() {
+        let ctx = egui::Context::default();
+        let mut r = Recorder::new(cfg());
+        // no window chosen: refused with the reason, the window opens, nothing is chosen or started
+        let o = r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx);
+        assert!(
+            matches!(o, CommandOutcome::Refused(ref w) if w.contains("wybierz okno")),
+            "{o:?}"
+        );
+        assert!(
+            matches!(r.state, RecState::Refused { ref why, .. } if why.starts_with("Skrót klawiszowy"))
+        );
+        assert!(r.open && r.selected.is_none() && r.session.is_none());
+        // a second press right after it is one burst
+        assert_eq!(
+            r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx),
+            CommandOutcome::Ignored("ignored-burst")
+        );
+        // the button: the same check, but no window is opened for it and no burst rule
+        let mut b = Recorder::new(cfg());
+        assert!(matches!(
+            b.command(RecCommand::Start, CommandOrigin::Button, &ctx),
+            CommandOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            b.command(RecCommand::Start, CommandOrigin::Button, &ctx),
+            CommandOutcome::Refused(_)
+        ));
+        assert!(!b.open);
+        assert_eq!(
+            b.command(RecCommand::Stop, CommandOrigin::Button, &ctx),
+            CommandOutcome::Ignored("ignored-no-recording")
+        );
+        // while starting or stopping the hotkey toggles nothing
+        let mut s = Recorder::new(cfg());
+        for st in [RecState::Starting, RecState::Stopping] {
+            s.state = st;
+            s.last_hotkey = None;
+            assert_eq!(
+                s.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx),
+                CommandOutcome::Ignored("ignored-transition")
+            );
+        }
+        // after the interval the hotkey is taken again
+        r.last_hotkey = Some(Instant::now() - HOTKEY_MIN_INTERVAL - Duration::from_millis(1));
+        assert!(matches!(
+            r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx),
+            CommandOutcome::Refused(_)
+        ));
     }
 
     #[test]

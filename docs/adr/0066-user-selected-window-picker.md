@@ -1,6 +1,6 @@
 # ADR 0066 — Wybór okna przez użytkownika (Window Picker): lista okien, tożsamość okna bez nonce, polityka `UserSelectedWindowPolicy` (D-243, D-244)
 
-Status: **PODJĘTY W FAZIE** (agent, Task 034 / Phase 06-G, 2026-12-11); **kierunek zaakceptowany przez koordynatora wyłącznie w ograniczonym, rzeczywiście zweryfikowanym zakresie** (2026-12-12, D-245) — bez deklaracji pełnej obsługi dowolnych okien Windows i bez bezwarunkowej gwarancji ich tożsamości; L-234, L-252 i L-254 otwarte; akceptacja Task 034 — po bramkach końcowych. Rozszerza [ADR 0065](0065-common-capture-source-model.md) (wspólny model źródła) o okna wskazane przez użytkownika; slot, silnik i odmowy monitora oraz gry bez zmian.
+Status: **PODJĘTY W FAZIE** (agent, Task 034 / Phase 06-G, 2026-12-11); **kierunek zaakceptowany przez koordynatora wyłącznie w ograniczonym, rzeczywiście zweryfikowanym zakresie** (2026-12-12, D-245) — bez deklaracji pełnej obsługi dowolnych okien Windows i bez bezwarunkowej gwarancji ich tożsamości; L-234, L-252 i L-254 otwarte; **Task 034 zaakceptowany i opublikowany jako commit 32 `8a0be12` (D-246, 2026-12-12)**; L-252 pozostaje warunkiem przed dopuszczeniem ręcznego przechwytywania dowolnych okien do ogólnego użytku. Rozszerza [ADR 0065](0065-common-capture-source-model.md) (wspólny model źródła) o okna wskazane przez użytkownika; slot, silnik i odmowy monitora oraz gry bez zmian.
 
 ## Kontekst
 
