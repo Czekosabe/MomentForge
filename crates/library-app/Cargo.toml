@@ -23,6 +23,11 @@ editor = { path = "../editor", version = "0.0.0" }
 # Phase 05-A: the export model (request, capability table, size budget); pure std
 export-core = { path = "../export-core", version = "0.0.0" }
 player-ffmpeg = { path = "../player-ffmpeg", version = "0.0.0" }
+# Task 034 (ADR 0066): the window picker - the window list and identity of the capture crate (no capture is opened in this process), the source model
+# types, and the Job object that ends the recording worker with this window. Workspace crates only, no new package.
+capture-win = { path = "../capture-win", version = "0.0.0" }
+recording-core = { path = "../recording-core", version = "0.0.0" }
+proc-job = { path = "../proc-job", version = "0.0.0" }
 # Same pins as the UI PoC (Task 008): eframe/egui 0.37.0 with its own wgpu. No bundled fonts: the system UI font is loaded at run time.
 eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "accesskit"] }
 # Reused as they are (not modified): the limited H.264 player and own-process counters (Task 006/007), JSON writer of the harness.

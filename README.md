@@ -82,6 +82,14 @@ Każda ścieżka dźwięku śledzi tempo swojego źródła i — gdy zegar źró
 
 Gdy dźwięk źródła musi zostać dopasowany do osi czasu (luka — wstawiona cisza, nakładanie — odrzucone ramki, utrata źródła), krawędzie są łagodzone krótkimi rampami 10 ms zbudowanymi wyłącznie z próbek tej samej ścieżki: cisza luki pozostaje ciszą, utrata danych jest nadal liczona i zapisywana, po utracie źródła nic nie trafia do nagrania, a bez takich zdarzeń dźwięk przechodzi bit w bit. Na pliku AAC 128 kb/s pozostaje artefakt kodeka przy lukach (≈ 50 dB poniżej sygnału; udokumentowane ograniczenie L-242); próg izolacji niezależnych źródeł pozostaje 60 dB.
 
+### Wspólny model źródła przechwytywania (Task 033, Phase 06-F; commit 31 — **model, nie wybór okien użytkownika**)
+
+Gra, wybrane okno i wybrany monitor korzystają z jednego opisu źródła i jednego silnika nagrywania: wykrycie, świadomy wybór, zgoda (domyślnie odmowa), start, utrata i zakończenie są rozdzielonymi krokami, a utracone źródło nigdy nie jest zastępowane innym oknem ani monitorem. W tym etapie nagrywać można **wyłącznie okna własnych procesów testowych**; monitor i gra mają tylko kontrakt (bez przechwytywania), listy okien użytkownika jeszcze nie ma. Wybór właściwego okna potwierdzono na zdekodowanych plikach (generacja `src-g2`: 130 PASS / 0 FAIL, w tym regresja 1080p60); regresję dźwięku potwierdzono tylko częściowo, przebiegiem deweloperskim (D-242). Szczegóły: [raport Task 033](docs/phases/COMMON_SOURCE_MODEL.md), [ADR 0065](docs/adr/0065-common-capture-source-model.md).
+
+### Wybór okna i ręczne nagrywanie (Task 034, Phase 06-G; kandydat rozwojowy — **przed oceną koordynatora, sprawdzone wyłącznie na własnych oknach testowych**)
+
+W `mf-library` przycisk „Nagrywanie okna” otwiera listę okien (ikona, tytuł, aplikacja i rozróżnienie okien jednej aplikacji). Zaznaczenie okna niczego nie nagrywa; nagranie zaczyna dopiero „Rozpocznij nagrywanie”, a stan „Nagrywanie” pojawia się po otrzymaniu pierwszego obrazu. Nagrywany jest wyłącznie obraz wybranego okna (bez dźwięku), także gdy jest zasłonięte; po zamknięciu, ponownym utworzeniu lub długiej minimalizacji okna nagranie kończy się i nie przechodzi na inne okno ani monitor. Okno jest rozpoznawane po procesie, czasie jego uruchomienia, uchwycie, klasie i pliku programu — nie po tytule. Ograniczenia tego etapu: jedno nagranie naraz, do 300 s, plik nie trafia automatycznie do biblioteki; pełna lista okien sesji nie była jeszcze testowana na rzeczywistych aplikacjach. Szczegóły: [raport](docs/phases/WINDOW_PICKER.md).
+
 ### Planowane (jeszcze nieimplementowane)
 
 Dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).

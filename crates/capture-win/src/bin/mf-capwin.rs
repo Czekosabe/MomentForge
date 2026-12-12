@@ -10,6 +10,9 @@
 //!   application re-creates its window); its pictures carry a different number range (`--index-base` + 0x0100_0000) and it prints `RECREATED hwnd=..`.
 //! * `--index-base N` (Task 033) adds N to every painted picture number, so that the pictures of two test windows can be told apart in a recording.
 //! * It ends on its own after `--seconds` (hard cap 400). Prints `READY pid=.. hwnd=.. nonce=..` when the first picture is painted and a `DONE {json}`.
+//! * Task 034 (window picker tests): `--second-window` (GDI only) opens a SECOND window of the same class and the SAME title in the same process, 40 px lower
+//!   right, whose pictures carry `--index-base` + 0x0200_0000; it prints `READY2 hwnd=..` and is not affected by `--script`. `--icon` gives the window class
+//!   the standard application icon (so that the picker shows an icon).
 #![allow(unsafe_code)]
 
 use capture_win::arg_value;
@@ -40,10 +43,10 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassExW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDI_APPLICATION, LoadIconW,
+    MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    TranslateMessage, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
 };
 
 /// # Safety
@@ -420,12 +423,18 @@ fn main() {
     wc.lpfnWndProc = Some(wnd_proc);
     wc.hInstance = hinst;
     wc.lpszClassName = class.as_ptr();
+    if args.iter().any(|a| a == "--icon") {
+        // SAFETY: a standard system icon (no module handle); the shared handle is never destroyed.
+        let icon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        wc.hIcon = icon;
+        wc.hIconSm = icon;
+    }
     // SAFETY: `wc` is fully initialised and `class` (NUL-terminated) outlives the registration.
     if unsafe { RegisterClassExW(&wc) } == 0 {
         eprintln!("RegisterClassExW failed");
         std::process::exit(2);
     }
-    let create = || -> HWND {
+    let create_at = |x: i32, y: i32| -> HWND {
         // SAFETY: the class was registered above; `class`/`title` are NUL-terminated and live through the call; null parent/menu/param are allowed.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -453,7 +462,22 @@ fn main() {
         }
         hwnd
     };
+    let create = || create_at(x, y);
     let mut hwnd = create();
+    let second_window = args.iter().any(|a| a == "--second-window");
+    if second_window && use_d3d {
+        eprintln!("--second-window is supported by the GDI renderer only");
+        std::process::exit(2);
+    }
+    let mut second = second_window.then(|| Painter {
+        hwnd: create_at(x + 40, y + 40),
+        w,
+        h,
+        buf: vec![0u8; (w * h * 4) as usize],
+        decoy,
+        local,
+        flash,
+    });
     let mut painter = Painter {
         hwnd,
         w,
@@ -581,6 +605,9 @@ fn main() {
                     0
                 }
             };
+            if let Some(s) = second.as_mut() {
+                s.paint(shown.wrapping_add(0x0200_0000));
+            }
             if trace_path.is_some() && sub == 0 {
                 let finished = Instant::now();
                 log.push_str(&format!(
@@ -596,6 +623,9 @@ fn main() {
                     std::process::id(),
                     hwnd as usize
                 );
+                if let Some(s) = &second {
+                    println!("READY2 hwnd={}", s.hwnd as usize);
+                }
             }
             sub += 1;
             if sub >= repeat {
@@ -645,6 +675,12 @@ fn main() {
         log.push_str(&dwm_line("end"));
         if let Err(e) = std::fs::write(path, &log) {
             eprintln!("the trace could not be written: {e}");
+        }
+    }
+    if let Some(s) = &second {
+        // SAFETY: the second window was created by this thread and is destroyed once.
+        unsafe {
+            DestroyWindow(s.hwnd);
         }
     }
     if !closed {

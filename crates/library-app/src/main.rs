@@ -7,6 +7,8 @@
 //! Usage: `mf-library [--data-dir DIR | --portable | --library-dir DIR] [--add-folder PATH]... [--no-scan] [--bench full|scroll] [--out results.json] [--scroll-secs S] [--play-secs S]
 //!        [--idle-secs S] [--thumb-mem-mib M] [--thumb-disk-mib M] [--ppp X] [--no-thumbs] [--scroll-passes N] [--no-audio]
 //!        [--ui-review DIR] [--window-size WxH] [--ffmpeg-dir DIR] [--editor-selftest FILE]
+//!        [--rec-ffmpeg FFMPEG.EXE] [--rec-worker MF-REC-WORKER.EXE] [--rec-out DIR] [--rec-scope own:<pid>:<created>[+...]|session] [--rec-event-log FILE]
+//!        [--rec-seconds 1..300] [--rec-encoder nvenc|amf|openh264] [--rec-fps N]   (Task 034: the window picker, "Nagrywanie okna")
 //!        | --io-probe FILE... [--out FILE]
 //!        | --render-probe none|wgpu|empty [--backend default|dx12|vulkan|gl] [--idle-secs S] [--anim-secs S] [--out FILE]` (`--ui-review`: scripted review of this window with screenshots of the window only; use synthetic data)
 //! Without `--bench` it is an interactive window. Data lives in `%LOCALAPPDATA%\MomentForge` (Known Folder) unless `--data-dir DIR` (structured
@@ -28,6 +30,7 @@ mod ioprobe;
 mod memprofile;
 mod org_ui;
 mod png_out;
+mod recorder_ui;
 mod recovery_script;
 mod renderprobe;
 mod rule_editor;
@@ -144,6 +147,8 @@ pub struct Args {
     pub recovery_state: Option<String>,
     /// `late` or `early`: end `make` with `abort()` (own process crash).
     pub recovery_crash: Option<String>,
+    /// Task 034: the window picker (`--rec-worker`, `--rec-ffmpeg`, `--rec-out`, `--rec-scope`, `--rec-event-log`, `--rec-seconds`, `--rec-encoder`, `--rec-fps`).
+    pub recorder: recorder_ui::RecorderConfig,
 }
 
 fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
@@ -178,8 +183,15 @@ fn parse_args() -> Args {
             .cloned()
     };
     let num = |name: &str| get(name).and_then(|v| v.parse::<f64>().ok());
+    let dirs = resolve_dirs(&argv);
+    let ffmpeg_dir = get("--ffmpeg-dir").map(PathBuf::from).or_else(|| {
+        std::env::var_os("MF_FFMPEG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     Args {
-        dirs: resolve_dirs(&argv),
+        recorder: recorder_ui::config_from(&get, &dirs.root, ffmpeg_dir.as_deref()),
+        dirs,
         add_folders: argv
             .iter()
             .enumerate()
@@ -215,11 +227,7 @@ fn parse_args() -> Args {
         recovery_expect: get("--recovery-expect").map(PathBuf::from),
         recovery_state: get("--recovery-state"),
         recovery_crash: get("--recovery-crash"),
-        ffmpeg_dir: get("--ffmpeg-dir").map(PathBuf::from).or_else(|| {
-            std::env::var_os("MF_FFMPEG_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        }),
+        ffmpeg_dir,
         window: get("--window-size")
             .and_then(|v| {
                 let (w, h) = v.split_once('x')?;

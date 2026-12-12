@@ -59,6 +59,8 @@ fn the_scan_covers_every_source_file_of_the_crate() {
         "identity.rs",
         "wgc.rs",
         "source_window.rs",
+        "window_list.rs",
+        "window_sys.rs",
         "bin/mf-rec-worker.rs",
         "bin/mf-cap-run.rs",
     ] {
@@ -117,8 +119,9 @@ fn exactly_one_capture_item_is_created_and_only_for_a_window_handle() {
     // the item is created from the binding that `verify_target` returned, never from a handle that came from anywhere else
     let wgc = src("wgc.rs");
     let create = wgc.find("interop.CreateForWindow(").expect("creation site");
+    // Task 034: the proof is dispatched by kind (test window / window chosen by the user); both kinds run before the item exists
     let verify = wgc
-        .find("identity::verify_target(spec)")
+        .find("identity::verify_proof(proof)")
         .expect("verification");
     assert!(
         verify < create,
@@ -126,7 +129,9 @@ fn exactly_one_capture_item_is_created_and_only_for_a_window_handle() {
     );
     assert!(wgc.contains("HWND(binding.hwnd as usize as *mut core::ffi::c_void)"));
     // and the window is proven to be the same one right AFTER the item was created (a recycled handle between the two calls)
-    let recheck = wgc.find("identity::recheck(").expect("re-verification");
+    let recheck = wgc
+        .find("identity::recheck_proof(")
+        .expect("re-verification");
     assert!(
         create < recheck,
         "the identity is re-checked after the item was created"
@@ -157,9 +162,9 @@ fn the_full_identity_control_precedes_every_route_to_a_picture() {
             .map(|i| i + open)
             .unwrap_or_else(|| panic!("`{needle}` not found in open()/start"))
     };
-    let verify = at("identity::verify_target(spec)");
+    let verify = at("identity::verify_proof(proof)");
     let item = at("CreateForWindow(");
-    let recheck = at("identity::recheck(binding, &spec.nonce)");
+    let recheck = at("identity::recheck_proof(binding, proof)");
     let pool = at("CreateFreeThreaded(");
     let callback = at(".FrameArrived(&handler)");
     let start = at(".StartCapture()");
@@ -174,6 +179,57 @@ fn the_full_identity_control_precedes_every_route_to_a_picture() {
     assert!(
         body.contains("class") && body.contains("title") && body.contains("nonce"),
         "verify_target must check class, title and nonce"
+    );
+    // Task 034 (ADR 0066): the dispatch keeps the full test-window proof and adds the full proof of a window the user chose; neither is weaker
+    let fn_body = |name: &str| {
+        let i = id
+            .find(&format!("pub fn {name}("))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        let rest = &id[i..];
+        rest[..rest.find("\n}\n").unwrap_or(rest.len())].to_string()
+    };
+    let dispatch = fn_body("verify_proof");
+    assert!(
+        dispatch.contains("WindowProof::Fixture(spec) => verify_target(spec)")
+            && dispatch.contains("WindowProof::User(u) => verify_user_window(u)"),
+        "verify_proof must dispatch to the full proofs"
+    );
+    let user = fn_body("verify_user_window");
+    for must in [
+        "ProcessIdentity::of(",
+        "proc.start != s.created",
+        "owner_pid(s.hwnd) != Some(s.pid)",
+        "is_top_level(",
+        "minimised(",
+        "class_name(s.hwnd) != s.class",
+        "image_token(",
+        "std::process::id()",
+        "window_sys::cloaked(",
+        "window_sys::display_protected(",
+    ] {
+        assert!(
+            user.contains(must),
+            "verify_user_window must check `{must}`"
+        );
+    }
+    let re = fn_body("recheck_proof");
+    assert!(
+        re.contains("recheck(b, &spec.nonce)")
+            && re.contains("class_name(b.hwnd) != u.class")
+            && re.contains("image_token("),
+        "recheck_proof must re-check both kinds"
+    );
+    // the uniqueness scan of the nonce reads titles only after the owner is known to be in scope (no titles of other applications)
+    let scan = &id[id
+        .find("&mut *(lparam as *mut EnumState)")
+        .expect("scan callback")..];
+    let owner = scan
+        .find("owner_pid(h).is_some_and(|o| in_scan_scope(o, state.target))")
+        .expect("owner check in the scan");
+    let read = scan.find("title(h)").expect("title read in the scan");
+    assert!(
+        owner < read,
+        "the owner check precedes the title read in the uniqueness scan"
     );
 }
 
@@ -262,8 +318,149 @@ fn every_capture_starts_through_the_common_source_model() {
         block("impl SourcePolicy for OwnTestWindowsPolicy").contains("verify_target("),
         "the grant needs the full identity proof"
     );
+    // Task 034: a window chosen by the user is granted only with the exact choice, inside the scope, after its proof; the backend opens it only with that grant
+    let user_policy = block("impl SourcePolicy for UserSelectedWindowPolicy");
+    for must in [
+        "w.token.starts_with(USER_TOKEN_PREFIX)",
+        "let Some(choice) = &self.choice else",
+        "choice.identity != *w",
+        "ListScope::OwnProcesses(own)",
+        "verify_user_window(",
+    ] {
+        assert!(
+            user_policy.contains(must),
+            "UserSelectedWindowPolicy must contain `{must}`"
+        );
+    }
+    assert!(
+        block("impl CaptureBackend for WindowBackend")
+            .contains("grant.policy() != UserSelectedWindowPolicy::NAME"),
+        "the backend opens a chosen window only with the picker grant"
+    );
     assert!(
         !sw.contains("EnumWindows") && !sw.contains("windows_with_title_containing"),
         "the backend module produces no list of the windows of the machine"
+    );
+}
+
+/// Task 034 (ADR 0066, REQ-SRC-12): building the window list never reaches a capture - no capture type, no capture item, no picture of a window - and the
+/// scope filter comes before any question about a window; the only message sent to a window is `WM_GETICON`.
+#[test]
+fn the_window_list_never_captures_and_filters_by_scope_first() {
+    for f in ["window_list.rs", "window_sys.rs"] {
+        let c = code(f);
+        for no in [
+            "WgcFeed",
+            "wgc::",
+            "CreateForWindow",
+            "GraphicsCapture",
+            "StartCapture",
+            "Direct3D11CaptureFramePool",
+            "PrintWindow",
+            "BitBlt",
+        ] {
+            assert!(!c.contains(no), "{f}: the list must not touch `{no}`");
+        }
+    }
+    let sys = code("window_sys.rs");
+    assert_eq!(
+        sys.matches("SendMessageTimeoutW(").count(),
+        1,
+        "one message call only"
+    );
+    assert!(!sys.contains("PostMessage") && !sys.contains("SendMessageW"));
+    assert!(sys.contains("WM_GETICON") && sys.contains("SMTO_ABORTIFHUNG"));
+    let list = code("window_list.rs");
+    let body = &list[list
+        .find("pub fn list_windows_with(")
+        .expect("list_windows_with")..];
+    let admits = body.find("opt.scope.admits(").expect("scope filter");
+    let facts = body.find("entry(sys, hwnd, pid, created)").expect("entry");
+    assert!(
+        admits < facts,
+        "the scope filter precedes reading the window"
+    );
+}
+
+/// Task 034 (review A1/A7): a grant is created only inside the two policies of this crate (never by the UI or another module), the UI crate never
+/// reaches a capture route directly, and the worker's own discovery applies the scope before reading a window.
+#[test]
+fn grants_come_only_from_the_policies_and_the_ui_never_opens_a_capture() {
+    for (name, c) in capture_sources() {
+        let product = c.split("#[cfg(test)]").next().unwrap_or("");
+        let n = product.matches("Grant::issue(").count();
+        let allowed = if name == "source_window.rs" { 2 } else { 0 };
+        assert_eq!(n, allowed, "{name}: Grant::issue outside the two policies");
+    }
+    let sw = code("source_window.rs");
+    let product = sw.split("#[cfg(test)]").next().unwrap_or("");
+    for p in [
+        "impl SourcePolicy for OwnTestWindowsPolicy",
+        "impl SourcePolicy for UserSelectedWindowPolicy",
+    ] {
+        let i = product.find(p).expect("policy");
+        let rest = &product[i..];
+        let end = rest
+            .find(
+                "
+}
+",
+            )
+            .unwrap_or(rest.len());
+        assert!(
+            rest[..end].contains("Grant::issue("),
+            "{p} issues the grant"
+        );
+    }
+    assert!(
+        product.contains("static ISSUED_USER_GRANT")
+            && product.contains("issued.as_ref() != Some(w)"),
+        "the backend opens a chosen window only for a grant the policy issued"
+    );
+    let ui_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../library-app/src");
+    for e in std::fs::read_dir(&ui_dir)
+        .expect("library-app sources")
+        .filter_map(Result::ok)
+    {
+        let path = e.path();
+        if path.extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        // code only (comment lines dropped, as in every other rule here)
+        let text = std::fs::read_to_string(&path)
+            .expect("read")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        for no in [
+            "Grant::issue",
+            "backends(",
+            "WindowBackend",
+            "WgcFeed",
+            "CreateForWindow",
+            "UserSelectedWindowPolicy",
+            "SourceSlot",
+        ] {
+            assert!(
+                !text.contains(no),
+                "{}: the UI must not use `{no}`",
+                path.display()
+            );
+        }
+    }
+    let list = code("window_list.rs");
+    let body = &list[list.find("pub fn describe_with(").expect("describe_with")..];
+    let owner = body
+        .find("sys.owner_pid(hwnd) != Some(pid)")
+        .expect("owner first");
+    let admits = body.find("scope.admits(").expect("scope");
+    let facts = body.find("entry(sys, hwnd, pid, created)").expect("entry");
+    assert!(
+        owner < facts && admits < facts,
+        "describe_with filters before reading the window"
     );
 }

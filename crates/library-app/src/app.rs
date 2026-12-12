@@ -460,6 +460,8 @@ pub struct App {
     filters_open: bool,
     /// The "O MomentForge" window.
     about: crate::about::About,
+    /// Task 034: the window picker ("Nagrywanie okna").
+    recorder: crate::recorder_ui::Recorder,
     /// State of the seek-series benchmark.
     seek_series: SeekSeries,
     /// Time of the last fast preview seek sent while the seek bar is dragged (Task 020: at most one every 120 ms).
@@ -649,6 +651,7 @@ impl App {
             seek_drag: false,
             filters_open: false,
             about: crate::about::About::default(),
+            recorder: crate::recorder_ui::Recorder::new(args.recorder.clone()),
             seek_series: SeekSeries::default(),
             seek_preview_at: None,
             ui_master: (1.0, false),
@@ -1545,6 +1548,13 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 }
             }
             ui.separator();
+            if ui
+                .button("Nagrywanie okna")
+                .on_hover_text("Wybór okna i ręczne nagrywanie jego obrazu (bez dźwięku)")
+                .clicked()
+            {
+                self.recorder.toggle();
+            }
             if ui
                 .button("O programie")
                 .on_hover_text("Logo, wersja (build), repozytorium, licencje komponentów (F1)")
@@ -4257,6 +4267,7 @@ impl eframe::App for App {
             self.about.toggle();
         }
         self.about.show(ui.ctx());
+        self.recorder.show(ui.ctx());
         let left_r = egui::Panel::left("folders")
             .default_size(230.0)
             .show(ui, |ui| self.folder_panel(ui))

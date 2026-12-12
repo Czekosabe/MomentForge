@@ -10,6 +10,7 @@
 //!                         |no-such-candidate|monitor-candidate|game-candidate|hidden-window --ffmpeg F --out DIR
 //! mf-cap-run select --select a|b --ffmpeg F --ffprobe P --out DIR [--w 1280 --h 720 --fps 30 --seconds 10 --grace-ms 2000]
 //!                   [--window-script "3000:recreate"] [--respawn]      (Task 033: two test windows, the worker records the chosen one)
+//! mf-cap-run inspect --file F --ffmpeg F --ffprobe P [--fps 30]      (Task 034: the picture number of every decoded frame of one recording)
 //! ```
 //! Output: one JSON object on stdout, and `run-report.json` next to the recording. Exit code 0 when the scenario ended as expected.
 
@@ -952,6 +953,9 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
         "short-nonce" => set(&mut args, "--nonce", "abc".into()),
         "duplicate-nonce" => {
             let b = mk(a_fx.nonce.clone(), 20)?;
+            // Task 034: the uniqueness scan reads only windows of the target and of declared own processes - the second test process is declared
+            args.push("--peer".into());
+            args.push(format!("{}:{}", b.pid, b.created));
             extra = Some(b);
         }
         // a window of ANOTHER class whose title is exactly the test window title: the class check alone must refuse it
@@ -1095,6 +1099,20 @@ fn refuse(a: &Args) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(!ok)))
 }
 
+/// Task 034: decodes one finished recording and prints the analysis and the picture number of every decoded frame (`null` = unreadable), so that a
+/// recording made through the window picker can be checked frame by frame.
+fn inspect(a: &Args) -> Result<ExitCode, String> {
+    let file = PathBuf::from(a.req("--file")?);
+    let fps = a.num("--fps", 30u32);
+    let (json, idx) = analyse(a, &file, fps, None);
+    let ids: Vec<String> = idx
+        .iter()
+        .map(|i| i.map_or("null".into(), |v| v.to_string()))
+        .collect();
+    println!("{{\"analysis\":{json},\"indices\":[{}]}}", ids.join(","));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let Some(mode) = all.first().cloned() else {
@@ -1107,6 +1125,7 @@ fn main() -> ExitCode {
         "refuse" => refuse(&a),
         "cycles" => cycles(&a),
         "select" => select(&a),
+        "inspect" => inspect(&a),
         _ => Err("unknown mode".into()),
     };
     match r {

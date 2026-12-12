@@ -1,6 +1,6 @@
 # ADR 0065 — Wspólny model źródła przechwytywania obrazu (gra, okno, monitor) przed jednym silnikiem nagrywania (D-239, D-240)
 
-Status: **PODJĘTY W FAZIE** (agent, Task 033 / Phase 06-F, 2026-12-11) — do oceny koordynatora.
+Status: **PRZYJĘTY** (koordynator, D-242, 2026-12-11) wyłącznie w zakresie faktycznie zaimplementowanego i zweryfikowanego modelu (backend okna testowego; monitor i gra — kontrakty bez backendu). Podjęty w fazie przez agenta (Task 033 / Phase 06-F). Rozszerzenie o okna wybrane przez użytkownika: [ADR 0066](0066-user-selected-window-picker.md).
 
 ## Kontekst
 

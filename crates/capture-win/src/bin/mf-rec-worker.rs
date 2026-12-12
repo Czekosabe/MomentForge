@@ -7,7 +7,10 @@
 //!               ( --pid <pid> --hwnd <handle> --created <process creation FILETIME> --nonce <hex>      one test window, selected
 //!               | --candidate <spec> [--candidate <spec> ...] --select <id> )                         a list, and the user's choice (id = position)
 //!               [--seconds 30] [--fps 30] [--kbps 8000] [--encoder nvenc|amf|openh264] [--queue 8] [--grace-ms 2000] [--session name]
+//!               [--scope own:<pid>:<created>[+...]|session] [--confirmed <identity>] [--peer <pid>:<created> ...]
 //! <spec> = window:<pid>:<hwnd>:<created>:<nonce>          one of OUR test windows (identity from its READY line; nothing is enumerated)
+//!        | user-window:<pid>:<hwnd>:<created>             a window the USER chose in the window picker (Task 034): the worker describes it itself, with
+//!                                                         the rules of `--scope` (required), and records it only with `--confirmed` = exactly that identity
 //!        | game:<pid>:<hwnd>:<created>:<nonce>:<exe>      a stand-in game over a test window (refused by the policy: D-149)
 //!        | monitor:<device>:<adapter luid>:<output>       a stand-in monitor, never enumerated or captured (refused: Phase 06-H)
 //! ```
@@ -16,13 +19,22 @@
 //! slot at the end), `ENDED <json report>`. Exit code: 0 = finished without any fault, 1 = ended with a fault or with a source that was lost, 2 = bad
 //! command line, 3 = source refused. The worker never selects another source: a lost source ends the recording after the grace period, and a window that
 //! comes back as another identity (re-created, recycled handle or process id) is never recorded. It records no audio (Phase 06-C).
+//! While recording (Task 034) it prints `CAPTURING first-picture` when the first picture of the source arrived through the source model, and
+//! `STATE lost` / `STATE active` / `STATE rejected-return` when the source is lost or comes back. Titles are never printed.
 
 use capture_win::identity::TargetSpec;
-use capture_win::source_window::{OwnTestWindowsPolicy, backends, fixture_candidate};
+use capture_win::source_window::{
+    OwnTestWindowsPolicy, UserChoice, UserSelectedWindowPolicy, backends, fixture_candidate,
+    user_window_candidate,
+};
+use capture_win::window_list::ListScope;
 use capture_win::{arg_value, report_json};
 use recording_core::encode::VideoEncoderKind;
+use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use recording_core::pipeline::{SyntheticConfig, run_live};
+use recording_core::session::SourceBinding;
 use recording_core::session::StopReason;
+use recording_core::source::SourcePolicy;
 use recording_core::source::{
     Availability, Candidate, EndReason, GameIdentity, MonitorIdentity, SlotFeed, SlotState,
     SourceIdentity, SourceSlot,
@@ -33,6 +45,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn num<T: std::str::FromStr>(args: &[String], key: &str, default: T) -> Result<T, String> {
     match arg_value(args, key) {
@@ -72,11 +85,50 @@ fn window_spec(parts: &[&str]) -> Result<TargetSpec, String> {
     })
 }
 
-/// One `--candidate` entry -> a candidate of the list. Nothing is enumerated: the caller states the identity, the backend proves it.
-fn candidate(id: u32, spec: &str) -> Result<Candidate, String> {
+/// One `--candidate` entry -> a candidate of the list. Test windows: the caller states the identity, the backend proves it. A window the user chose: the
+/// worker describes it itself inside `scope` (nothing outside the scope is read).
+fn candidate(id: u32, spec: &str, scope: Option<&ListScope>) -> Result<Candidate, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     match parts.first().copied() {
         Some("window") => Ok(fixture_candidate(id, &window_spec(&parts[1..])?)),
+        Some("user-window") => {
+            let scope = scope.ok_or("candidate: a user-window needs --scope")?;
+            if parts.len() != 4 {
+                return Err("candidate: a user-window is pid:hwnd:created".into());
+            }
+            let n = |i: usize, what: &str| -> Result<u64, String> {
+                parts[i]
+                    .parse()
+                    .map_err(|_| format!("candidate: invalid {what}"))
+            };
+            let pid =
+                u32::try_from(n(1, "process id")?).map_err(|_| "candidate: invalid process id")?;
+            match user_window_candidate(
+                id,
+                scope,
+                pid,
+                n(2, "window handle")?,
+                n(3, "creation time")?,
+            ) {
+                Ok(c) => Ok(c),
+                // not describable now: still an entry of the list, so that the selection refuses it explicitly (nothing is guessed)
+                Err(why) => Ok(Candidate {
+                    id,
+                    identity: SourceIdentity::Window(recording_core::source::WindowIdentity {
+                        binding: SourceBinding {
+                            pid,
+                            hwnd: n(2, "window handle")?,
+                            created: n(3, "creation time")?,
+                        },
+                        // complete but unmatchable: the selection refuses it with the real reason (`Gone`), never as "partial"
+                        class: "(not describable)".into(),
+                        token: format!("{}unknown", capture_win::identity::USER_TOKEN_PREFIX),
+                    }),
+                    label: "okno wybrane przez użytkownika".into(),
+                    availability: Availability::Gone(why.to_string()),
+                }),
+            }
+        }
         Some("game") => {
             // the executable is the rest of the entry (a path may contain ':')
             let g: Vec<&str> = spec.splitn(6, ':').collect();
@@ -181,8 +233,66 @@ fn slot_json(s: &SourceSlot, session: Option<&recording_core::session::SourceSta
     )
 }
 
+/// Reports the live state of the source to the supervisor (the window picker): the first picture that really arrived, losses and returns.
+struct LiveReport {
+    inner: Box<dyn FrameFeed>,
+    slot: Arc<Mutex<SourceSlot>>,
+    first: bool,
+}
+
+impl FrameFeed for LiveReport {
+    fn binding(&self) -> SourceBinding {
+        self.inner.binding()
+    }
+    fn begin(&mut self, pool: Arc<BufferPool>) -> Result<(), recording_core::RecError> {
+        self.inner.begin(pool)
+    }
+    fn next(&mut self, timeout: Duration) -> FeedEvent {
+        let ev = self.inner.next(timeout);
+        match &ev {
+            FeedEvent::Picture { .. } if self.first => {
+                self.first = false;
+                println!("CAPTURING first-picture");
+            }
+            FeedEvent::Lost => println!("STATE lost"),
+            FeedEvent::Returned(_) => {
+                let active = self
+                    .slot
+                    .lock()
+                    .is_ok_and(|s| matches!(s.state(), SlotState::Active));
+                println!(
+                    "STATE {}",
+                    if active { "active" } else { "rejected-return" }
+                );
+            }
+            _ => {}
+        }
+        ev
+    }
+    fn stats(&self) -> FeedStats {
+        self.inner.stats()
+    }
+    fn picture_size(&self) -> Option<(u32, u32)> {
+        self.inner.picture_size()
+    }
+}
+
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let req = |k: &str| arg_value(args, k).ok_or_else(|| format!("{k} is required"));
+    // own test processes whose windows the nonce uniqueness scan may read (Task 034: never the windows of other applications)
+    let mut peers = Vec::new();
+    for p in all_values(args, "--peer") {
+        let (a, b) = p.split_once(':').ok_or("--peer: pid:created")?;
+        peers.push((
+            a.parse().map_err(|_| "--peer: invalid process id")?,
+            b.parse().map_err(|_| "--peer: invalid creation time")?,
+        ));
+    }
+    capture_win::identity::declare_own_peers(peers);
+    let scope = match arg_value(args, "--scope") {
+        Some(s) => Some(ListScope::parse(&s)?),
+        None => None,
+    };
     // discovery: the list of candidates (one test window from the legacy options, or the `--candidate` list)
     let mut specs = all_values(args, "--candidate");
     if specs.is_empty() {
@@ -203,7 +313,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     let mut list = Vec::new();
     for (i, s) in specs.iter().enumerate() {
-        let c = candidate(u32::try_from(i).map_err(|_| "too many candidates")?, s)?;
+        let c = candidate(
+            u32::try_from(i).map_err(|_| "too many candidates")?,
+            s,
+            scope.as_ref(),
+        )?;
         println!(
             "CANDIDATE id={} kind={:?} availability={} label={}",
             c.id,
@@ -264,8 +378,20 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(3));
     }
     println!("SELECTED id={select}");
-    let policy = OwnTestWindowsPolicy;
-    if let Err(r) = slot.authorize(&policy) {
+    // a window the user chose is granted only by the window picker policy, with the user's explicit choice; test windows by their own policy
+    let policy: Box<dyn SourcePolicy> = if specs.iter().any(|s| s.starts_with("user-window:")) {
+        let choice = match arg_value(args, "--confirmed") {
+            Some(c) => Some(UserChoice::from_arg(&c)?),
+            None => None,
+        };
+        Box::new(UserSelectedWindowPolicy::new(
+            choice,
+            scope.clone().ok_or("a user-window needs --scope")?,
+        ))
+    } else {
+        Box::new(OwnTestWindowsPolicy)
+    };
+    if let Err(r) = slot.authorize(policy.as_ref()) {
         println!("REFUSED authorize: {r}");
         return Ok(ExitCode::from(3));
     }
@@ -287,6 +413,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     };
     let slot = Arc::new(Mutex::new(slot));
     let feed = SlotFeed::new(feed, Arc::clone(&slot));
+    let feed = LiveReport {
+        inner: Box::new(feed),
+        slot: Arc::clone(&slot),
+        first: true,
+    };
     let cfg = SyntheticConfig {
         ffmpeg,
         out_dir,

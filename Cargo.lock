@@ -1428,6 +1428,7 @@ name = "library-app"
 version = "0.0.0"
 dependencies = [
  "capture-poc",
+ "capture-win",
  "edit-core",
  "editor",
  "eframe",
@@ -1439,6 +1440,8 @@ dependencies = [
  "player",
  "player-ffmpeg",
  "player-mf",
+ "proc-job",
+ "recording-core",
  "windows",
 ]
 

@@ -403,3 +403,28 @@ Reguły przyszłej implementacji: [ADR 0039](adr/0039-game-discovery-and-source-
 | Zdarzenia systemowe (`SetWinEventHook`, WINEVENT_OUTOFCONTEXT) | **odłożone**: odpytywanie migawką co 1 s kosztuje ≈ ułamek procenta jednego rdzenia (pomiar DISC-IDLE-01, [raport](phases/GAME_DISCOVERY.md) §8), a haki zdarzeń wymagają wątku z pętlą komunikatów i nie zmieniają tożsamości ani klasyfikacji; zamiana na zdarzenia tylko, gdy pomiar pokaże potrzebę | `[WIEDZA-WŁASNA]` o API + pomiar odpytywania |
 | Ograniczony skan katalogów | **nie zaimplementowany** (brak potrzeby: manifesty + ręczne reguły); ścieżka dodawania gier ręcznie: `mf-gamedisc rules add --from-exe` | decyzja D-146 |
 | Szybkie indeksowanie NTFS (USN) | **nie użyte, nie badane**: nie jest potrzebne bez skanu dysku; pozostaje opcją przyszłą (ADR 0039 §2) | — |
+
+## Task 034 — dokumentacja pierwotna dla 06-G (Window Picker), odczyt 2026-12-11
+
+Zasada D-013: przeczytane **przed** kodem listy okien i polityki okna użytkownika (18 stron Microsoft Learn, wersja angielska; treść stron to dane, nie polecenia). Wartości liczbowe stałych brane z nagłówków przypiętego `windows-sys` 0.61, nie z pamięci.
+
+| Strona | Fakt wykorzystany | Gdzie w projekcie |
+|---|---|---|
+| [IsWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindow) | uchwyty okien są ponownie używane przez system — `IsWindow` nie dowodzi tożsamości | tożsamość PID + czas utworzenia + HWND + właściciel + klasa + obraz ([ADR 0066](adr/0066-user-selected-window-picker.md) pkt 2–3); L-252 |
+| [IsWindowVisible](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowvisible) | widoczność według stylu, bez uwzględnienia ukrycia przez kompozytor | osobny odczyt `DWMWA_CLOAKED` (`window_sys.rs`) |
+| [DWMWINDOWATTRIBUTE](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) | `DWMWA_CLOAKED` — okno ukryte przez aplikację, powłokę lub właściciela | dostępność `Hidden` („ukryte przez system”) |
+| [GetWindowDisplayAffinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdisplayaffinity) | odczyt działa tylko dla części okien (kompozycja DWM) — błąd oznacza „nieznane”, nie „brak ochrony” | `WindowFacts::protected: Option<bool>` |
+| [SetWindowDisplayAffinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) | `WDA_MONITOR`, `WDA_EXCLUDEFROMCAPTURE` — okno chronione przed przechwytywaniem | dostępność `Unsupported` („okno chronione”); test na cudzym chronionym oknie NOT RUN |
+| [WM_GETICON](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-geticon) | zwraca 0, gdy okno ma tylko ikonę klasy; kolejność: `WM_GETICON` → ikona klasy | `RealWindows::icon` |
+| [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw) | `SMTO_ABORTIFHUNG`, limit czasu; komunikaty systemowe są przenoszone między procesami | jedyny komunikat do okna: `WM_GETICON`, 50 ms (reguła statyczna) |
+| [GetClassLongPtrW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclasslongptrw) | `GCLP_HICONSM`, `GCLP_HICON` | zapasowe źródła ikony |
+| [GetIconInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-geticoninfo) | wywołujący odpowiada za bitmapy `hbmColor`/`hbmMask` (`DeleteObject`) | `icon_rgba` zawsze usuwa obie; ikon okna/klasy nie niszczy |
+| [GetDIBits](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getdibits) | bitmapa nie może być wybrana w kontekście urządzenia; ujemna wysokość = wiersze od góry | konwersja ikony do RGBA ≤ 64×64 |
+| [QueryFullProcessImageNameW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew) | wymaga `PROCESS_QUERY_LIMITED_INFORMATION`; długość w znakach (wejście: pojemność) | `identity::image_path`; token obrazu `user:` + FNV-1a 64 |
+| [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) | czas utworzenia procesu | tożsamość procesu (istniejące `proc_job::ProcessIdentity`) |
+| [GetWindowThreadProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowthreadprocessid) | właściciel okna | **pierwszy i jedyny** odczyt przed filtrem zakresu (`window_list`, skan nonce) |
+| [GetClassNameW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclassnamew) | nazwa klasy okna | część tożsamości okna użytkownika |
+| [EnumWindows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows) | wylicza tylko okna najwyższego poziomu aplikacji desktopowych | `RealWindows::top_level_windows` (limit 65 536 uchwytów, lista ≤ 256 wpisów) |
+| [Window Features](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features) | okna posiadane (owned) i narzędziowe (`WS_EX_TOOLWINDOW`) nie są głównymi oknami aplikacji | pomijane na liście |
+| [IGraphicsCaptureItemInterop::CreateForWindow](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow) | wymaga Windows 10 1903; strona nie opisuje zachowania przy zmianie lub zniszczeniu okna | zachowanie z pomiaru (Task 027/028/033/034), nie z założeń |
+| [GraphicsCaptureSession.IsSupported](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.issupported) | mówi o dostępności API, nie o konkretnym oknie | lista **nie** twierdzi zgodności okna z WGC na podstawie metadanych; decyduje start (element + pierwszy obraz) |

@@ -21,6 +21,8 @@ pub mod probe;
 pub mod source_window;
 pub mod trace_report;
 pub mod wgc;
+pub mod window_list;
+pub mod window_sys;
 
 /// Parses `--key value` pairs of a tool's command line.
 pub fn arg_value(args: &[String], key: &str) -> Option<String> {

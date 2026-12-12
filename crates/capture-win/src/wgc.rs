@@ -1,6 +1,6 @@
 //! Windows.Graphics.Capture of ONE verified window, delivered to the recorder as a [`FrameFeed`].
 //!
-//! * The capture item is created with `CreateForWindow` for the handle that [`crate::identity::verify_target`] accepted. There is no code path that
+//! * The capture item is created with `CreateForWindow` for the handle that [`crate::identity::verify_proof`] accepted (the test-window proof or, Task 034, the proof of a window the user chose). There is no code path that
 //!   creates an item for a monitor, a desktop or any other handle (checked statically by `tests/source_rule.rs`), and when the window is
 //!   lost nothing else is selected: the feed reports `Lost`, discards what the capture still delivers, and reports `Returned(binding)` for whatever
 //!   answers to the recorded handle later - the session accepts only an identical binding.
@@ -15,7 +15,7 @@
 //!   never silently "recorded" as a frozen picture.
 #![allow(unsafe_code)] // thin FFI calls over the windows crate; every block has a SAFETY comment (docs/UNSAFE_INVENTORY.md)
 
-use crate::identity::{self, Probe, TargetSpec};
+use crate::identity::{self, Probe, WindowProof};
 use recording_core::RecError;
 use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use recording_core::session::SourceBinding;
@@ -226,10 +226,11 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), RecError> {
 }
 
 impl WgcFeed {
-    /// Verifies the target (see [`identity::verify_target`]) and prepares the capture of exactly that window. Nothing is started yet.
+    /// Verifies the target (see [`identity::verify_proof`]: the test-window proof or, Task 034, the proof of a window the user chose) and prepares the
+    /// capture of exactly that window. Nothing is started yet.
     /// Visible only inside this crate (Task 033): every capture is opened by `source_window::WindowBackend`, i.e. through the common source model.
-    pub(crate) fn open(spec: &TargetSpec, stop: Arc<AtomicBool>) -> Result<WgcFeed, RecError> {
-        let binding = identity::verify_target(spec).map_err(RecError)?;
+    pub(crate) fn open(proof: &WindowProof, stop: Arc<AtomicBool>) -> Result<WgcFeed, RecError> {
+        let binding = identity::verify_proof(proof).map_err(RecError)?;
         keep_process_mta();
         // SAFETY: plain call; the free-threaded frame pool does not depend on the apartment kind of the calling thread.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| err("RoInitialize", e))?;
@@ -246,13 +247,13 @@ impl WgcFeed {
             .map_err(|e| err("WinRT device", e))?;
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| err("capture interop", e))?;
-        // SAFETY: valid interop object. THE ONLY place an item is created: for a window handle that passed `verify_target` a moment ago.
+        // SAFETY: valid interop object. THE ONLY place an item is created: for a window handle that passed `verify_proof` a moment ago.
         let item: GraphicsCaptureItem = unsafe {
             interop.CreateForWindow(HWND(binding.hwnd as usize as *mut core::ffi::c_void))
         }
         .map_err(|e| err("CreateForWindow", e))?;
         // the window may have died and its handle been recycled between the check and the creation of the item
-        identity::recheck(binding, &spec.nonce).map_err(RecError)?;
+        identity::recheck_proof(binding, proof).map_err(RecError)?;
         let s = item.Size().map_err(|e| err("item size", e))?;
         let size = (
             u32::try_from(s.Width).unwrap_or(0),

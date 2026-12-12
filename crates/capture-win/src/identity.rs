@@ -7,11 +7,20 @@
 //!
 //! While recording, [`probe`] answers the same questions again (the feed asks every 50 ms): a closed window, a finished process, a recycled process id or
 //! handle, a hidden or minimised window are all reported explicitly - the caller turns them into "source lost" and never selects anything else.
+//!
+//! Task 034 (ADR 0066): a window the USER chose in the window picker has no nonce. Its proof ([`verify_user_window`]) is the process id with its creation
+//! time, the handle, the owner, the window class and the identity of the process image (a hash of its path); the title is never part of it. The uniqueness
+//! scan of the nonce reads titles only of windows owned by the target process or by declared own peer processes ([`declare_own_peers`]) - never of the
+//! windows of other applications.
 #![allow(unsafe_code)] // thin FFI calls over windows-sys; every block has a SAFETY comment (docs/UNSAFE_INVENTORY.md)
 
 use proc_job::ProcessIdentity;
 use recording_core::session::SourceBinding;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetClassNameW, GetWindow,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
@@ -128,8 +137,28 @@ pub fn window_size(hwnd: u64) -> Option<(u32, u32)> {
     })
 }
 
+/// Own processes (process id, creation time) whose windows the nonce uniqueness scan may read besides the target process (Task 034, ADR 0066 pt 6).
+static PEERS: OnceLock<Vec<(u32, u64)>> = OnceLock::new();
+
+/// Declares, once per process, the own test processes whose windows the uniqueness scan of the nonce may read. Returns false when already declared.
+pub fn declare_own_peers(peers: Vec<(u32, u64)>) -> bool {
+    PEERS.set(peers).is_ok()
+}
+
+/// True when the windows of `owner` may be looked at by the uniqueness scan for `target`: the target process itself or a declared own peer whose creation
+/// time still matches. Nothing but the owner's process id (and, for a declared peer, its creation time) is read before this answer.
+fn in_scan_scope(owner: u32, target: u32) -> bool {
+    owner == target
+        || PEERS.get().is_some_and(|ps| {
+            ps.iter().any(|&(pid, created)| {
+                pid == owner && ProcessIdentity::of(pid).is_some_and(|p| p.start == created)
+            })
+        })
+}
+
 struct EnumState {
     needle: String,
+    target: u32,
     found: Vec<u64>,
 }
 
@@ -138,16 +167,21 @@ struct EnumState {
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
     // SAFETY: `lparam` is the address of the `EnumState` that `windows_with_title_containing` keeps alive for the whole enumeration.
     let state = unsafe { &mut *(lparam as *mut EnumState) };
-    if title(hwnd as usize as u64).contains(&state.needle) {
+    let h = hwnd as usize as u64;
+    // the owner first: titles of windows of other processes are never read (Task 034 privacy rule)
+    if owner_pid(h).is_some_and(|o| in_scan_scope(o, state.target))
+        && title(h).contains(&state.needle)
+    {
         state.found.push(hwnd as usize as u64);
     }
     1
 }
 
-/// Every top-level window whose title contains `needle`.
-pub fn windows_with_title_containing(needle: &str) -> Vec<u64> {
+/// Every top-level window of process `target` (or of a declared own peer process) whose title contains `needle`.
+pub fn windows_with_title_containing(needle: &str, target: u32) -> Vec<u64> {
     let mut state = EnumState {
         needle: needle.to_string(),
+        target,
         found: Vec::new(),
     };
     // SAFETY: the callback only runs during this call and `state` outlives it; the pointer is passed as an integer and only cast back in `enum_cb`.
@@ -197,7 +231,7 @@ pub fn verify_target(spec: &TargetSpec) -> Result<SourceBinding, String> {
     if title(spec.hwnd) != fixture_title(&spec.nonce) {
         return Err("refused: the window title is not the exact title of the test window".into());
     }
-    let matching = windows_with_title_containing(&spec.nonce);
+    let matching = windows_with_title_containing(&spec.nonce, spec.pid);
     if matching != [spec.hwnd] {
         return Err(format!(
             "refused: {} top-level windows carry the nonce (exactly one is allowed)",
@@ -222,6 +256,135 @@ pub fn recheck(b: SourceBinding, nonce: &str) -> Result<(), String> {
         return Err("refused: the window changed while the capture was being prepared".into());
     }
     Ok(())
+}
+
+/// The prefix of the proof token of a window the user chose (Task 034): `user:` + 16 hexadecimal characters of the image identity.
+pub const USER_TOKEN_PREFIX: &str = "user:";
+
+/// The full path of the image of process `pid`, or `None` when it cannot be read (limited query right only).
+pub fn image_path(pid: u32) -> Option<String> {
+    // SAFETY: plain integer arguments; returns a process handle or null.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    // the longest path the system can return (32 767 characters + terminator)
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: `h` is the live handle opened above; `buf` and `len` are live locals and `len` holds the capacity in characters.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+    };
+    // SAFETY: `h` was opened above and is closed exactly once.
+    unsafe { CloseHandle(h) };
+    (ok != 0).then(|| String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]))
+}
+
+/// The proof token of the image identity of a path: FNV-1a 64 of the lower-case path (a comparison key, never shown or logged as a path).
+pub fn image_token(path: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.to_lowercase().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{USER_TOKEN_PREFIX}{h:016x}")
+}
+
+/// The identity of a window the user chose (no nonce): process id + creation time + handle, window class and the image token of its process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserWindowSpec {
+    pub pid: u32,
+    pub hwnd: u64,
+    pub created: u64,
+    pub class: String,
+    pub image: String,
+}
+
+/// The proof of a window the user chose: the same process (id and creation time), the same handle owned by it, a visible top-level window without an
+/// owner, the same class and the same image. The title is NOT checked (it changes); the recorder's own process is refused.
+pub fn verify_user_window(s: &UserWindowSpec) -> Result<SourceBinding, String> {
+    if s.created == 0
+        || s.pid == 0
+        || s.hwnd == 0
+        || s.class.is_empty()
+        || !s.image.starts_with(USER_TOKEN_PREFIX)
+    {
+        return Err("refused: the identity is partial (process id, creation time, window handle, class and image are all required)".into());
+    }
+    if s.pid == std::process::id() {
+        return Err("refused: a recorder never records its own process".into());
+    }
+    let Some(proc) = ProcessIdentity::of(s.pid) else {
+        return Err(format!("refused: process {} is not running", s.pid));
+    };
+    if proc.start != s.created {
+        return Err(format!(
+            "refused: process {} was created at a different time than chosen (a recycled process id?)",
+            s.pid
+        ));
+    }
+    if !exists(s.hwnd) {
+        return Err("refused: the window handle does not name a window".into());
+    }
+    if owner_pid(s.hwnd) != Some(s.pid) {
+        return Err("refused: the window does not belong to the chosen process".into());
+    }
+    if !is_top_level(s.hwnd) {
+        return Err("refused: the window is not a top-level window without an owner".into());
+    }
+    if !visible(s.hwnd) || minimised(s.hwnd) || crate::window_sys::cloaked(s.hwnd) {
+        return Err("refused: the window is not visible".into());
+    }
+    if crate::window_sys::display_protected(s.hwnd) == Some(true) {
+        return Err("refused: the window is protected from capture by its application".into());
+    }
+    if class_name(s.hwnd) != s.class {
+        return Err("refused: the window class is not the class of the chosen window".into());
+    }
+    if image_path(s.pid).map(|p| image_token(&p)).as_deref() != Some(s.image.as_str()) {
+        return Err("refused: the process image is not the image of the chosen window".into());
+    }
+    Ok(SourceBinding {
+        pid: s.pid,
+        created: s.created,
+        hwnd: s.hwnd,
+    })
+}
+
+/// What proves the identity of the window to capture: one of our test windows (nonce) or a window the user chose (Task 034).
+#[derive(Debug, Clone)]
+pub enum WindowProof {
+    Fixture(TargetSpec),
+    User(UserWindowSpec),
+}
+
+/// The full proof of either kind ([`verify_target`] for test windows - class, exact title, nonce; [`verify_user_window`] for chosen windows).
+pub fn verify_proof(proof: &WindowProof) -> Result<SourceBinding, String> {
+    match proof {
+        WindowProof::Fixture(spec) => verify_target(spec),
+        WindowProof::User(u) => verify_user_window(u),
+    }
+}
+
+/// The re-check right after the capture item was created, for either kind of proof.
+pub fn recheck_proof(b: SourceBinding, proof: &WindowProof) -> Result<(), String> {
+    match proof {
+        WindowProof::Fixture(spec) => recheck(b, &spec.nonce),
+        WindowProof::User(u) => {
+            if probe(b) != Probe::Valid
+                || !is_top_level(b.hwnd)
+                || crate::window_sys::cloaked(b.hwnd)
+                || crate::window_sys::display_protected(b.hwnd) == Some(true)
+                || class_name(b.hwnd) != u.class
+                || image_path(b.pid).map(|p| image_token(&p)).as_deref() != Some(u.image.as_str())
+            {
+                return Err(
+                    "refused: the window changed while the capture was being prepared".into(),
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The state of the window of a recording, as seen right now.
@@ -347,6 +510,9 @@ mod tests {
 
     #[test]
     fn nothing_matches_a_random_nonce() {
-        assert!(windows_with_title_containing("no-such-title-0123456789abcdef-zzz").is_empty());
+        assert!(
+            windows_with_title_containing("no-such-title-0123456789abcdef-zzz", std::process::id())
+                .is_empty()
+        );
     }
 }
