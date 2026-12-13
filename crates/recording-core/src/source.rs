@@ -15,8 +15,9 @@
 //!   application re-created is a new identity).
 //!
 //! What is implemented and verified in this step: the model, the window backend of `capture-win` (own test windows only), stand-in backends in tests. A
-//! monitor has a complete identity/availability/selection/authorisation contract but no session binding yet: starting it is refused as unsupported until
-//! Phase 06-H defines it. Games are refused by the default policy until the real game test (D-149).
+//! monitor (Task 036, Phase 06-H, ADR 0068) has a complete identity - logical source + physical target + fingerprints - and a session binding
+//! (`pid 0`, `created` = the fingerprint, `hwnd` = the HMONITOR); its live capture backend stays blocked in `capture-win` until it is verified on real
+//! hardware. Games are refused by the default policy until the real game test (D-149).
 
 use crate::RecError;
 use crate::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
@@ -46,12 +47,41 @@ pub struct WindowIdentity {
     pub token: String,
 }
 
-/// The identity of one monitor (contract for Phase 06-H): the device name AND the adapter LUID AND the output index; a name alone is never enough.
+/// The identity of one monitor source (Phase 06-H, ADR 0068). The LOGICAL source Windows composes (GDI view name + CCD adapter LUID + CCD source id),
+/// the HMONITOR it had when it was verified, a token of the PHYSICAL target (a salted hash; the raw device data never leave the reader) and two salted
+/// fingerprints: of this monitor with its geometry, and of the whole topology. No single part is an identity: two identities are equal only when every
+/// part is. The values of one application session are not comparable with another session (the salt changes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorIdentity {
+    /// The GDI view name (`\\.\DISPLAYn`) of the logical source.
     pub device: String,
+    /// The CCD adapter LUID of the logical source.
     pub adapter_luid: u64,
+    /// The CCD source id of the logical source on that adapter.
     pub output: u32,
+    /// The HMONITOR at verification (the handle a capture item is created for).
+    pub hmonitor: u64,
+    /// Salted token of the physical target (CCD target, device path, EDID ids, connector); never the raw data.
+    pub target: u64,
+    /// Salted hash of every part above and of the geometry (position, mode size, rotation, refresh rate); never 0.
+    pub fingerprint: u64,
+    /// Salted hash of the whole topology the monitor was verified in; never 0.
+    pub topology: u64,
+}
+
+impl MonitorIdentity {
+    /// A complete stand-in identity for refusal tests: never enumerated, never matches a real topology (its values are not salted hashes of anything).
+    pub fn stand_in(device: &str, adapter_luid: u64, output: u32) -> Self {
+        MonitorIdentity {
+            device: device.into(),
+            adapter_luid,
+            output,
+            hmonitor: 1,
+            target: 1,
+            fingerprint: 1,
+            topology: 1,
+        }
+    }
 }
 
 /// The identity of a detected game: the verified window of the game's process and its executable (contract for Phase 06-J).
@@ -88,16 +118,29 @@ impl SourceIdentity {
         };
         match self {
             SourceIdentity::Window(w) => win(w),
-            SourceIdentity::Monitor(m) => !m.device.is_empty() && m.adapter_luid != 0,
+            SourceIdentity::Monitor(m) => {
+                !m.device.is_empty()
+                    && m.adapter_luid != 0
+                    && m.hmonitor != 0
+                    && m.target != 0
+                    && m.fingerprint != 0
+                    && m.topology != 0
+            }
             SourceIdentity::Game(g) => win(&g.window) && !g.executable.is_empty(),
         }
     }
 
-    /// The binding the recording session watches. `None` for a monitor: its session identity is defined in Phase 06-H.
+    /// The binding the recording session watches. A monitor (ADR 0068): no process (`pid 0`), its fingerprint as `created` (never 0, so the session
+    /// accepts it) and its HMONITOR as `hwnd`; `None` for an incomplete monitor identity.
     pub fn session_binding(&self) -> Option<SourceBinding> {
         match self {
             SourceIdentity::Window(w) => Some(w.binding),
             SourceIdentity::Game(g) => Some(g.window.binding),
+            SourceIdentity::Monitor(m) if self.is_complete() => Some(SourceBinding {
+                pid: 0,
+                created: m.fingerprint,
+                hwnd: m.hmonitor,
+            }),
             SourceIdentity::Monitor(_) => None,
         }
     }
@@ -219,7 +262,9 @@ impl SourcePolicy for DenyByDefault {
     fn authorize(&self, c: &Candidate) -> Result<Grant, Refusal> {
         Err(Refusal::NotAuthorized(
             match c.kind() {
-                SourceKind::Monitor => "capturing a monitor is not authorised (Phase 06-H)",
+                SourceKind::Monitor => {
+                    "capturing a monitor is not authorised by this policy (Phase 06-H: only the user-selected monitor policy)"
+                }
                 SourceKind::Game => {
                     "automatic game recording is not authorised before the real game test (D-149)"
                 }
@@ -454,7 +499,7 @@ impl SourceSlot {
         };
         let Some(binding) = g.identity().session_binding() else {
             return self.refuse(Refusal::Unsupported(
-                "the session identity of a monitor source is defined in Phase 06-H".into(),
+                "the identity has no session binding (incomplete monitor identity)".into(),
             ));
         };
         let Some(backend) = backends.get(g.identity().kind()) else {
@@ -624,6 +669,10 @@ mod tests {
             device: r"\\.\DISPLAY1".into(),
             adapter_luid: 77,
             output: 0,
+            hmonitor: 0x1001,
+            target: 0xA1,
+            fingerprint: 0xF1,
+            topology: 0x7001,
         })
     }
     fn game() -> SourceIdentity {
@@ -838,24 +887,114 @@ mod tests {
     }
 
     #[test]
-    fn a_monitor_has_the_contract_but_no_session_yet_and_no_fallback() {
+    fn a_monitor_session_is_bound_to_its_fingerprint_and_handle_and_never_falls_back() {
+        // Phase 06-H (ADR 0068): pid 0, the fingerprint as `created` (never 0), the HMONITOR as `hwnd`
+        let m = monitor();
+        assert_eq!(
+            m.session_binding(),
+            Some(SourceBinding {
+                pid: 0,
+                created: 0xF1,
+                hwnd: 0x1001
+            })
+        );
+        // an incomplete monitor identity has no binding and is never selected
+        for broken in [
+            MonitorIdentity {
+                hmonitor: 0,
+                ..MonitorIdentity::stand_in("D", 1, 0)
+            },
+            MonitorIdentity {
+                target: 0,
+                ..MonitorIdentity::stand_in("D", 1, 0)
+            },
+            MonitorIdentity {
+                fingerprint: 0,
+                ..MonitorIdentity::stand_in("D", 1, 0)
+            },
+            MonitorIdentity {
+                topology: 0,
+                ..MonitorIdentity::stand_in("D", 1, 0)
+            },
+            MonitorIdentity {
+                adapter_luid: 0,
+                ..MonitorIdentity::stand_in("D", 1, 0)
+            },
+            MonitorIdentity {
+                device: String::new(),
+                ..MonitorIdentity::stand_in("D", 1, 0)
+            },
+        ] {
+            let id = SourceIdentity::Monitor(broken);
+            assert!(!id.is_complete() && id.session_binding().is_none());
+            let mut s = SourceSlot::new();
+            assert!(matches!(
+                s.select(&[cand(0, id, "M")], 0),
+                Err(Refusal::Incomplete)
+            ));
+        }
+        // the default policy still refuses monitors
+        assert!(
+            DenyByDefault
+                .authorize(&cand(0, monitor(), "M"))
+                .unwrap_err()
+                .to_string()
+                .contains("06-H")
+        );
+        // without a monitor backend the start is unsupported and the window backend is never asked
         let opens = Arc::new(AtomicU32::new(0));
-        // even with a backend registered for monitors and a policy that allows them, the start is refused until 06-H defines the session identity
-        let be = backends(&[SourceKind::Monitor, SourceKind::Window], &opens);
+        let be = backends(&[SourceKind::Window], &opens);
         let list = vec![cand(0, monitor(), "Monitor 1")];
         let mut s = SourceSlot::new();
         s.select(&list, 0).unwrap();
         s.authorize(&AllowKinds(vec![SourceKind::Monitor])).unwrap();
-        let e = s.start(&be, stop()).err().unwrap();
-        assert!(
-            matches!(e, Refusal::Unsupported(ref w) if w.contains("06-H")),
-            "{e}"
-        );
-        assert_eq!(
-            opens.load(Ordering::SeqCst),
-            0,
-            "nothing was opened, not even the window backend"
-        );
+        assert!(matches!(s.start(&be, stop()), Err(Refusal::Unsupported(_))));
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "nothing was opened");
+        // with a monitor backend the feed must carry exactly the granted binding; another monitor's binding is refused
+        let be = backends(&[SourceKind::Monitor], &opens);
+        let mut s = SourceSlot::new();
+        s.select(&list, 0).unwrap();
+        s.authorize(&AllowKinds(vec![SourceKind::Monitor])).unwrap();
+        let f = s.start(&be, stop()).unwrap();
+        assert_eq!(f.binding(), monitor().session_binding().unwrap());
+        // a monitor that comes back with another fingerprint (re-plugged elsewhere, another mode, a reused handle) is not resumed
+        s.on_lost(10);
+        assert!(!s.on_returned(
+            SourceBinding {
+                pid: 0,
+                created: 0xF2,
+                hwnd: 0x1001
+            },
+            20
+        ));
+        assert!(!s.on_returned(
+            SourceBinding {
+                pid: 0,
+                created: 0xF1,
+                hwnd: 0x1002
+            },
+            30
+        ));
+        assert!(s.on_returned(monitor().session_binding().unwrap(), 40));
+        let mut wrong = Backends::new();
+        wrong
+            .register(Box::new(Stub {
+                kind: SourceKind::Monitor,
+                opens: Arc::clone(&opens),
+                bind_to: Some(SourceBinding {
+                    pid: 0,
+                    created: 0xF9,
+                    hwnd: 0x1009,
+                }),
+            }))
+            .unwrap();
+        let mut s = SourceSlot::new();
+        s.select(&list, 0).unwrap();
+        s.authorize(&AllowKinds(vec![SourceKind::Monitor])).unwrap();
+        assert!(matches!(
+            s.start(&wrong, stop()),
+            Err(Refusal::IdentityChanged(_))
+        ));
     }
 
     #[test]

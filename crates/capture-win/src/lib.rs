@@ -6,18 +6,25 @@
 //! * [`source_window`] - the window backend of the common source model (`recording_core::source`, Task 033): candidates of our own test windows, the
 //!   policy of this build and the backend that opens [`wgc`] for a granted identity. No `unsafe`.
 //!
+//! * [`monitor_list`], [`monitor_sys`], [`source_monitor`] (Task 036, Phase 06-H, ADR 0068) - the monitor the user chose: topology and metadata only
+//!   (never a picture during listing), the identity model, `UserSelectedMonitorPolicy` and the monitor backend, whose live capture stays BLOCKED until it is
+//!   verified on real hardware (`source_monitor::LIVE_MONITOR_CAPTURE_RELEASED`).
+//!
 //! Source rules (docs/phases/PHASE_06B_PROPOSAL.md, order of Task 027): only a window of a MomentForge test process; never a monitor, the desktop, another
 //! application or a game; no fallback to anything else when the window is lost; no audio. The recording itself (queue, fixed rate, session state machine,
 //! encoder helper, manifest) is the unchanged `recording-core`, which stays free of `unsafe`.
 //!
-//! `unsafe` is confined to the two modules above (and to the test window binary); every block has a `SAFETY` comment and is listed in
+//! `unsafe` is confined to `identity`, `wgc`, `window_sys`, `monitor_sys` (and to the test window binary); every block has a `SAFETY` comment and is listed in
 //! `docs/UNSAFE_INVENTORY.md`. The static source rule is checked by `tests/source_rule.rs`.
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
 pub mod clock;
 pub mod identity;
+pub mod monitor_list;
+pub mod monitor_sys;
 pub mod probe;
+pub mod source_monitor;
 pub mod source_window;
 pub mod trace_report;
 pub mod wgc;

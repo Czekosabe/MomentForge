@@ -286,16 +286,21 @@ pub fn start_own_test_window(
     slot.authorize(&OwnTestWindowsPolicy)
         .map_err(|r| format!("authorize: {r}"))?;
     let feed = slot
-        .start(&backends(), stop)
+        .start(&backends(None), stop)
         .map_err(|r| format!("start: {r}"))?;
     Ok((slot, feed))
 }
 
-/// The backends of this build: windows only. Monitors (Phase 06-H) and games (D-149) have none, so they are refused as unsupported.
-pub fn backends() -> Backends {
+/// The backends of this build: windows and (Task 036, ADR 0068) monitors - the monitor backend refuses every live start while
+/// `source_monitor::LIVE_MONITOR_CAPTURE_RELEASED` is false. Games (D-149) have none, so they are refused as unsupported.
+/// `monitor_salt`: the identity salt of the session that listed the monitors (`None` when no monitor was listed).
+pub fn backends(monitor_salt: Option<crate::monitor_list::IdSalt>) -> Backends {
     let mut b = Backends::new();
-    // a fresh registry: registering the only backend cannot collide
+    // a fresh registry with one backend per kind: registering cannot collide
     let _ = b.register(Box::new(WindowBackend));
+    let _ = b.register(Box::new(crate::source_monitor::MonitorBackend::new(
+        monitor_salt,
+    )));
     b
 }
 
@@ -322,22 +327,26 @@ mod tests {
     }
 
     #[test]
-    fn the_build_has_a_window_backend_only() {
-        let b = backends();
+    fn the_build_has_a_window_and_a_blocked_monitor_backend_and_no_game_backend() {
+        let b = backends(None);
         assert!(b.get(SourceKind::Window).is_some());
-        assert!(b.get(SourceKind::Monitor).is_none());
+        assert!(b.get(SourceKind::Monitor).is_some());
         assert!(b.get(SourceKind::Game).is_none());
+        let m = MonitorIdentity::stand_in("D", 1, 0);
+        let g = Grant::issue(SourceIdentity::Monitor(m), "any", "test");
+        let r = b
+            .get(SourceKind::Monitor)
+            .map(|be| be.open(&g, Arc::new(AtomicBool::new(false))));
+        assert!(
+            matches!(r, Some(Err(Refusal::Unsupported(ref w))) if w == crate::source_monitor::BLOCKED_REASON)
+        );
     }
 
     #[test]
     fn the_policy_refuses_monitors_games_and_foreign_windows() {
         let p = OwnTestWindowsPolicy;
         let m = Candidate {
-            identity: SourceIdentity::Monitor(MonitorIdentity {
-                device: "D".into(),
-                adapter_luid: 1,
-                output: 0,
-            }),
+            identity: SourceIdentity::Monitor(MonitorIdentity::stand_in("D", 1, 0)),
             ..window(FIXTURE_CLASS)
         };
         assert!(p.authorize(&m).unwrap_err().to_string().contains("06-H"));
@@ -421,11 +430,7 @@ mod tests {
         // test windows (nonce token), monitors and games are not granted by this policy
         assert!(p.authorize(&window(FIXTURE_CLASS)).is_err());
         let m = Candidate {
-            identity: SourceIdentity::Monitor(MonitorIdentity {
-                device: "D".into(),
-                adapter_luid: 1,
-                output: 0,
-            }),
+            identity: SourceIdentity::Monitor(MonitorIdentity::stand_in("D", 1, 0)),
             ..window(FIXTURE_CLASS)
         };
         assert!(p.authorize(&m).unwrap_err().to_string().contains("06-H"));

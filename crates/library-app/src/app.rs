@@ -1551,11 +1551,13 @@ Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakuj�
                 }
             }
             ui.separator();
-            if ui
+            let rec = ui
                 .button("Nagrywanie okna")
-                .on_hover_text("Wybór okna i ręczne nagrywanie jego obrazu (bez dźwięku)")
-                .clicked()
-            {
+                .on_hover_text("Wybór okna lub monitora i ręczne nagrywanie obrazu (bez dźwięku)");
+            // a stable accessibility id, independent of the shown text (Task 036)
+            ui.ctx()
+                .accesskit_node_builder(rec.id, |n| n.set_author_id("mf.rec.open".to_string()));
+            if rec.clicked() {
                 self.recorder.toggle();
             }
             if ui

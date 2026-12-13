@@ -460,6 +460,151 @@ fn monitor_pid_mode_measures_an_existing_test_process_and_does_not_kill_it() {
     let _ = target.wait();
 }
 
+/// Result of reading the creation time of a process named by a snapshot entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Created {
+    /// Running, created at this FILETIME.
+    At(u64),
+    /// Not running any more (no process, or only an exited process object).
+    Gone,
+    /// Running or unknown, but its creation time cannot be read: its identity cannot be confirmed.
+    Unconfirmed,
+    /// Opening the process was refused. Real descendants inherit the test's token and can always be opened with
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`, so a refused process can be part of the tree only if it runs the image of
+    /// the tree ([`OWN_IMAGE`]); any other refused process (e.g. csrss.exe, whose parent id names an exited smss.exe)
+    /// is foreign.
+    Denied,
+}
+
+/// Image of every process of the test tree (`mf-target` starts copies of itself).
+const OWN_IMAGE: &str = "mf-target.exe";
+
+/// Leftover check over one process snapshot (L-270).
+#[derive(Debug, Default)]
+struct TreeVerdict {
+    /// Running descendants of a known tree member: parent id matches AND created no earlier than that member.
+    survivors: Vec<(win::ProcEntry, u64)>,
+    /// Parent id matches a tree member, but the identity of the process cannot be confirmed (fails the check).
+    unconfirmed: Vec<win::ProcEntry>,
+    /// Parent id matches a tree member, but the process is older than that member: its parent id names an earlier,
+    /// exited process whose id the system reused for the member (not part of the tree).
+    stale: Vec<win::ProcEntry>,
+    /// Parent id matches a tree member, opening was refused and the image is not the tree's: foreign, reported only.
+    inaccessible: Vec<win::ProcEntry>,
+}
+
+impl TreeVerdict {
+    fn clean(&self) -> bool {
+        self.survivors.is_empty() && self.unconfirmed.is_empty()
+    }
+}
+
+/// Running descendants, at every level, of the tree members `(pid, creation FILETIME)` recorded while the tree ran.
+/// `th32ParentProcessID` only names the creator's id, which is unique only until the creator exits; a process cannot be
+/// created before its creator, so an entry is a descendant only when its parent id matches a member AND its creation
+/// time is not earlier than that member's. Never decided by the parent id alone; an unreadable identity fails closed.
+fn surviving_descendants(
+    snapshot: &[win::ProcEntry],
+    members: &[(u32, u64)],
+    created: &mut dyn FnMut(u32) -> Created,
+) -> TreeVerdict {
+    let mut v = TreeVerdict::default();
+    let mut frontier: Vec<(u32, u64)> = members.to_vec();
+    // Members are never reported themselves: the caller checks each tracked member through its own handle
+    // (`wait_exited`) before this check, which covers the descendants that members found below them.
+    let mut seen: std::collections::HashSet<u32> = members.iter().map(|m| m.0).collect();
+    while let Some((parent, parent_created)) = frontier.pop() {
+        for e in snapshot.iter().filter(|e| e.ppid == parent) {
+            if !seen.insert(e.pid) {
+                continue;
+            }
+            match created(e.pid) {
+                Created::Gone => {}
+                Created::Unconfirmed => v.unconfirmed.push(e.clone()),
+                Created::Denied if e.name.eq_ignore_ascii_case(OWN_IMAGE) => {
+                    v.unconfirmed.push(e.clone());
+                }
+                Created::Denied => v.inaccessible.push(e.clone()),
+                Created::At(t) if t >= parent_created => {
+                    v.survivors.push((e.clone(), t));
+                    frontier.push((e.pid, t));
+                }
+                Created::At(_) => v.stale.push(e.clone()),
+            }
+        }
+    }
+    v
+}
+
+/// Creation time of a running process, read through its own handle.
+fn creation_of(pid: u32) -> Created {
+    match ProcessProbe::open(pid) {
+        Ok(p) if p.exit_status().is_none() => Created::At(p.start_filetime()),
+        Ok(_) | Err(ProbeError::NotFound | ProbeError::Exited { .. }) => Created::Gone,
+        Err(ProbeError::AccessDenied) => Created::Denied,
+        Err(_) => Created::Unconfirmed,
+    }
+}
+
+/// `(pid, start_filetime)` of the target from the harness's `meta.json`, once the file is complete.
+fn meta_target_identity(scratch: &Path) -> Option<(u32, u64)> {
+    let dir = std::fs::read_dir(scratch)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_dir())?;
+    let meta = std::fs::read_to_string(dir.join("meta.json")).ok()?;
+    let target = meta.split("\"target\"").nth(1)?;
+    let field = |name: &str| -> Option<u64> {
+        target
+            .split(&format!("\"{name}\": "))
+            .nth(1)?
+            .split([',', '\n'])
+            .next()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    Some((u32::try_from(field("pid")?).ok()?, field("start_filetime")?))
+}
+
+/// Opens the running members found by `verdict` that are not tracked yet; a probe is kept only when the process it
+/// opened has the creation time the check classified (so the handle refers to exactly that process).
+fn track_survivors(verdict: &TreeVerdict, tracked: &mut Vec<ProcessProbe>) {
+    for (e, t) in &verdict.survivors {
+        if tracked.iter().any(|p| p.pid() == e.pid) {
+            continue;
+        }
+        if let Ok(p) = ProcessProbe::open(e.pid)
+            && p.start_filetime() == *t
+            && p.exit_status().is_none()
+        {
+            tracked.push(p);
+        }
+    }
+}
+
+/// Kills `mf-harness` when the test ends early (a panic); after a normal exit `kill` is a harmless no-op.
+struct HarnessGuard(std::process::Child);
+
+impl Drop for HarnessGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_exited(p: &ProcessProbe, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if p.exit_status().is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    p.exit_status().is_some()
+}
+
 #[test]
 fn tree_monitoring_counts_children_and_kills_the_whole_tree() {
     let s = Scratch::new("tree");
@@ -475,8 +620,72 @@ fn tree_monitoring_counts_children_and_kills_the_whole_tree() {
         "--duration-s",
         "30",
     ]);
-    let (code, stdout, stderr) = harness(&a);
+    let logs =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tree-logs-{}", std::process::id()));
+    std::fs::create_dir_all(&logs).unwrap();
+    let (out_log, err_log) = (logs.join("stdout.txt"), logs.join("stderr.txt"));
+    let mut h = HarnessGuard(
+        Command::new(HARNESS)
+            .args(&a)
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&out_log).unwrap())
+            .stderr(std::fs::File::create(&err_log).unwrap())
+            .spawn()
+            .expect("spawn mf-harness"),
+    );
+    // Identify the tree WHILE it runs: the target from meta.json (pid + creation time, held by a handle), its running
+    // descendants by parent id AND creation order, each held by a handle that refers to exactly that process.
+    let mut root: Option<(u32, u64, ProcessProbe)> = None;
+    let mut kids: Vec<ProcessProbe> = Vec::new();
+    let mut identified_while_running = false;
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end && h.0.try_wait().unwrap().is_none() {
+        if root.is_none()
+            && let Some((pid, start)) = meta_target_identity(s.path())
+            && let Ok(p) = ProcessProbe::open(pid)
+            && p.start_filetime() == start
+        {
+            root = Some((pid, start, p));
+        }
+        if let Some((pid, start, rp)) = &root {
+            let mut members = vec![(*pid, *start)];
+            members.extend(kids.iter().map(|k| (k.pid(), k.start_filetime())));
+            let v = surviving_descendants(
+                &win::process_snapshot().unwrap(),
+                &members,
+                &mut creation_of,
+            );
+            track_survivors(&v, &mut kids);
+            if kids.len() >= 2 && rp.exit_status().is_none() {
+                identified_while_running = h.0.try_wait().unwrap().is_none();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = h.0.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = h.0.kill();
+            break h.0.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = std::fs::read_to_string(&out_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&logs);
+    let code = status.code().unwrap_or(-1);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let (root_pid, root_start, root_probe) =
+        root.expect("the target was identified from meta.json while it ran");
+    assert!(
+        identified_while_running && kids.len() == 2,
+        "both children must be identified (pid + creation time) before the tree is ended: {} found",
+        kids.len()
+    );
     let dir = s.run_dir();
     let csv = read(&dir, "samples.csv");
     let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
@@ -492,16 +701,211 @@ fn tree_monitoring_counts_children_and_kills_the_whole_tree() {
         max_tree >= 3,
         "parent + 2 children expected, max tree_procs={max_tree}"
     );
-    let root = meta_pid(&dir);
-    assert_dead(root);
-    let leftover: Vec<_> = win::process_snapshot()
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.ppid == root)
-        .collect();
+    assert_eq!(meta_pid(&dir), root_pid);
     assert!(
-        leftover.is_empty(),
-        "children of the target survived: {leftover:?}"
+        root_probe.image_name().eq_ignore_ascii_case(OWN_IMAGE),
+        "the target image is {}",
+        root_probe.image_name()
+    );
+    assert!(
+        wait_exited(&root_probe, Duration::from_secs(5)),
+        "the target {root_pid} is still running"
+    );
+    for k in &kids {
+        assert!(
+            wait_exited(k, Duration::from_secs(5)),
+            "child {} (identified while the tree ran) is still running",
+            k.pid()
+        );
+    }
+    // No running descendant at any level of the target or of the identified children (identity by creation order;
+    // processes whose parent id is merely a reused id are reported as stale, not as survivors).
+    let mut members = vec![(root_pid, root_start)];
+    members.extend(kids.iter().map(|k| (k.pid(), k.start_filetime())));
+    let v = surviving_descendants(
+        &win::process_snapshot().unwrap(),
+        &members,
+        &mut creation_of,
+    );
+    assert!(
+        v.clean(),
+        "descendants of the tree survived: {:?}; unconfirmed identity: {:?} (ignored - stale parent ids: {:?}; foreign inaccessible: {:?})",
+        v.survivors,
+        v.unconfirmed,
+        v.stale,
+        v.inaccessible
+    );
+}
+
+/// Criterion strength with REAL processes (L-270): the same tree started WITHOUT a job, only its root ended, so both
+/// children outlive it (they end at their own deadline); the leftover check must report exactly those children.
+#[test]
+fn the_leftover_check_reports_real_children_that_outlive_their_root() {
+    let mut root = Command::new(TARGET)
+        .args([
+            "tree",
+            "--children",
+            "2",
+            "--mib",
+            "1",
+            "--duration-s",
+            "12",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mf-target");
+    let rp = ProcessProbe::open(root.id()).expect("probe the root");
+    let r = (root.id(), rp.start_filetime());
+    let mut kids: Vec<ProcessProbe> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    while kids.len() < 2 && Instant::now() < end {
+        let mut members = vec![r];
+        members.extend(kids.iter().map(|k| (k.pid(), k.start_filetime())));
+        let v = surviving_descendants(
+            &win::process_snapshot().unwrap(),
+            &members,
+            &mut creation_of,
+        );
+        track_survivors(&v, &mut kids);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    root.kill().unwrap();
+    let _ = root.wait();
+    assert!(rp.exit_status().is_some(), "the root has ended");
+    assert_eq!(kids.len(), 2, "both children identified while the root ran");
+    let v = surviving_descendants(&win::process_snapshot().unwrap(), &[r], &mut creation_of);
+    let mut found: Vec<u32> = v.survivors.iter().map(|(e, _)| e.pid).collect();
+    let mut expected: Vec<u32> = kids.iter().map(ProcessProbe::pid).collect();
+    found.sort_unstable();
+    expected.sort_unstable();
+    // the children end by themselves (own deadline < 12 s); wait through the held handles before asserting
+    let ended = kids.iter().all(|k| wait_exited(k, Duration::from_secs(20)));
+    assert_eq!(
+        found, expected,
+        "real children that outlive their root must be reported as survivors"
+    );
+    assert!(!v.clean());
+    assert!(ended, "the children ended at their own deadline");
+}
+
+fn entry(pid: u32, ppid: u32, name: &str) -> win::ProcEntry {
+    win::ProcEntry {
+        pid,
+        ppid,
+        threads: 1,
+        name: name.into(),
+    }
+}
+
+fn lookup(times: &[(u32, Created)]) -> impl FnMut(u32) -> Created + '_ {
+    move |pid| {
+        times
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map_or(Created::Gone, |(_, c)| *c)
+    }
+}
+
+fn pids(v: &[(win::ProcEntry, u64)]) -> Vec<u32> {
+    let mut p: Vec<u32> = v.iter().map(|(e, _)| e.pid).collect();
+    p.sort_unstable();
+    p
+}
+
+/// L-270 as observed: a foreign process keeps the id of its long-exited creator, and the system later gave that id to
+/// the test target. Older than the target, so it is not a descendant (the old check reported it as a survivor).
+#[test]
+fn a_stale_parent_id_from_a_reused_pid_is_not_a_descendant() {
+    let snap = [entry(2656, 22216, "foreign.exe")];
+    let v = surviving_descendants(
+        &snap,
+        &[(22216, 2_000)],
+        &mut lookup(&[(2656, Created::At(1_000))]),
+    );
+    assert!(v.clean(), "{v:?}");
+    assert_eq!(v.stale.len(), 1);
+}
+
+#[test]
+fn a_reused_target_pid_still_reports_its_real_surviving_child() {
+    let snap = [
+        entry(2656, 22216, "foreign.exe"),
+        entry(3000, 22216, "mf-target.exe"),
+    ];
+    let mut l = lookup(&[(2656, Created::At(1_000)), (3000, Created::At(2_500))]);
+    let v = surviving_descendants(&snap, &[(22216, 2_000)], &mut l);
+    assert_eq!(pids(&v.survivors), vec![3000]);
+    assert_eq!(v.stale.len(), 1);
+    assert!(!v.clean());
+}
+
+#[test]
+fn a_real_child_created_with_or_after_its_parent_is_a_survivor() {
+    let snap = [entry(10, 1, "a.exe"), entry(11, 1, "b.exe")];
+    let mut l = lookup(&[(10, Created::At(2_000)), (11, Created::At(2_001))]);
+    let v = surviving_descendants(&snap, &[(1, 2_000)], &mut l);
+    assert_eq!(pids(&v.survivors), vec![10, 11]);
+}
+
+#[test]
+fn descendants_are_found_at_every_level_and_through_exited_tracked_members() {
+    // root 1 -> 10 (running) -> 20 (running) -> 30 (running); root 1 -> 11 (tracked, exited) -> 21 (running);
+    // 22 names 10 as parent but is older than 10 (stale at the second level)
+    let snap = [
+        entry(10, 1, "c.exe"),
+        entry(20, 10, "c.exe"),
+        entry(30, 20, "c.exe"),
+        entry(21, 11, "c.exe"),
+        entry(22, 10, "other.exe"),
+    ];
+    let mut l = lookup(&[
+        (10, Created::At(110)),
+        (20, Created::At(120)),
+        (30, Created::At(130)),
+        (21, Created::At(121)),
+        (22, Created::At(50)),
+    ]);
+    let v = surviving_descendants(&snap, &[(1, 100), (11, 111)], &mut l);
+    assert_eq!(pids(&v.survivors), vec![10, 20, 21, 30]);
+    assert_eq!(v.stale.iter().map(|e| e.pid).collect::<Vec<_>>(), vec![22]);
+}
+
+/// Review finding (MEDIUM): a protected foreign process whose parent id names an exited creator (csrss.exe -> smss.exe)
+/// cannot be opened; it must not fail the check, while a refused process with the tree's own image must.
+#[test]
+fn a_refused_foreign_process_is_reported_but_a_refused_own_image_fails_the_check() {
+    let foreign = [entry(50, 1, "csrss.exe")];
+    let v = surviving_descendants(&foreign, &[(1, 100)], &mut lookup(&[(50, Created::Denied)]));
+    assert!(v.clean(), "{v:?}");
+    assert_eq!(v.inaccessible.len(), 1);
+    let own = [entry(50, 1, "csrss.exe"), entry(51, 1, "MF-TARGET.EXE")];
+    let mut l = lookup(&[(50, Created::Denied), (51, Created::Denied)]);
+    let v = surviving_descendants(&own, &[(1, 100)], &mut l);
+    assert_eq!(
+        v.unconfirmed.iter().map(|e| e.pid).collect::<Vec<_>>(),
+        vec![51]
+    );
+    assert!(
+        !v.clean(),
+        "a refused process with the tree's image cannot be ruled out"
+    );
+}
+
+#[test]
+fn an_unconfirmable_identity_fails_the_check_and_an_exited_one_does_not() {
+    let snap = [entry(40, 1, "locked.exe"), entry(41, 1, "gone.exe")];
+    let mut l = lookup(&[(40, Created::Unconfirmed), (41, Created::Gone)]);
+    let v = surviving_descendants(&snap, &[(1, 100)], &mut l);
+    assert!(v.survivors.is_empty());
+    assert_eq!(
+        v.unconfirmed.iter().map(|e| e.pid).collect::<Vec<_>>(),
+        vec![40]
+    );
+    assert!(
+        !v.clean(),
+        "an identity that cannot be confirmed must not pass"
     );
 }
 

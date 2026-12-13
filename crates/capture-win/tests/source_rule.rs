@@ -63,6 +63,10 @@ fn the_scan_covers_every_source_file_of_the_crate() {
         "window_sys.rs",
         "bin/mf-rec-worker.rs",
         "bin/mf-cap-run.rs",
+        "monitor_list.rs",
+        "monitor_sys.rs",
+        "source_monitor.rs",
+        "bin/mf-monitor-sim.rs",
     ] {
         assert!(
             names.iter().any(|n| n == must),
@@ -74,10 +78,11 @@ fn the_scan_covers_every_source_file_of_the_crate() {
         "the test window is the one excluded file"
     );
 }
+/// Task 036 (ADR 0068): `CreateForMonitor` left this list - its one controlled, BLOCKED use is pinned by
+/// `the_only_monitor_item_is_behind_the_block_and_the_identity_checks` below. Every other route to a monitor or the desktop stays forbidden.
 #[test]
 fn no_route_to_a_monitor_the_desktop_or_another_capture_technique_exists() {
     let forbidden = [
-        "CreateForMonitor",
         "TryCreateFromDisplayId",
         "DuplicateOutput",
         "IDXGIOutputDuplication",
@@ -267,8 +272,12 @@ fn every_capture_starts_through_the_common_source_model() {
         .collect();
     assert_eq!(
         openers,
-        ["source_window.rs"],
-        "only the window backend touches the capture type"
+        ["source_monitor.rs", "source_window.rs"],
+        "only the window backend and the (blocked) monitor backend touch the capture type"
+    );
+    assert!(
+        wgc.contains("pub(crate) fn open_monitor(") && !wgc.contains("pub fn open_monitor("),
+        "WgcFeed::open_monitor must stay crate-private"
     );
     let worker = code("bin/mf-rec-worker.rs");
     let at = |needle: &str| {
@@ -389,8 +398,12 @@ fn grants_come_only_from_the_policies_and_the_ui_never_opens_a_capture() {
     for (name, c) in capture_sources() {
         let product = c.split("#[cfg(test)]").next().unwrap_or("");
         let n = product.matches("Grant::issue(").count();
-        let allowed = if name == "source_window.rs" { 2 } else { 0 };
-        assert_eq!(n, allowed, "{name}: Grant::issue outside the two policies");
+        let allowed = match name.as_str() {
+            "source_window.rs" => 2,
+            "source_monitor.rs" => 1,
+            _ => 0,
+        };
+        assert_eq!(n, allowed, "{name}: Grant::issue outside the policies");
     }
     let sw = code("source_window.rs");
     let product = sw.split("#[cfg(test)]").next().unwrap_or("");
@@ -444,6 +457,12 @@ fn grants_come_only_from_the_policies_and_the_ui_never_opens_a_capture() {
             "CreateForWindow",
             "UserSelectedWindowPolicy",
             "SourceSlot",
+            "MonitorBackend",
+            "UserSelectedMonitorPolicy",
+            "open_monitor",
+            "CreateForMonitor",
+            "take_issued_monitor_grant",
+            "monitor_sys::",
         ] {
             assert!(
                 !text.contains(no),
@@ -463,4 +482,291 @@ fn grants_come_only_from_the_policies_and_the_ui_never_opens_a_capture() {
         owner < facts && admits < facts,
         "describe_with filters before reading the window"
     );
+}
+
+/// Task 036 (ADR 0068 §5): the ONE monitor capture item of the crate is created in `wgc::WgcFeed::open_monitor`, whose FIRST statement is the block;
+/// behind it the order is: identity verified against a fresh topology -> attempt counted -> `CreateForMonitor` -> identity verified again -> item size.
+/// The block is a constant `false` that no input can change, and the monitor backend checks it first as well.
+#[test]
+fn the_only_monitor_item_is_behind_the_block_and_the_identity_checks() {
+    let all: String = capture_sources().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(
+        all.matches("CreateForMonitor(").count(),
+        1,
+        "exactly one monitor item creation"
+    );
+    let wgc = code("wgc.rs");
+    let open = wgc
+        .find("pub(crate) fn open_monitor(")
+        .expect("open_monitor");
+    let body = &wgc[open..];
+    let first = body
+        .find('{')
+        .map(|i| body[i + 1..].trim_start())
+        .expect("body");
+    assert!(
+        first.starts_with("if !crate::source_monitor::LIVE_MONITOR_CAPTURE_RELEASED {"),
+        "the block is the first statement of open_monitor"
+    );
+    let at = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` not found in open_monitor"))
+    };
+    let (block, verify, count, create, recheck, size) = (
+        at("LIVE_MONITOR_CAPTURE_RELEASED"),
+        at("monitor_list::verify(&RealMonitors, salt, m)"),
+        at("MONITOR_ITEMS_ATTEMPTED.fetch_add("),
+        at("interop.CreateForMonitor("),
+        at("\"monitor re-check\""),
+        at("let s = item.Size()"),
+    );
+    assert!(
+        block < verify && verify < count && count < create && create < recheck && recheck < size,
+        "order must be: block, verify, count, CreateForMonitor, re-verify, size"
+    );
+    assert!(body.contains("HMONITOR(m.hmonitor as usize as *mut core::ffi::c_void)"));
+    let sm = code("source_monitor.rs");
+    assert_eq!(
+        sm.matches("pub const LIVE_MONITOR_CAPTURE_RELEASED: bool = false;")
+            .count(),
+        1,
+        "the block is a constant false"
+    );
+    let be = &sm[sm
+        .find("impl CaptureBackend for MonitorBackend")
+        .expect("monitor backend")..];
+    let open_be = &be[be.find("fn open(").expect("open")..];
+    let first = open_be
+        .find('{')
+        .map(|i| open_be[i + 1..].trim_start())
+        .expect("body");
+    assert!(
+        first.starts_with("if !LIVE_MONITOR_CAPTURE_RELEASED {"),
+        "the block is the first statement of the monitor backend"
+    );
+    // nothing can release it: no input is read where it lives, no other definition, no mutable switch anywhere in the crate or the UI
+    for (f, c) in [("source_monitor.rs", &sm), ("wgc.rs", &wgc)] {
+        for no in [
+            "std::env",
+            "env::var",
+            "arg_value",
+            "static mut",
+            "AtomicBool::new(true)",
+        ] {
+            assert!(!c.contains(no), "{f}: `{no}` near the block");
+        }
+    }
+    for (name, c) in capture_sources() {
+        assert!(
+            !c.contains("LIVE_MONITOR_CAPTURE_RELEASED: bool = true")
+                && (name == "source_monitor.rs"
+                    || !c.contains("LIVE_MONITOR_CAPTURE_RELEASED: bool")),
+            "{name}: another definition of the block"
+        );
+    }
+    // the backend opens a monitor only with the policy's one-time capability, after the block
+    assert!(
+        be.contains("grant.policy() != UserSelectedMonitorPolicy::NAME")
+            && be.contains("take_issued_monitor_grant(m)")
+    );
+    assert!(
+        sm.contains("static ISSUED_MONITOR_GRANT") && sm.contains("issued.as_ref() != Some(m)")
+    );
+    let policy = &sm[sm
+        .find("impl SourcePolicy for UserSelectedMonitorPolicy")
+        .expect("policy")..];
+    for must in [
+        "let Some(choice) = &self.choice else",
+        "choice != m",
+        "monitor_list::verify(",
+        "Grant::issue(",
+    ] {
+        assert!(
+            policy.contains(must),
+            "UserSelectedMonitorPolicy must contain `{must}`"
+        );
+    }
+}
+
+/// Task 036 (ADR 0068 §2, §3): reading the topology never reads a picture - no device context, no capture type, no DXGI output - and the hardware data
+/// (device path, EDID) are only hashed, never printed.
+#[test]
+fn the_monitor_list_reads_metadata_only_and_never_prints_hardware_data() {
+    for f in ["monitor_list.rs", "monitor_sys.rs"] {
+        let c = code(f);
+        for no in [
+            "WgcFeed",
+            "wgc::",
+            "CreateForWindow",
+            "CreateForMonitor",
+            "GraphicsCapture",
+            "StartCapture",
+            "Direct3D",
+            "Dxgi",
+            "IDXGI",
+            "BitBlt",
+            "CreateDC",
+            "GetDC",
+            "PrintWindow",
+            "println!",
+            "eprintln!",
+            "trace::",
+        ] {
+            assert!(
+                !c.contains(no),
+                "{f}: the monitor list must not touch `{no}`"
+            );
+        }
+    }
+    let sys = code("monitor_sys.rs");
+    let e = sys
+        .find("EnumDisplayMonitors(\n")
+        .or_else(|| sys.find("EnumDisplayMonitors("))
+        .expect("enumeration");
+    assert!(
+        sys[e..]
+            .trim_start_matches("EnumDisplayMonitors(")
+            .trim_start()
+            .starts_with("std::ptr::null_mut(),"),
+        "no device context"
+    );
+    let list = code("monitor_list.rs");
+    assert!(
+        list.contains("impl std::fmt::Debug for RawTarget")
+            && !list
+                .contains("#[derive(Clone, PartialEq, Eq, Default, Debug)]\npub struct RawTarget")
+    );
+    let shown = &list[list.find("pub fn distinguisher(").expect("distinguisher")
+        ..list.find("pub fn mode_text(").expect("mode_text")];
+    assert!(!shown.contains("device_path") && !shown.contains("edid"));
+}
+
+/// Task 036 (ADR 0068 §9): the synthetic topology and the synthetic monitor backend live only in the test tool; the tool never reads the real topology
+/// and never reaches the live backend, and the product has no synthetic monitor source.
+#[test]
+fn the_synthetic_monitor_path_is_separate_from_the_live_one() {
+    let sim = code("bin/mf-monitor-sim.rs");
+    for no in [
+        "RealMonitors",
+        "monitor_sys",
+        "MonitorBackend",
+        "open_monitor",
+        "backends(",
+        "WgcFeed",
+        "wgc::",
+        "CreateForMonitor",
+    ] {
+        assert!(!sim.contains(no), "mf-monitor-sim must not use `{no}`");
+    }
+    for (name, c) in capture_sources() {
+        if name != "bin/mf-monitor-sim.rs" {
+            assert!(
+                !c.contains("SimBackend") && !c.contains("SimSys"),
+                "{name}: synthetic monitor types in the product"
+            );
+        }
+    }
+}
+
+/// Task 036 follow-up (coordinator §3, reachability analysis without running anything): the live monitor path has exactly one entry and every route to
+/// it passes the blocked backend. Product code only (each file up to its `#[cfg(test)]`): `open_monitor` is defined once and called once - in
+/// `MonitorBackend::open`, after the block, the policy name, the one-time capability and the salt; `MonitorBackend` is constructed once - in
+/// `source_window::backends`; `backends(` is used only by the worker and by the own-test-window helper, which authorises only `OwnTestWindowsPolicy`
+/// (never a monitor grant); the metadata modules (`monitor_sys`, `monitor_list`) never reach the open path. The UI and the synthetic tool are covered by
+/// the rules above.
+#[test]
+fn the_live_monitor_path_is_reachable_only_through_the_blocked_backend() {
+    let product: Vec<(String, String)> = capture_sources()
+        .into_iter()
+        .map(|(n, c)| {
+            let p = c.split("#[cfg(test)]").next().unwrap_or("").to_string();
+            (n, p)
+        })
+        .collect();
+    let count = |needle: &str| -> Vec<(String, usize)> {
+        let mut v: Vec<(String, usize)> = product
+            .iter()
+            .map(|(n, c)| (n.clone(), c.matches(needle).count()))
+            .filter(|(_, k)| *k > 0)
+            .collect();
+        v.sort();
+        v
+    };
+    let file = |name: &str| -> &str {
+        &product
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+            .1
+    };
+    assert_eq!(
+        count("fn open_monitor("),
+        vec![("wgc.rs".to_string(), 1)],
+        "one definition"
+    );
+    assert_eq!(
+        count("open_monitor("),
+        vec![
+            ("source_monitor.rs".to_string(), 1),
+            ("wgc.rs".to_string(), 1)
+        ],
+        "open_monitor: the definition and exactly one call (the monitor backend)"
+    );
+    assert_eq!(
+        count("MonitorBackend::new("),
+        vec![("source_window.rs".to_string(), 1)],
+        "the monitor backend is constructed only in backends()"
+    );
+    assert_eq!(
+        count("backends("),
+        vec![
+            ("bin/mf-rec-worker.rs".to_string(), 1),
+            ("source_window.rs".to_string(), 2)
+        ],
+        "backends(): its definition, the own-test-window helper and the worker"
+    );
+    let sm = file("source_monitor.rs");
+    let be = &sm[sm
+        .find("impl CaptureBackend for MonitorBackend")
+        .expect("monitor backend")..];
+    let at = |s: &str| {
+        be.find(s)
+            .unwrap_or_else(|| panic!("`{s}` not in MonitorBackend::open"))
+    };
+    let (block, policy, capability, salt, open) = (
+        at("if !LIVE_MONITOR_CAPTURE_RELEASED {"),
+        at("grant.policy() != UserSelectedMonitorPolicy::NAME"),
+        at("take_issued_monitor_grant(m)"),
+        at("let Some(salt) = self.salt else"),
+        at("WgcFeed::open_monitor(m, salt, stop)"),
+    );
+    assert!(
+        block < policy && policy < capability && capability < salt && salt < open,
+        "order in MonitorBackend::open: block, policy, capability, salt, open_monitor"
+    );
+    let sw = file("source_window.rs");
+    let helper = &sw[sw
+        .find("pub fn start_own_test_window(")
+        .expect("own-test-window helper")..];
+    let helper = &helper[..helper.find("\n}\n").unwrap_or(helper.len())];
+    assert!(
+        helper.contains("fixture_candidate(0, spec)")
+            && helper.contains("slot.authorize(&OwnTestWindowsPolicy)")
+            && !helper.contains("Monitor"),
+        "the own-test-window helper grants only its own test window"
+    );
+    for f in ["monitor_sys.rs", "monitor_list.rs"] {
+        for no in [
+            "open_monitor",
+            "MonitorBackend",
+            "backends(",
+            "WgcFeed",
+            "SourceSlot",
+        ] {
+            assert!(
+                !file(f).contains(no),
+                "{f}: metadata reading must not reach `{no}`"
+            );
+        }
+    }
 }

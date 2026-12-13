@@ -12,8 +12,15 @@
 //!        | user-window:<pid>:<hwnd>:<created>             a window the USER chose in the window picker (Task 034): the worker describes it itself, with
 //!                                                         the rules of `--scope` (required), and records it only with `--confirmed` = exactly that identity
 //!        | game:<pid>:<hwnd>:<created>:<nonce>:<exe>      a stand-in game over a test window (refused by the policy: D-149)
-//!        | monitor:<device>:<adapter luid>:<output>       a stand-in monitor, never enumerated or captured (refused: Phase 06-H)
+//!        | monitor:<device>:<adapter luid>:<output>       a stand-in monitor, never enumerated or captured (refused by the window policies)
+//!        | user-monitor:<identity>                         a monitor the USER chose (Task 036, ADR 0068; identity = `monitor_list::identity_arg`): the
+//!                                                         worker describes it itself from a fresh topology reading (metadata only) with `--id-salt`
+//!                                                         (required), and grants it only with `--confirmed` = exactly that identity. The live monitor
+//!                                                         backend is BLOCKED: the start is refused before any capture item (`MONITOR-ITEMS attempted=0`)
 //! ```
+//! `mf-rec-worker --list-monitors --id-salt <hex>` (Task 036) prints `MONITORS entries=.. available=.. problem=.. released=..` (released = the compiled live-capture block; measurements refuse to start a monitor unless it is false) and one `MONITOR id=<identity>
+//! primary=.. availability=..` line per monitor of the topology (metadata only; the identity holds the GDI name, the handle and salted hashes, no device
+//! data) and ends; nothing is selected or captured.
 //! Control: one line `STOP` on stdin ends the recording in an orderly way (end of stdin does the same). Output on stdout, one line each: `CANDIDATE ..` per
 //! entry, `SELECTED id=..`, `AUTHORIZED policy=..`, `REFUSED <stage>: <why>` (nothing was created), `STARTED pid=.. size=WxH`, `SOURCE <json>` (the source
 //! slot at the end), `ENDED <json report>`. Exit code: 0 = finished without any fault, 1 = ended with a fault or with a source that was lost, 2 = bad
@@ -23,6 +30,8 @@
 //! `STATE lost` / `STATE active` / `STATE rejected-return` when the source is lost or comes back. Titles are never printed.
 
 use capture_win::identity::TargetSpec;
+use capture_win::monitor_list::{self, IdSalt, RealMonitors};
+use capture_win::source_monitor::{self, UserSelectedMonitorPolicy, monitor_candidate};
 use capture_win::source_window::{
     OwnTestWindowsPolicy, UserChoice, UserSelectedWindowPolicy, backends, fixture_candidate,
     user_window_candidate,
@@ -87,9 +96,31 @@ fn window_spec(parts: &[&str]) -> Result<TargetSpec, String> {
 
 /// One `--candidate` entry -> a candidate of the list. Test windows: the caller states the identity, the backend proves it. A window the user chose: the
 /// worker describes it itself inside `scope` (nothing outside the scope is read).
-fn candidate(id: u32, spec: &str, scope: Option<&ListScope>) -> Result<Candidate, String> {
+fn candidate(
+    id: u32,
+    spec: &str,
+    scope: Option<&ListScope>,
+    salt: Option<IdSalt>,
+) -> Result<Candidate, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     match parts.first().copied() {
+        Some("user-monitor") => {
+            let salt = salt.ok_or("candidate: a user-monitor needs --id-salt")?;
+            let wanted = monitor_list::parse_identity_arg(&spec["user-monitor:".len()..])?;
+            // described from a fresh reading of the topology (metadata only); an identity that is not there now is still an entry, refused explicitly
+            let list = monitor_list::list_monitors(&RealMonitors, salt);
+            Ok(match list.entries.iter().find(|e| e.identity == wanted) {
+                Some(e) => monitor_candidate(id, e),
+                None => Candidate {
+                    id,
+                    identity: SourceIdentity::Monitor(wanted),
+                    label: "monitor wybrany przez użytkownika".into(),
+                    availability: Availability::Gone(
+                        "the monitor is not in the current topology with this identity".into(),
+                    ),
+                },
+            })
+        }
         Some("window") => Ok(fixture_candidate(id, &window_spec(&parts[1..])?)),
         Some("user-window") => {
             let scope = scope.ok_or("candidate: a user-window needs --scope")?;
@@ -153,20 +184,17 @@ fn candidate(id: u32, spec: &str, scope: Option<&ListScope>) -> Result<Candidate
         }
         Some("monitor") => Ok(Candidate {
             id,
-            identity: SourceIdentity::Monitor(MonitorIdentity {
-                device: parts
-                    .get(1)
-                    .ok_or("candidate: the device is missing")?
-                    .to_string(),
-                adapter_luid: parts
+            identity: SourceIdentity::Monitor(MonitorIdentity::stand_in(
+                parts.get(1).ok_or("candidate: the device is missing")?,
+                parts
                     .get(2)
                     .and_then(|v| v.parse().ok())
                     .ok_or("candidate: invalid adapter luid")?,
-                output: parts
+                parts
                     .get(3)
                     .and_then(|v| v.parse().ok())
                     .ok_or("candidate: invalid output")?,
-            }),
+            )),
             label: "stand-in monitor (never enumerated, never captured)".into(),
             availability: Availability::Available,
         }),
@@ -289,8 +317,36 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         ));
     }
     capture_win::identity::declare_own_peers(peers);
+    // Task 036: the monitors of the display topology (metadata only, never a picture), with identities salted by `--id-salt`; nothing is selected
+    if args.iter().any(|a| a == "--list-monitors") {
+        let salt = IdSalt::parse(&req("--id-salt")?)?;
+        let l = monitor_list::list_monitors(&RealMonitors, salt);
+        println!(
+            "MONITORS entries={} available={} problem={} released={}",
+            l.entries.len(),
+            l.entries
+                .iter()
+                .filter(|e| e.availability == Availability::Available)
+                .count(),
+            l.problem.is_some(),
+            capture_win::source_monitor::live_monitor_capture_released()
+        );
+        for e in &l.entries {
+            println!(
+                "MONITOR id={} primary={} availability={}",
+                monitor_list::identity_arg(&e.identity),
+                e.primary,
+                availability_text(&e.availability)
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let scope = match arg_value(args, "--scope") {
         Some(s) => Some(ListScope::parse(&s)?),
+        None => None,
+    };
+    let salt = match arg_value(args, "--id-salt") {
+        Some(s) => Some(IdSalt::parse(&s)?),
         None => None,
     };
     // discovery: the list of candidates (one test window from the legacy options, or the `--candidate` list)
@@ -317,6 +373,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             u32::try_from(i).map_err(|_| "too many candidates")?,
             s,
             scope.as_ref(),
+            salt,
         )?;
         println!(
             "CANDIDATE id={} kind={:?} availability={} label={}",
@@ -379,7 +436,23 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     println!("SELECTED id={select}");
     // a window the user chose is granted only by the window picker policy, with the user's explicit choice; test windows by their own policy
-    let policy: Box<dyn SourcePolicy> = if specs.iter().any(|s| s.starts_with("user-window:")) {
+    let user_monitor = specs.iter().any(|s| s.starts_with("user-monitor:"));
+    let user_window = specs.iter().any(|s| s.starts_with("user-window:"));
+    if user_monitor && user_window {
+        return Err("give user-window or user-monitor entries, not both".into());
+    }
+    let policy: Box<dyn SourcePolicy> = if user_monitor {
+        // a monitor the user chose: granted only by the monitor policy, with the user's explicit confirmation of exactly that identity
+        let choice = match arg_value(args, "--confirmed") {
+            Some(c) => Some(monitor_list::parse_identity_arg(&c)?),
+            None => None,
+        };
+        Box::new(UserSelectedMonitorPolicy::new(
+            choice,
+            Arc::new(RealMonitors),
+            salt.ok_or("a user-monitor needs --id-salt")?,
+        ))
+    } else if user_window {
         let choice = match arg_value(args, "--confirmed") {
             Some(c) => Some(UserChoice::from_arg(&c)?),
             None => None,
@@ -400,10 +473,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         slot.grant().map_or("", |g| g.policy()),
         json_str(slot.grant().map_or("", |g| g.scope()))
     );
-    let feed = match slot.start(&backends(), Arc::clone(&stop)) {
+    let feed = match slot.start(&backends(salt), Arc::clone(&stop)) {
         Ok(f) => f,
         Err(r) => {
             println!("REFUSED start: {r}");
+            if user_monitor {
+                // evidence of the block: no monitor capture item was attempted by this process
+                println!(
+                    "MONITOR-ITEMS attempted={}",
+                    source_monitor::monitor_items_attempted()
+                );
+            }
             return Ok(ExitCode::from(3));
         }
     };

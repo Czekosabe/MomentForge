@@ -17,6 +17,13 @@
 //! `Toggle` from the hotkey. All of them go through the same start check, the same fresh description of the chosen window and the same worker
 //! with `UserSelectedWindowPolicy`; the hotkey has no start path of its own. `Toggle` is ignored while starting or stopping, and hotkey commands
 //! closer than [`HOTKEY_MIN_INTERVAL`] to the previous accepted one are ignored (counted in the event log).
+//!
+//! Task 036 (Phase 06-H, ADR 0068): a source mode "Okno / Monitor". In the monitor mode the list shows the monitors of the display topology - metadata
+//! only, read on its own thread, never a picture or a thumbnail - and the user chooses ONE (choosing starts nothing). The start goes through the same
+//! contract: [`Recorder::start_blocker`] refuses while the live monitor backend is blocked (`source_monitor::live_monitor_capture_released()`), and the
+//! backend refuses again before any capture item; behind the block the choice is verified against a fresh topology and the worker gets the identity
+//! with the salt of this session. The hotkey acts on the source of the current mode; a refusal never switches the mode or the selection. The event log
+//! holds counts, states and handles, never monitor names, device paths or EDID data. Accessibility ids (`mf.rec.*`) do not depend on the shown text.
 
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
@@ -26,9 +33,57 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
+use capture_win::monitor_list::{
+    self, IdSalt, MonitorEntry, MonitorList, MonitorSys, RealMonitors,
+};
+use capture_win::source_monitor;
 use capture_win::window_list::{self, ListOptions, ListScope, WindowEntry};
 use eframe::egui;
-use recording_core::source::{Availability, WindowIdentity};
+use recording_core::source::{Availability, MonitorIdentity, WindowIdentity};
+
+/// What the recorder records: one window or one monitor (games: Phase 06-J).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMode {
+    Window,
+    Monitor,
+}
+
+impl SourceMode {
+    fn key(self) -> &'static str {
+        match self {
+            SourceMode::Window => "window",
+            SourceMode::Monitor => "monitor",
+        }
+    }
+}
+
+/// What a running session records (a copy taken when it started).
+#[derive(Debug, Clone)]
+enum RecTarget {
+    Window(WindowEntry),
+    Monitor(MonitorEntry),
+}
+
+impl RecTarget {
+    fn label(&self) -> String {
+        match self {
+            RecTarget::Window(w) => format!("{} — {}", w.title, w.app),
+            RecTarget::Monitor(m) => format!("monitor {}", m.name),
+        }
+    }
+    fn distinguisher(&self) -> String {
+        match self {
+            RecTarget::Window(w) => format!("Nagrywane okno: {}", w.distinguisher()),
+            RecTarget::Monitor(m) => format!("Nagrywany monitor: {}", m.distinguisher()),
+        }
+    }
+}
+
+/// Sets the accessibility id of a widget (UI Automation `AutomationId`): stable, independent of the shown text.
+fn a11y_id(ui: &egui::Ui, r: &egui::Response, id: &str) {
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
+}
 
 /// The longest recording the picker starts (the authorised limit of the recording worker).
 pub const MAX_SECONDS: u64 = 300;
@@ -159,7 +214,7 @@ struct Session {
     /// Keeps the worker inside a Job object that kills it when this program ends.
     _job: proc_job::Job,
     /// What is recorded: a copy taken when the recording started (the list may change meanwhile).
-    target: WindowEntry,
+    target: RecTarget,
     out_dir: PathBuf,
     started: Instant,
     capturing_at: Option<Instant>,
@@ -190,6 +245,16 @@ pub struct Recorder {
     run_no: u32,
     /// The last accepted hotkey command (burst protection).
     last_hotkey: Option<Instant>,
+    /// Task 036: the source mode, the monitor list of the last reading and the user's monitor choice.
+    mode: SourceMode,
+    monitors: Vec<MonitorEntry>,
+    monitor_problem: Option<String>,
+    monitor_listing: Option<Receiver<MonitorList>>,
+    monitor_selected: Option<MonitorIdentity>,
+    /// The salt of the monitor identities of this session (passed to the worker; tokens of other sessions never compare).
+    salt: IdSalt,
+    /// Where the topology comes from (the real one; tests give a fixed one).
+    monitor_sys: Arc<dyn MonitorSys>,
 }
 
 impl Recorder {
@@ -218,7 +283,85 @@ impl Recorder {
             t0: Instant::now(),
             run_no: 0,
             last_hotkey: None,
+            mode: SourceMode::Window,
+            monitors: Vec::new(),
+            monitor_problem: None,
+            monitor_listing: None,
+            monitor_selected: None,
+            salt: IdSalt::fresh(),
+            monitor_sys: Arc::new(RealMonitors),
         }
+    }
+
+    /// Switches the source mode (never while a recording runs; it starts nothing and keeps the choice of each mode).
+    fn set_mode(&mut self, m: SourceMode, ctx: &egui::Context) {
+        if m == self.mode || self.session.is_some() {
+            return;
+        }
+        self.mode = m;
+        self.notice = None;
+        self.event("mode", &format!("\"mode\":\"{}\"", m.key()));
+        self.refresh(ctx);
+    }
+
+    /// Reads the monitor list on its own thread (metadata only; at most one reading at a time).
+    fn refresh_monitors(&mut self, ctx: &egui::Context) {
+        if self.monitor_listing.is_some() {
+            self.refresh_pending = true;
+            return;
+        }
+        let (tx, rx) = sync_channel(1);
+        let repaint = ctx.clone();
+        let sys = Arc::clone(&self.monitor_sys);
+        let salt = self.salt;
+        std::thread::spawn(move || {
+            let _ = tx.send(monitor_list::list_monitors(sys.as_ref(), salt));
+            repaint.request_repaint();
+        });
+        self.monitor_listing = Some(rx);
+    }
+
+    /// Applies a finished monitor list; a choice that is not listed with the identical identity is dropped (never moved to another monitor).
+    fn take_monitors(&mut self) {
+        let Some(rx) = &self.monitor_listing else {
+            return;
+        };
+        let list = match rx.try_recv() {
+            Ok(l) => l,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => MonitorList::default(),
+        };
+        self.monitor_listing = None;
+        self.monitors = list.entries;
+        self.monitor_problem = list.problem;
+        if let Some(sel) = &self.monitor_selected
+            && !self.monitors.iter().any(|e| e.identity == *sel)
+        {
+            self.monitor_selected = None;
+            self.notice = Some(
+                "Wybrany monitor zniknął lub zmieniła się konfiguracja ekranów — wybierz monitor ponownie."
+                    .into(),
+            );
+            self.event("selection-dropped", "\"why\":\"monitor-not-listed\"");
+        }
+        let available = self
+            .monitors
+            .iter()
+            .filter(|e| e.availability == Availability::Available)
+            .count();
+        self.event(
+            "monitor-list",
+            &format!(
+                "\"entries\":{},\"available\":{available},\"problem\":{}",
+                self.monitors.len(),
+                self.monitor_problem.is_some()
+            ),
+        );
+    }
+
+    fn selected_monitor(&self) -> Option<&MonitorEntry> {
+        let sel = self.monitor_selected.as_ref()?;
+        self.monitors.iter().find(|e| e.identity == *sel)
     }
 
     pub fn toggle(&mut self) {
@@ -357,6 +500,10 @@ impl Recorder {
     /// Starts building the list on its own thread (at most one at a time); [`Recorder::take_list`] applies it.
     fn refresh(&mut self, ctx: &egui::Context) {
         self.refresh_pending = false;
+        if self.mode == SourceMode::Monitor {
+            self.refresh_monitors(ctx);
+            return;
+        }
         if self.listing.is_some() {
             self.refresh_pending = true; // one more after the running one
             return;
@@ -442,13 +589,31 @@ impl Recorder {
         if self.session.is_some() {
             return Some("Trwa nagrywanie — najpierw je zatrzymaj.".into());
         }
-        let Some(e) = self.selected_entry() else {
-            return Some("Najpierw wybierz okno z listy.".into());
-        };
-        match &e.availability {
-            Availability::Available => {}
-            Availability::Hidden(w) | Availability::Unsupported(w) | Availability::Gone(w) => {
-                return Some(format!("Tego okna nie można teraz nagrać: {w}."));
+        if self.mode == SourceMode::Monitor {
+            let Some(e) = self.selected_monitor() else {
+                return Some("Najpierw wybierz monitor z listy.".into());
+            };
+            match &e.availability {
+                Availability::Available => {}
+                Availability::Hidden(w) | Availability::Unsupported(w) | Availability::Gone(w) => {
+                    return Some(format!("Tego monitora nie można teraz nagrać: {w}."));
+                }
+            }
+            if !source_monitor::live_monitor_capture_released() {
+                return Some(
+                    "Nagrywanie monitora jest zablokowane do czasu weryfikacji na rzeczywistym sprzęcie (Task 036)."
+                        .into(),
+                );
+            }
+        } else {
+            let Some(e) = self.selected_entry() else {
+                return Some("Najpierw wybierz okno z listy.".into());
+            };
+            match &e.availability {
+                Availability::Available => {}
+                Availability::Hidden(w) | Availability::Unsupported(w) | Availability::Gone(w) => {
+                    return Some(format!("Tego okna nie można teraz nagrać: {w}."));
+                }
             }
         }
         if self.cfg.ffmpeg.as_ref().is_none_or(|p| !p.is_file()) {
@@ -461,6 +626,101 @@ impl Recorder {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        match self.mode {
+            SourceMode::Window => self.start_window(ctx),
+            SourceMode::Monitor => self.start_monitor(ctx),
+        }
+    }
+
+    /// A new folder for one recording (`None`: refused, the reason is shown).
+    fn new_out_dir(&mut self) -> Option<PathBuf> {
+        self.run_no += 1;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let out_dir = self
+            .cfg
+            .out_root
+            .join(format!("rec-{stamp}-{}", self.run_no));
+        if let Err(e) = std::fs::create_dir_all(&self.cfg.out_root) {
+            self.set_state(RecState::Refused {
+                why: "Nie można utworzyć folderu nagrań.".into(),
+                detail: e.to_string(),
+            });
+            return None;
+        }
+        Some(out_dir)
+    }
+
+    /// Task 036: the start of a monitor recording. Behind the block only (the blocker refused already; checked here again). The choice is verified
+    /// against a fresh topology - a disconnected, changed or re-arranged monitor is refused, never replaced - and the worker gets exactly that
+    /// identity, its explicit confirmation and the salt of this session; the worker's policy and backend verify it again.
+    fn start_monitor(&mut self, ctx: &egui::Context) {
+        let Some(sel) = self.monitor_selected.clone() else {
+            return;
+        };
+        self.event(
+            "start-requested",
+            &format!("\"mode\":\"monitor\",\"hmonitor\":{}", sel.hmonitor),
+        );
+        if !source_monitor::live_monitor_capture_released() {
+            self.set_state(RecState::Refused {
+                why: "Nagrywanie monitora jest zablokowane do czasu weryfikacji na rzeczywistym sprzęcie (Task 036).".into(),
+                detail: source_monitor::BLOCKED_REASON.into(),
+            });
+            return;
+        }
+        let fresh = match monitor_list::verify(self.monitor_sys.as_ref(), self.salt, &sel) {
+            Ok(e) => e,
+            Err(stale) => {
+                self.monitor_selected = None;
+                self.set_state(RecState::Refused {
+                    why: "Wybór jest nieaktualny: monitor został odłączony lub zmieniła się konfiguracja ekranów. Odśwież listę i wybierz monitor ponownie.".into(),
+                    detail: stale.to_string(),
+                });
+                self.event("stale-selection", "\"mode\":\"monitor\"");
+                self.refresh(ctx);
+                return;
+            }
+        };
+        let (Some(ffmpeg), Some(worker)) = (self.cfg.ffmpeg.clone(), self.worker_path()) else {
+            return;
+        };
+        let Some(out_dir) = self.new_out_dir() else {
+            return;
+        };
+        let id = monitor_list::identity_arg(&sel);
+        let mut args: Vec<String> = vec![
+            "--ffmpeg".into(),
+            ffmpeg.display().to_string(),
+            "--out".into(),
+            out_dir.display().to_string(),
+            "--candidate".into(),
+            format!("user-monitor:{id}"),
+            "--select".into(),
+            "0".into(),
+            "--confirmed".into(),
+            id,
+            "--id-salt".into(),
+            self.salt.to_arg(),
+            "--seconds".into(),
+            self.cfg.seconds.to_string(),
+            "--fps".into(),
+            self.cfg.fps.to_string(),
+            "--grace-ms".into(),
+            GRACE_MS.to_string(),
+            "--session".into(),
+            "monitor".into(),
+        ];
+        if let Some(enc) = &self.cfg.encoder {
+            args.push("--encoder".into());
+            args.push(enc.clone());
+        }
+        let ev = format!("\"mode\":\"monitor\",\"hmonitor\":{}", sel.hmonitor);
+        self.launch(ctx, args, &worker, out_dir, RecTarget::Monitor(fresh), &ev);
+    }
+
+    fn start_window(&mut self, ctx: &egui::Context) {
         let Some(sel) = self.selected.clone() else {
             return;
         };
@@ -502,21 +762,9 @@ impl Recorder {
         let (Some(ffmpeg), Some(worker)) = (self.cfg.ffmpeg.clone(), self.worker_path()) else {
             return;
         };
-        self.run_no += 1;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let out_dir = self
-            .cfg
-            .out_root
-            .join(format!("rec-{stamp}-{}", self.run_no));
-        if let Err(e) = std::fs::create_dir_all(&self.cfg.out_root) {
-            self.set_state(RecState::Refused {
-                why: "Nie można utworzyć folderu nagrań.".into(),
-                detail: e.to_string(),
-            });
+        let Some(out_dir) = self.new_out_dir() else {
             return;
-        }
+        };
         let b = sel.binding;
         let mut args: Vec<String> = vec![
             "--ffmpeg".into(),
@@ -544,6 +792,20 @@ impl Recorder {
             args.push("--encoder".into());
             args.push(enc.clone());
         }
+        let ev = format!("\"pid\":{},\"hwnd\":{}", b.pid, b.hwnd);
+        self.launch(ctx, args, &worker, out_dir, RecTarget::Window(fresh), &ev);
+    }
+
+    /// Starts the recording worker for one prepared start (window or monitor) in a Job object and follows its lines.
+    fn launch(
+        &mut self,
+        ctx: &egui::Context,
+        args: Vec<String>,
+        worker: &Path,
+        out_dir: PathBuf,
+        target: RecTarget,
+        ev: &str,
+    ) {
         let job = match proc_job::Job::new_kill_on_close() {
             Ok(j) => j,
             Err(code) => {
@@ -554,7 +816,7 @@ impl Recorder {
                 return;
             }
         };
-        let mut cmd = Command::new(&worker);
+        let mut cmd = Command::new(worker);
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -601,7 +863,7 @@ impl Recorder {
             stdin,
             rx,
             _job: job,
-            target: fresh,
+            target,
             out_dir,
             started: Instant::now(),
             capturing_at: None,
@@ -611,10 +873,7 @@ impl Recorder {
         });
         self.notice = None;
         self.set_state(RecState::Starting);
-        self.event(
-            "worker-started",
-            &format!("\"pid\":{},\"hwnd\":{}", b.pid, b.hwnd),
-        );
+        self.event("worker-started", ev);
     }
 
     fn stop(&mut self) {
@@ -738,11 +997,18 @@ impl Recorder {
                 true,
             ),
             (Some("SourceGone"), _) => (
-                format!(
-                    "Nagrywanie zakończone: okno zostało utracone (zamknięte, ukryte lub zastąpione innym oknem) i nie wróciło w ciągu {} s. Nic innego nie zostało nagrane. Plik: {}",
-                    GRACE_MS / 1000,
-                    file.display()
-                ),
+                match s.target {
+                    RecTarget::Window(_) => format!(
+                        "Nagrywanie zakończone: okno zostało utracone (zamknięte, ukryte lub zastąpione innym oknem) i nie wróciło w ciągu {} s. Nic innego nie zostało nagrane. Plik: {}",
+                        GRACE_MS / 1000,
+                        file.display()
+                    ),
+                    RecTarget::Monitor(_) => format!(
+                        "Nagrywanie zakończone: monitor został odłączony lub zmieniła się konfiguracja ekranów i ten sam monitor nie wrócił w ciągu {} s. Nic innego nie zostało nagrane. Plik: {}",
+                        GRACE_MS / 1000,
+                        file.display()
+                    ),
+                },
                 false,
             ),
             (Some(r), _) => (
@@ -780,13 +1046,15 @@ impl Recorder {
             return;
         }
         self.take_list(ctx);
+        self.take_monitors();
         if self.refresh_pending {
             self.refresh(ctx);
         }
         let mut open = true;
         let mut action: Option<Action> = None;
         let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 640.0);
-        egui::Window::new("Nagrywanie okna")
+        egui::Window::new("Nagrywanie")
+            .id(egui::Id::unique("mf.rec.window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -806,6 +1074,15 @@ impl Recorder {
                     self.event("select", &format!("\"pid\":{},\"hwnd\":{}", b.pid, b.hwnd));
                 }
             }
+            Some(Action::Mode(m)) => self.set_mode(m, ctx),
+            Some(Action::SelectMonitor(i)) => {
+                if let Some(e) = self.monitors.get(i) {
+                    let h = e.identity.hmonitor;
+                    self.monitor_selected = Some(e.identity.clone());
+                    self.notice = None;
+                    self.event("select", &format!("\"mode\":\"monitor\",\"hmonitor\":{h}"));
+                }
+            }
             Some(Action::Start) => {
                 self.command(RecCommand::Start, CommandOrigin::Button, ctx);
             }
@@ -820,14 +1097,11 @@ impl Recorder {
     }
 
     fn status_text(&self) -> String {
-        let target = self
-            .session
-            .as_ref()
-            .map(|s| format!("{} — {}", s.target.title, s.target.app));
+        let target = self.session.as_ref().map(|s| s.target.label());
         match &self.state {
             RecState::Idle => "Stan nagrywania: Gotowe".into(),
             RecState::Starting => format!(
-                "Stan nagrywania: Uruchamianie… (oczekiwanie na pierwszy obraz okna: {})",
+                "Stan nagrywania: Uruchamianie… (oczekiwanie na pierwszy obraz: {})",
                 target.unwrap_or_default()
             ),
             RecState::Recording => format!(
@@ -864,6 +1138,21 @@ impl Recorder {
         if matches!(self.cfg.scope, Ok(ListScope::OwnProcesses(_))) {
             ui.small("Tryb testowy: lista obejmuje wyłącznie okna wskazanych własnych procesów testowych.");
         }
+        // the source mode (Task 036): switching starts nothing and is not possible while a recording runs
+        ui.horizontal(|ui| {
+            ui.label("Źródło:");
+            let idle = self.session.is_none();
+            for (m, text, id) in [
+                (SourceMode::Window, "Okno", "mf.rec.mode.window"),
+                (SourceMode::Monitor, "Monitor", "mf.rec.mode.monitor"),
+            ] {
+                let r = ui.add_enabled(idle, egui::Button::selectable(self.mode == m, text));
+                a11y_id(ui, &r, id);
+                if r.clicked() {
+                    action = Some(Action::Mode(m));
+                }
+            }
+        });
         // what is being recorded: unmistakable while a session runs
         let status = self.status_text();
         let color = match self.state {
@@ -873,9 +1162,10 @@ impl Recorder {
             }
             _ => ui.visuals().text_color(),
         };
-        ui.label(egui::RichText::new(status).color(color).strong());
+        let r = ui.label(egui::RichText::new(status).color(color).strong());
+        a11y_id(ui, &r, "mf.rec.status");
         if let Some(s) = &self.session {
-            ui.small(format!("Nagrywane okno: {}", s.target.distinguisher()));
+            ui.small(s.target.distinguisher());
         }
         if let RecState::Refused { detail, .. } = &self.state
             && !detail.is_empty()
@@ -887,11 +1177,19 @@ impl Recorder {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            if ui
-                .button("Odśwież listę okien")
-                .on_hover_text("Ponownie wyszukuje okna. Nie rozpoczyna nagrywania.")
-                .clicked()
-            {
+            let (refresh_text, refresh_hint) = match self.mode {
+                SourceMode::Window => (
+                    "Odśwież listę okien",
+                    "Ponownie wyszukuje okna. Nie rozpoczyna nagrywania.",
+                ),
+                SourceMode::Monitor => (
+                    "Odśwież listę monitorów",
+                    "Ponownie odczytuje konfigurację ekranów (bez odczytu obrazu). Nie rozpoczyna nagrywania.",
+                ),
+            };
+            let r = ui.button(refresh_text).on_hover_text(refresh_hint);
+            a11y_id(ui, &r, "mf.rec.refresh");
+            if r.clicked() {
                 action = Some(Action::Refresh);
             }
             let blocker = self.start_blocker();
@@ -901,16 +1199,19 @@ impl Recorder {
             );
             let start = match &blocker {
                 Some(b) => start.on_disabled_hover_text(b),
-                None => start.on_hover_text("Nagrywa wyłącznie wybrane okno (obraz, bez dźwięku)."),
+                None => start.on_hover_text(match self.mode {
+                    SourceMode::Window => "Nagrywa wyłącznie wybrane okno (obraz, bez dźwięku).",
+                    SourceMode::Monitor => "Nagrywa wyłącznie wybrany monitor (obraz, bez dźwięku).",
+                }),
             };
+            a11y_id(ui, &start, "mf.rec.start");
             if start.clicked() {
                 action = Some(Action::Start);
             }
             let can_stop = self.session.as_ref().is_some_and(|s| s.stdin.is_some());
-            if ui
-                .add_enabled(can_stop, egui::Button::new("Zatrzymaj nagrywanie"))
-                .clicked()
-            {
+            let stop = ui.add_enabled(can_stop, egui::Button::new("Zatrzymaj nagrywanie"));
+            a11y_id(ui, &stop, "mf.rec.stop");
+            if stop.clicked() {
                 action = Some(Action::Stop);
             }
         });
@@ -919,11 +1220,29 @@ impl Recorder {
         {
             ui.small(b);
         }
+        if self.mode == SourceMode::Monitor {
+            let sel_text = match self.selected_monitor() {
+                Some(e) => format!(
+                    "Wybrany monitor: {} — {} ({})",
+                    e.name,
+                    e.mode_text(),
+                    e.distinguisher()
+                ),
+                None => "Wybrany monitor: brak".into(),
+            };
+            let r = ui.label(sel_text);
+            a11y_id(ui, &r, "mf.rec.selected");
+            ui.small("Nagrywany byłby tylko obraz wybranego monitora — bez dźwięku, mikrofonu i dźwięku systemu. Wybór monitora nie jest zgodą na nagrywanie dźwięku. Lista nie pokazuje podglądu zawartości ekranów.");
+            ui.separator();
+            self.monitor_rows(ui, &mut action);
+            return action;
+        }
         let sel_text = match self.selected_entry() {
             Some(e) => format!("Wybrane: {} — {} ({})", e.title, e.app, e.distinguisher()),
             None => "Wybrane: brak".into(),
         };
-        ui.label(sel_text);
+        let r = ui.label(sel_text);
+        a11y_id(ui, &r, "mf.rec.selected");
         ui.small(
             "Nagrywany jest tylko obraz wybranego okna — bez dźwięku, mikrofonu i dźwięku systemu.",
         );
@@ -959,7 +1278,9 @@ impl Recorder {
                         // one line: the title, the application and what tells this window apart from others with the same title
                         let text =
                             format!("{} — {} · {} · {avail}", e.title, e.app, e.distinguisher());
-                        if ui.selectable_label(selected, text).clicked() {
+                        let r = ui.selectable_label(selected, text);
+                        a11y_id(ui, &r, &format!("mf.rec.window-item.{i}"));
+                        if r.clicked() {
                             action = Some(Action::Select(i));
                         }
                     });
@@ -976,6 +1297,58 @@ impl Recorder {
             });
         }
         action
+    }
+}
+
+impl Recorder {
+    /// The monitor list (Task 036): name, primary flag, mode (resolution, refresh rate, orientation), position, what tells it apart and availability.
+    /// Text only: no preview of what a monitor shows.
+    fn monitor_rows(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        if self.monitor_listing.is_some() {
+            ui.label("Odczytywanie konfiguracji ekranów…");
+        } else {
+            ui.label(format!("Monitory ({}):", self.monitors.len()));
+        }
+        if let Some(p) = &self.monitor_problem {
+            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), format!("Uwaga: {p}"));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("mf.rec.monitors")
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, e) in self.monitors.iter().enumerate() {
+                    let selected = self.monitor_selected.as_ref() == Some(&e.identity);
+                    let avail = match &e.availability {
+                        Availability::Available => "dostępny".to_string(),
+                        Availability::Hidden(w) => format!("niedostępny: {w}"),
+                        Availability::Unsupported(w) => format!("nie do wyboru: {w}"),
+                        Availability::Gone(w) => format!("odłączony: {w}"),
+                    };
+                    let primary = if e.primary { " (główny)" } else { "" };
+                    let text = format!(
+                        "{}{primary} — {} · {} · {avail}",
+                        e.name,
+                        e.mode_text(),
+                        e.distinguisher()
+                    );
+                    let r = ui.selectable_label(selected, text);
+                    a11y_id(ui, &r, &format!("mf.rec.monitor-item.{i}"));
+                    if r.clicked() {
+                        *action = Some(Action::SelectMonitor(i));
+                    }
+                }
+                if self.monitors.is_empty() && self.monitor_listing.is_none() {
+                    ui.small("Brak monitorów do wyboru.");
+                }
+            });
+        if !self.worker_lines.is_empty() {
+            ui.collapsing("Komunikaty procesu nagrywania", |ui| {
+                for l in &self.worker_lines {
+                    ui.small(l);
+                }
+            });
+        }
     }
 }
 
@@ -999,6 +1372,8 @@ impl Drop for Recorder {
 enum Action {
     Refresh,
     Select(usize),
+    Mode(SourceMode),
+    SelectMonitor(usize),
     Start,
     Stop,
 }
@@ -1159,6 +1534,213 @@ mod tests {
             r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx),
             CommandOutcome::Refused(_)
         ));
+    }
+
+    /// A fixed topology for the UI tests (never the real one): two monitors with the same name.
+    struct FixedTopology(std::sync::Mutex<monitor_list::RawTopology>);
+    impl MonitorSys for FixedTopology {
+        fn read(&self) -> monitor_list::RawTopology {
+            self.0.lock().map(|t| t.clone()).unwrap_or_default()
+        }
+    }
+    fn two_monitors() -> monitor_list::RawTopology {
+        let t = |id: u32, path: &str, c: u32| monitor_list::RawTarget {
+            adapter_luid: 9,
+            id,
+            available: true,
+            technology: 10,
+            rotation: 1,
+            refresh: (144_000, 1000),
+            friendly: "Same Name".into(),
+            device_path: path.into(),
+            edid: Some((1, 2)),
+            connector: c,
+        };
+        let s = |id: u32, n: u32, x: i32, tg| monitor_list::RawSource {
+            adapter_luid: 9,
+            id,
+            gdi_name: format!(r"\\.\DISPLAY{n}"),
+            width: 2560,
+            height: 1440,
+            x,
+            y: 0,
+            targets: vec![tg],
+        };
+        monitor_list::RawTopology {
+            sources: vec![s(0, 1, 0, t(1, "a", 1)), s(1, 2, 2560, t(2, "b", 2))],
+            monitors: vec![
+                monitor_list::RawGdiMonitor {
+                    hmonitor: 0x11,
+                    gdi_name: r"\\.\DISPLAY1".into(),
+                    primary: true,
+                    dpi: None,
+                },
+                monitor_list::RawGdiMonitor {
+                    hmonitor: 0x22,
+                    gdi_name: r"\\.\DISPLAY2".into(),
+                    primary: false,
+                    dpi: None,
+                },
+            ],
+            problem: None,
+        }
+    }
+    fn monitor_recorder() -> (Recorder, Arc<FixedTopology>) {
+        let sys = Arc::new(FixedTopology(std::sync::Mutex::new(two_monitors())));
+        let mut r = Recorder::new(cfg());
+        r.monitor_sys = sys.clone();
+        r.mode = SourceMode::Monitor;
+        r.monitors = monitor_list::list_monitors(sys.as_ref(), r.salt).entries;
+        (r, sys)
+    }
+
+    #[test]
+    fn a_monitor_choice_starts_nothing_and_the_blocked_backend_refuses_button_and_hotkey_alike() {
+        let ctx = egui::Context::default();
+        let (mut r, _sys) = monitor_recorder();
+        assert!(r.start_blocker().unwrap().contains("wybierz monitor"));
+        r.monitor_selected = Some(r.monitors[1].identity.clone());
+        assert!(
+            r.session.is_none() && r.state == RecState::Idle,
+            "choosing starts nothing"
+        );
+        let why = r.start_blocker().unwrap();
+        assert!(why.contains("zablokowane"), "{why}");
+        // the hotkey: the same contract, a visible refusal; the mode and the choice stay as they were (no switch to a window or another monitor)
+        let o = r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx);
+        assert!(
+            matches!(o, CommandOutcome::Refused(ref w) if w.contains("zablokowane")),
+            "{o:?}"
+        );
+        assert!(r.open && r.session.is_none());
+        assert_eq!(r.mode, SourceMode::Monitor);
+        assert_eq!(r.monitor_selected.as_ref(), Some(&r.monitors[1].identity));
+        let o = r.command(RecCommand::Start, CommandOrigin::Button, &ctx);
+        assert!(matches!(o, CommandOutcome::Refused(_)));
+        assert!(r.session.is_none());
+        // even if the start path is reached directly, it refuses before a worker exists
+        r.start(&ctx);
+        assert!(r.session.is_none());
+        assert!(
+            matches!(r.state, RecState::Refused { ref detail, .. } if detail == source_monitor::BLOCKED_REASON)
+        );
+    }
+
+    #[test]
+    fn an_unavailable_or_stale_monitor_choice_is_refused_and_never_replaced() {
+        let (mut r, sys) = monitor_recorder();
+        let chosen = r.monitors[0].identity.clone();
+        r.monitor_selected = Some(chosen.clone());
+        let reread = |r: &mut Recorder, t: monitor_list::RawTopology| {
+            *sys.0.lock().unwrap() = t;
+            let (tx, rx) = sync_channel(1);
+            tx.send(monitor_list::list_monitors(sys.as_ref(), r.salt))
+                .unwrap();
+            r.monitor_listing = Some(rx);
+            r.take_monitors();
+        };
+        // the chosen monitor reports a disconnected target (same identity, still in the topology): the choice stays, the start is refused
+        let mut t = two_monitors();
+        t.sources[0].targets[0].available = false;
+        reread(&mut r, t);
+        assert_eq!(r.monitor_selected.as_ref(), Some(&chosen));
+        assert!(
+            r.start_blocker()
+                .unwrap()
+                .contains("nie można teraz nagrać")
+        );
+        // the topology changed (the other monitor moved, the chosen one got another mode, or it is gone): the choice is dropped, never moved to
+        // the other monitor with the identical name
+        for change in [
+            |t: &mut monitor_list::RawTopology| t.sources[1].x = -2560,
+            |t: &mut monitor_list::RawTopology| t.sources[0].width = 1920,
+            |t: &mut monitor_list::RawTopology| {
+                t.sources.remove(0);
+                t.monitors.remove(0);
+            },
+        ] {
+            reread(&mut r, two_monitors());
+            r.monitor_selected = Some(chosen.clone());
+            let mut t = two_monitors();
+            change(&mut t);
+            reread(&mut r, t);
+            assert!(r.monitor_selected.is_none());
+            assert!(
+                r.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("wybierz monitor ponownie"))
+            );
+            assert!(r.start_blocker().unwrap().contains("wybierz monitor"));
+        }
+        reread(&mut r, two_monitors());
+        r.monitor_selected = Some(chosen.clone());
+        // switching the mode starts nothing and keeps each mode's choice
+        let ctx = egui::Context::default();
+        r.set_mode(SourceMode::Window, &ctx);
+        assert_eq!(r.mode, SourceMode::Window);
+        assert!(r.start_blocker().unwrap().contains("wybierz okno"));
+        assert!(r.monitor_selected.is_some() && r.session.is_none());
+    }
+
+    #[test]
+    fn the_monitor_texts_show_mode_and_distinguisher_but_the_log_gets_no_names() {
+        // a real event log: list, a dropped choice, mode switches and a refused hotkey write to it; none of it may carry a name or a GDI name
+        let log = std::env::temp_dir().join(format!(
+            "mf-rec-monitor-log-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let sys = Arc::new(FixedTopology(std::sync::Mutex::new(two_monitors())));
+        let mut c = cfg();
+        c.event_log = Some(log.clone());
+        let mut r = Recorder::new(c);
+        r.monitor_sys = sys.clone();
+        let ctx = egui::Context::default();
+        r.set_mode(SourceMode::Monitor, &ctx);
+        let (tx, rx) = sync_channel(1);
+        tx.send(monitor_list::list_monitors(sys.as_ref(), r.salt))
+            .unwrap();
+        r.monitor_listing = Some(rx);
+        r.take_monitors();
+        r.monitor_selected = Some(r.monitors[1].identity.clone());
+        let _ = r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx);
+        let mut gone = two_monitors();
+        gone.sources.remove(1);
+        let (tx, rx) = sync_channel(1);
+        tx.send(monitor_list::list_monitors(
+            &FixedTopology(std::sync::Mutex::new(gone)),
+            r.salt,
+        ))
+        .unwrap();
+        r.monitor_listing = Some(rx);
+        r.take_monitors();
+        r.set_mode(SourceMode::Window, &ctx);
+        drop(r);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        for kind in ["monitor-list", "selection-dropped", "mode", "command"] {
+            assert!(
+                text.contains(&format!("\"{kind}\"")),
+                "{kind} logged: {text}"
+            );
+        }
+        for no in ["Same Name", "DISPLAY", "\\\\", "\"name\"", "DisplayPort"] {
+            assert!(
+                !text.contains(no),
+                "the event log must not carry `{no}`: {text}"
+            );
+        }
+        let (r, _sys) = monitor_recorder();
+        let e = &r.monitors[1];
+        assert_eq!(e.mode_text(), "2560×1440 · 144.00 Hz · poziomo");
+        assert!(
+            e.distinguisher().contains(r"\\.\DISPLAY2")
+                && e.distinguisher().contains("DisplayPort")
+        );
+        assert!(!r.monitors[0].primary || r.monitors[0].x == 0);
+        // the target label used in the state line names the monitor; event fields carry only the handle
+        let t = RecTarget::Monitor(e.clone());
+        assert!(t.label().contains("Same Name"));
     }
 
     #[test]

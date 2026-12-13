@@ -9,7 +9,9 @@ use library::query::{ClipQuery, ClipRow, Reader};
 use library::scanner::ScanOptions;
 use library::{ClipState, Library};
 use media_core::budget::CancelToken;
+use media_core::model::MetaState;
 use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 fn scan(lib: &mut Library, id: i64) -> library::ScanReport {
     lib.scan_folder(
@@ -252,18 +254,72 @@ fn a_copy_is_the_same_content_and_shows_the_same_user_data() {
     assert_eq!(user_data_rows(&db), 1, "one record, not one per copy");
 }
 
+// ---- settle window with explicit modification times (L-271) -----------------------------------------------------------------
+//
+// The scanner treats a file as still being written when `now - mtime < settle_ms` (default 2000 ms) and `now - mtime > -60 s`
+// (clock-skew guard), with `now` read from the system clock during the scan; the scanner has no injectable clock. "Written
+// just now" therefore made a test depend on how fast the database was opened and the folder added (L-271: > 2 s in a loaded
+// gate run). These tests set every modification time EXPLICITLY, after the database is open and the folder added, and use the
+// existing public time control `ScanOptions::settle_ms` where a positive age inside the window is needed (the production
+// default is not changed; its own edge is tested with the default options). Each remaining timing assumption is a stated
+// margin of seconds to minutes, reported in the assertion message with the measured time.
+
+/// Configured settle window for positive ages inside the window (existing public option; production default untouched).
+const WIDE_SETTLE_MS: i64 = 600_000;
+/// Age of a file "still being written" in the configured window: positive, ten minutes before the window ends.
+const INSIDE_AGE_S: u64 = 10;
+/// Future offset inside the default window through its clock-skew zone (negative age, guard at -60 s).
+const AHEAD_S: u64 = 50;
+/// Future offset outside the 60 s clock-skew guard.
+const FAR_AHEAD_S: u64 = 3600;
+
+fn scan_with_settle(lib: &mut Library, id: i64, settle_ms: i64) -> library::ScanReport {
+    let opts = ScanOptions {
+        settle_ms,
+        ..ScanOptions::default()
+    };
+    lib.scan_folder(id, &opts, &CancelToken::new(), &mut |_| {})
+        .expect("scan")
+}
+
+/// Sets the modification time `secs` into the future.
+fn set_ahead(path: &Path, secs: u64) {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open for mtime");
+    f.set_modified(SystemTime::now() + Duration::from_secs(secs))
+        .expect("set mtime");
+}
+
+/// The measured time from setting the modification times to the end of the scan, for every assertion message.
+fn timing_note(set_at: Instant) -> String {
+    format!(
+        "the scan ended {:?} after the modification times were set",
+        set_at.elapsed()
+    )
+}
+
+fn meta_named(db: &Path, name: &str) -> MetaState {
+    row_named(db, name).meta_state
+}
+
 #[test]
 fn a_file_that_is_still_being_written_gets_a_provisional_identity_that_becomes_a_fingerprint() {
     let t = TestDir::new("ud-weak");
     let root = t.join("media");
     std::fs::create_dir_all(&root).expect("mkdir");
-    // written just now: the scanner records it as "modified moments ago"
     std::fs::write(root.join("fresh.mp4"), good_mp4(60)).expect("write");
     let db = t.join("data").join("library.db");
     let mut lib = Library::open(&db).expect("open");
     let f = lib.add_folder(&root, true, None).expect("add");
-    let r = scan(&mut lib, f.id);
-    assert_eq!(r.progress.unsettled, 1);
+    // still being written: last modified 10 s ago, inside a 10-minute settle window (explicit age, set after the database
+    // was opened and the folder added, so neither step can move it out of the window)
+    common::set_age(&root.join("fresh.mp4"), INSIDE_AGE_S);
+    let set_at = Instant::now();
+    let r = scan_with_settle(&mut lib, f.id, WIDE_SETTLE_MS);
+    assert_eq!(r.progress.unsettled, 1, "{}", timing_note(set_at));
+    assert_eq!(meta_named(&db, "fresh.mp4"), MetaState::Pending);
     let fresh = row_named(&db, "fresh.mp4");
     lib.set_favorite(fresh.id, true).expect("fav");
     let ident = |db: &Path| -> String {
@@ -284,6 +340,106 @@ fn a_file_that_is_still_being_written_gets_a_provisional_identity_that_becomes_a
     assert!(r2.progress.new + r2.progress.changed + r2.progress.identity_resolved >= 1);
     assert!(row_named(&db, "fresh.mp4").favorite);
     assert_eq!(lib.orphaned_user_data_count().expect("orphans"), 0);
+    assert_eq!(meta_named(&db, "fresh.mp4"), MetaState::Complete);
+}
+
+/// Before, at and after the edge of a configured window (positive ages): 10 s old is inside a 600 s window; exactly 600 s
+/// old is settled (`now - mtime < settle_ms` is strict and any delay only adds age); 601 s old is settled. Only the first file
+/// stays unprobed with a provisional identity.
+#[test]
+fn the_settle_rule_holds_before_at_and_after_the_edge_of_a_configured_window() {
+    let t = TestDir::new("ud-settle-wide");
+    let root = t.join("media");
+    for n in ["inside.mp4", "at_edge.mp4", "after.mp4"] {
+        write_aged(&root.join(n), &good_mp4(60), 0);
+    }
+    let db = t.join("data").join("library.db");
+    let mut lib = Library::open(&db).expect("open");
+    let f = lib.add_folder(&root, true, None).expect("add");
+    let edge_s = u64::try_from(WIDE_SETTLE_MS / 1000).expect("seconds");
+    common::set_age(&root.join("after.mp4"), edge_s + 1);
+    common::set_age(&root.join("at_edge.mp4"), edge_s);
+    common::set_age(&root.join("inside.mp4"), INSIDE_AGE_S);
+    let set_at = Instant::now();
+    let r = scan_with_settle(&mut lib, f.id, WIDE_SETTLE_MS);
+    let note = timing_note(set_at);
+    assert_eq!(
+        (r.progress.unsettled, r.progress.new),
+        (1, 3),
+        "{:?}; {note}",
+        r.progress
+    );
+    assert_eq!(meta_named(&db, "inside.mp4"), MetaState::Pending, "{note}");
+    assert!(row_named(&db, "inside.mp4").identity.starts_with("wip-"));
+    for n in ["at_edge.mp4", "after.mp4"] {
+        assert_eq!(meta_named(&db, n), MetaState::Complete, "{n}");
+        assert!(row_named(&db, n).identity.starts_with("fp2-"), "{n}");
+    }
+}
+
+/// The production default window (2000 ms) with explicit times: exactly 2 s old is settled (the edge; strict comparison,
+/// a delay only adds age), 10 s and 1 h old are settled, 50 s ahead is inside the window through its clock-skew zone,
+/// 1 h ahead is outside the 60 s clock-skew guard and probed normally.
+#[test]
+fn the_default_settle_window_holds_at_its_edge_and_on_both_sides_of_the_clock_skew_guard() {
+    let t = TestDir::new("ud-settle-default");
+    let root = t.join("media");
+    let names = [
+        "at_edge.mp4",
+        "past.mp4",
+        "old.mp4",
+        "skew.mp4",
+        "far_ahead.mp4",
+    ];
+    for n in names {
+        write_aged(&root.join(n), &good_mp4(60), 0);
+    }
+    let db = t.join("data").join("library.db");
+    let mut lib = Library::open(&db).expect("open");
+    let f = lib.add_folder(&root, true, None).expect("add");
+    common::set_age(&root.join("old.mp4"), 3600);
+    common::set_age(&root.join("past.mp4"), 10);
+    set_ahead(&root.join("far_ahead.mp4"), FAR_AHEAD_S);
+    set_ahead(&root.join("skew.mp4"), AHEAD_S);
+    common::set_age(&root.join("at_edge.mp4"), 2);
+    let set_at = Instant::now();
+    let r = scan(&mut lib, f.id);
+    let note = timing_note(set_at);
+    assert_eq!(
+        (r.progress.unsettled, r.progress.new),
+        (1, 5),
+        "{:?}; {note} (skew.mp4 stays inside only while that is under {AHEAD_S} s + 2 s)",
+        r.progress
+    );
+    assert_eq!(meta_named(&db, "skew.mp4"), MetaState::Pending, "{note}");
+    for n in ["at_edge.mp4", "past.mp4", "old.mp4", "far_ahead.mp4"] {
+        assert_eq!(meta_named(&db, n), MetaState::Complete, "{n}");
+        assert!(row_named(&db, n).identity.starts_with("fp2-"), "{n}");
+    }
+}
+
+/// The delay that made the old test fail (L-271), now AFTER the modification time is fixed: a slow database open, folder
+/// add and 2.5 s pause (more than the default window) all add to the file's age before the scan sees it, and the outcome
+/// is the same as long as the age stays inside the configured window - the margin is explicit, not the 2 s default.
+#[test]
+fn a_slow_start_before_the_scan_does_not_change_the_outcome() {
+    let t = TestDir::new("ud-slow-start");
+    let root = t.join("media");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("fresh.mp4"), good_mp4(60)).expect("write");
+    common::set_age(&root.join("fresh.mp4"), INSIDE_AGE_S);
+    let set_at = Instant::now();
+    let db = t.join("data").join("library.db");
+    let mut lib = Library::open(&db).expect("open");
+    let f = lib.add_folder(&root, true, None).expect("add");
+    std::thread::sleep(Duration::from_millis(2500)); // a slow database open / folder add, as in the loaded gate run
+    let r = scan_with_settle(&mut lib, f.id, WIDE_SETTLE_MS);
+    assert!(
+        set_at.elapsed() > Duration::from_millis(2500),
+        "the delay happened after the time was set"
+    );
+    assert_eq!(r.progress.unsettled, 1, "{}", timing_note(set_at));
+    assert!(row_named(&db, "fresh.mp4").identity.starts_with("wip-"));
 }
 
 // ---- LIB-20 ---------------------------------------------------------------------------------------------------------------------------------

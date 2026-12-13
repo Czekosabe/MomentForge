@@ -94,9 +94,13 @@ W `mf-library` przycisk „Nagrywanie okna” otwiera listę okien (ikona, tytu�
 
 Panel „Skróty klawiszowe” w `mf-library`: główny przełącznik (domyślnie wyłączony — skróty trzeba świadomie włączyć), zmiana kombinacji, wyłączenie pojedynczej akcji, przywrócenie domyślnych przypisań i czytelny stan rejestracji (także konflikt z inną aplikacją — bez zastępowania cudzych skrótów). Na razie jedna akcja: rozpoczęcie i zatrzymanie nagrywania wybranego okna — skrót przechodzi przez te same kontrole co przycisk (bez wybranego okna nagranie się nie zaczyna). Rejestracja przez standardowy mechanizm Windows, bez odczytu innych klawiszy. Sprawdzono rzeczywistą rejestrację, konflikty i zwolnienie między własnymi procesami oraz obsługę skrótu przy zminimalizowanym oknie; fizycznego naciśnięcia podczas gry nie testowano. Szczegóły: [raport](docs/phases/GLOBAL_HOTKEYS.md).
 
+### Wybór monitora (Task 036, Phase 06-H — **nagrywanie monitora zablokowane do weryfikacji na rzeczywistym sprzęcie**)
+
+Okno „Nagrywanie” w `mf-library` ma przełącznik „Okno / Monitor”. W trybie monitora lista pokazuje podłączone monitory (nazwa, oznaczenie głównego, rozdzielczość, częstotliwość, orientacja, pozycja i dostępność) — odczytywane są wyłącznie metadane konfiguracji ekranów, bez obrazu i bez miniatur. Wybór monitora niczego nie uruchamia, a nieaktualny wybór (odłączenie, zmiana konfiguracji ekranów) jest odrzucany, nigdy zastępowany innym monitorem. **Samo nagrywanie monitora jest w tej wersji zablokowane w kodzie:** przycisk i skrót klawiszowy odmawiają z widocznym powodem, a moduł nagrywania odmawia, zanim cokolwiek utworzy. Kod ścieżki przechwytywania istnieje, ale nigdy nie był uruchomiony — zostanie zwolniony dopiero po weryfikacji na rzeczywistym sprzęcie za osobną zgodą. Sprawdzono model wyboru, politykę i blokady testami na syntetycznych konfiguracjach monitorów oraz zachowanie interfejsu na własnej instancji aplikacji. Szczegóły: [raport](docs/phases/MONITOR_CAPTURE.md).
+
 ### Planowane (jeszcze nieimplementowane)
 
-Pełna obsługa języka polskiego i angielskiego (wybór według języka Windows i ręcznie w ustawieniach; dziś interfejs jest tylko po polsku), wybrany monitor jako źródło, dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
+Pełna obsługa języka polskiego i angielskiego (wybór według języka Windows i ręcznie w ustawieniach; dziś interfejs jest tylko po polsku), nagrywanie wybranego monitora (po weryfikacji na rzeczywistym sprzęcie), dopracowanie biblioteki (koszt renderera, uchwyty, watcher systemu plików, tagi), dokładny seek na rzeczywistych klipach i weryfikacja ich dźwięku, pełna obsługa HEVC, domknięcie silnika eksportu (formaty, presety, kolejka), produkcyjny moduł nagrywania, Instant Replay, instalator i aktualizacje. Szczegóły i kolejność: [ROADMAP](docs/ROADMAP.md).
 
 ## Roadmapa
 
@@ -108,7 +112,7 @@ Pełna obsługa języka polskiego i angielskiego (wybór według języka Windows
 | 03 | Odtwarzacz | Faza 03-A i 03-A2/B wykonane jako checkpointy rozwojowe; nieukończona (PLY-13R-V FAIL, LIB-14R2 FAIL; HEVC tylko przez `mf-playtool`, eksperymentalnie) |
 | 04 | Edytor klipów | Fazy 04-A i 04-B wykonane jako checkpointy rozwojowe; nieukończona (EDIT-14: FAIL w historii) |
 | 05 | Silnik eksportu | Faza 05-A wykonana jako checkpoint rozwojowy (limit rozmiaru pliku); nieukończona |
-| 06 | Silnik nagrywania | W toku: kroki 06-A…06-D, Task 031, 06-F (model źródła), 06-G (wybór okna), 06-I (skróty globalne) jako kandydaci rozwojowi (źródła syntetyczne, własne okna i procesy testowe); bez gier, monitora i mikrofonu |
+| 06 | Silnik nagrywania | W toku: kroki 06-A…06-D, Task 031, 06-F (model źródła), 06-G (wybór okna), 06-I (skróty globalne) jako kandydaci rozwojowi (źródła syntetyczne, własne okna i procesy testowe); 06-H (wybór monitora) z nagrywaniem monitora zablokowanym do rzeczywistej weryfikacji; bez gier, przechwytywania monitora i mikrofonu |
 | 07 | Instant Replay | Planowana |
 | 08 | Wydajność i niezawodność | Planowana |
 | 09 | Wydanie i integracje | Planowana |

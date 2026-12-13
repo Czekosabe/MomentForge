@@ -16,9 +16,11 @@
 #![allow(unsafe_code)] // thin FFI calls over the windows crate; every block has a SAFETY comment (docs/UNSAFE_INVENTORY.md)
 
 use crate::identity::{self, Probe, WindowProof};
+use crate::monitor_list::{self, IdSalt, RealMonitors};
 use recording_core::RecError;
 use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use recording_core::session::SourceBinding;
+use recording_core::source::{MonitorIdentity, SourceIdentity};
 use recording_core::trace::{self, Stage};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -44,6 +46,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -56,6 +59,15 @@ const HANDOFF_CAPACITY: usize = 2;
 /// Buffers of the Windows frame pool.
 const POOL_BUFFERS: i32 = 3;
 const PROBE_EVERY: Duration = Duration::from_millis(50);
+/// The identity of a monitor is a reading of the whole display topology: probed less often than a window (ADR 0068 §7).
+const MONITOR_PROBE_EVERY: Duration = Duration::from_millis(500);
+
+/// Monitor capture items this process tried to create (Task 036): stays 0 while `source_monitor::LIVE_MONITOR_CAPTURE_RELEASED` is false.
+static MONITOR_ITEMS_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn monitor_items_attempted() -> u64 {
+    MONITOR_ITEMS_ATTEMPTED.load(Ordering::SeqCst)
+}
 
 fn err(what: &str, e: impl std::fmt::Display) -> RecError {
     RecError(format!("{what}: {e}"))
@@ -126,9 +138,11 @@ impl Drop for Active {
 /// Pictures (and events) the copy thread may have finished while the recorder is busy: the bound of the stage between the copy and the slot clock.
 const OUT_CAPACITY: usize = 3;
 
-/// The capture of one verified window.
+/// The capture of one verified window (or, behind the block of Task 036, one verified monitor).
 pub struct WgcFeed {
     binding: SourceBinding,
+    /// A monitor source: its identity and the salt of its hashes (the copy stage re-verifies it instead of probing a window).
+    monitor: Option<(MonitorIdentity, IdSalt)>,
     size: (u32, u32),
     stop: Arc<AtomicBool>,
     ctx: ID3D11DeviceContext,
@@ -166,6 +180,7 @@ unsafe impl Send for WgcFeed {}
 /// the producer thread of the recorder used to run inside `FrameFeed::next` (Task 027) - unchanged logic, another thread.
 struct CopyStage {
     binding: SourceBinding,
+    monitor: Option<(MonitorIdentity, IdSalt)>,
     size: (u32, u32),
     stop: Arc<AtomicBool>,
     halt: Arc<AtomicBool>,
@@ -231,23 +246,8 @@ impl WgcFeed {
     /// Visible only inside this crate (Task 033): every capture is opened by `source_window::WindowBackend`, i.e. through the common source model.
     pub(crate) fn open(proof: &WindowProof, stop: Arc<AtomicBool>) -> Result<WgcFeed, RecError> {
         let binding = identity::verify_proof(proof).map_err(RecError)?;
-        keep_process_mta();
-        // SAFETY: plain call; the free-threaded frame pool does not depend on the apartment kind of the calling thread.
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| err("RoInitialize", e))?;
-        if !GraphicsCaptureSession::IsSupported().map_err(|e| err("IsSupported", e))? {
-            return Err(RecError(
-                "Windows.Graphics.Capture is not supported here".into(),
-            ));
-        }
-        let (device, ctx) = create_device()?;
-        let dxgi: IDXGIDevice = device.cast().map_err(|e| err("DXGI device", e))?;
-        // SAFETY: valid DXGI device.
-        let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-            .and_then(|i| i.cast())
-            .map_err(|e| err("WinRT device", e))?;
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .map_err(|e| err("capture interop", e))?;
-        // SAFETY: valid interop object. THE ONLY place an item is created: for a window handle that passed `verify_proof` a moment ago.
+        let (device, ctx, d3d, interop) = prepare()?;
+        // SAFETY: valid interop object. THE ONLY place a window item is created: for a window handle that passed `verify_proof` a moment ago.
         let item: GraphicsCaptureItem = unsafe {
             interop.CreateForWindow(HWND(binding.hwnd as usize as *mut core::ffi::c_void))
         }
@@ -262,6 +262,104 @@ impl WgcFeed {
         if size.0 == 0 || size.1 == 0 {
             return Err(RecError("the window has no size".into()));
         }
+        assemble(device, ctx, d3d, item, binding, size, stop, None)
+    }
+
+    /// Task 036 (ADR 0068): prepares the capture of exactly one verified monitor. BLOCKED while `LIVE_MONITOR_CAPTURE_RELEASED` is false - the block is the
+    /// first statement, before the topology is read, before the device and before any capture item. Behind it: the identity is verified against a fresh
+    /// topology, the item is created for the verified HMONITOR, the identity is verified AGAIN (the topology may change between the check and the item),
+    /// and the item must have the size of the verified mode.
+    pub(crate) fn open_monitor(
+        m: &MonitorIdentity,
+        salt: IdSalt,
+        stop: Arc<AtomicBool>,
+    ) -> Result<WgcFeed, RecError> {
+        if !crate::source_monitor::LIVE_MONITOR_CAPTURE_RELEASED {
+            return Err(RecError(crate::source_monitor::BLOCKED_REASON.into()));
+        }
+        let entry = monitor_list::verify(&RealMonitors, salt, m).map_err(|e| err("monitor", e))?;
+        let binding = SourceIdentity::Monitor(m.clone())
+            .session_binding()
+            .ok_or_else(|| RecError("the monitor identity is partial".into()))?;
+        let (device, ctx, d3d, interop) = prepare()?;
+        MONITOR_ITEMS_ATTEMPTED.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: valid interop object. THE ONLY place a monitor item is created: for the HMONITOR of an identity verified a moment ago.
+        let item: GraphicsCaptureItem = unsafe {
+            interop.CreateForMonitor(HMONITOR(m.hmonitor as usize as *mut core::ffi::c_void))
+        }
+        .map_err(|e| err("CreateForMonitor", e))?;
+        // the monitor may have been disconnected, re-plugged or changed between the check and the creation of the item
+        monitor_list::verify(&RealMonitors, salt, m).map_err(|e| err("monitor re-check", e))?;
+        let s = item.Size().map_err(|e| err("item size", e))?;
+        let size = (
+            u32::try_from(s.Width).unwrap_or(0),
+            u32::try_from(s.Height).unwrap_or(0),
+        );
+        if size != (entry.width, entry.height) || size.0 == 0 || size.1 == 0 {
+            return Err(RecError(
+                "the capture item does not have the size of the verified monitor mode".into(),
+            ));
+        }
+        assemble(
+            device,
+            ctx,
+            d3d,
+            item,
+            binding,
+            size,
+            stop,
+            Some((m.clone(), salt)),
+        )
+    }
+
+    /// The size of the captured window in pixels (the size of every picture this feed delivers).
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+}
+
+/// The device, its WinRT wrapper and the capture interop of one capture (no item yet).
+fn prepare() -> Result<
+    (
+        ID3D11Device,
+        ID3D11DeviceContext,
+        IDirect3DDevice,
+        IGraphicsCaptureItemInterop,
+    ),
+    RecError,
+> {
+    keep_process_mta();
+    // SAFETY: plain call; the free-threaded frame pool does not depend on the apartment kind of the calling thread.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| err("RoInitialize", e))?;
+    if !GraphicsCaptureSession::IsSupported().map_err(|e| err("IsSupported", e))? {
+        return Err(RecError(
+            "Windows.Graphics.Capture is not supported here".into(),
+        ));
+    }
+    let (device, ctx) = create_device()?;
+    let dxgi: IDXGIDevice = device.cast().map_err(|e| err("DXGI device", e))?;
+    // SAFETY: valid DXGI device.
+    let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+        .and_then(|i| i.cast())
+        .map_err(|e| err("WinRT device", e))?;
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .map_err(|e| err("capture interop", e))?;
+    Ok((device, ctx, d3d, interop))
+}
+
+/// The staging texture and the feed around a created and re-verified item.
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    d3d: IDirect3DDevice,
+    item: GraphicsCaptureItem,
+    binding: SourceBinding,
+    size: (u32, u32),
+    stop: Arc<AtomicBool>,
+    monitor: Option<(MonitorIdentity, IdSalt)>,
+) -> Result<WgcFeed, RecError> {
+    {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
@@ -285,6 +383,7 @@ impl WgcFeed {
         };
         Ok(WgcFeed {
             binding,
+            monitor,
             size,
             stop,
             ctx,
@@ -300,12 +399,9 @@ impl WgcFeed {
             stats: Arc::new(Mutex::new(FeedStats::default())),
         })
     }
+}
 
-    /// The size of the captured window in pixels (the size of every picture this feed delivers).
-    pub fn size(&self) -> (u32, u32) {
-        self.size
-    }
-
+impl WgcFeed {
     fn start_session(&mut self) -> Result<(Active, Receiver<Arrival>), RecError> {
         let fmt = DirectXPixelFormat::B8G8R8A8UIntNormalized;
         let sz = windows::Graphics::SizeInt32 {
@@ -417,13 +513,25 @@ impl CopyStage {
     }
 
     fn watch_identity(&mut self) {
-        if self.last_probe.elapsed() < PROBE_EVERY {
+        let every = if self.monitor.is_some() {
+            MONITOR_PROBE_EVERY
+        } else {
+            PROBE_EVERY
+        };
+        if self.last_probe.elapsed() < every {
             return;
         }
         self.last_probe = Instant::now();
         let closed = self.shared.closed.load(Ordering::SeqCst);
         let p = if closed {
             Probe::Gone("the capture item was closed")
+        } else if let Some((m, salt)) = &self.monitor {
+            // a monitor (ADR 0068 §7): valid only while a fresh topology still holds exactly the same identity; anything else is a loss, and only the
+            // same identity can come back (no other monitor is ever reported as this one)
+            match monitor_list::verify(&RealMonitors, *salt, m) {
+                Ok(_) => Probe::Valid,
+                Err(_) => Probe::Gone("the monitor or the display topology changed"),
+            }
         } else {
             identity::probe(self.binding)
         };
@@ -610,6 +718,7 @@ impl FrameFeed for WgcFeed {
         let (out, out_rx) = sync_channel::<FeedEvent>(OUT_CAPACITY);
         let stage = CopyStage {
             binding: self.binding,
+            monitor: self.monitor.clone(),
             size: self.size,
             stop: Arc::clone(&self.stop),
             halt: Arc::clone(&self.halt),
@@ -681,5 +790,44 @@ impl Drop for WgcFeed {
         if let Some(h) = self.copy_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Task 036 follow-up (coordinator §3): the second block, in `open_monitor` itself, refuses before anything else - for a SYNTHETIC identity that
+    /// names no monitor of any machine (an invented GDI name, the null handle 0, invented tokens), so even a broken block could not reach a real
+    /// monitor from this test. The refusal carries exactly the block's reason (a later stage would fail with another message: `monitor: ...` from the
+    /// topology check, a device error, `CreateForMonitor: ...`) and no capture item was attempted. The block is asserted FIRST: a build with the block
+    /// released never calls the open path from here.
+    #[test]
+    fn open_monitor_refuses_a_synthetic_identity_at_the_block_before_any_system_call() {
+        assert!(
+            !crate::source_monitor::live_monitor_capture_released(),
+            "precondition: a test never calls the open path of a build without the block"
+        );
+        let synthetic = MonitorIdentity {
+            device: "MF-SYNTHETIC-NO-SUCH-DISPLAY".into(),
+            adapter_luid: 0x5157,
+            output: 7,
+            hmonitor: 0,
+            target: 0x7e57,
+            fingerprint: 0xf1f1,
+            topology: 0x70b0,
+        };
+        let before = monitor_items_attempted();
+        let r = WgcFeed::open_monitor(
+            &synthetic,
+            IdSalt::fixed(0x5a17),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let Err(e) = r else {
+            panic!("a synthetic identity was opened")
+        };
+        assert_eq!(e.0, crate::source_monitor::BLOCKED_REASON);
+        assert_eq!(monitor_items_attempted(), before);
+        assert_eq!(monitor_items_attempted(), 0);
     }
 }
