@@ -158,34 +158,10 @@ pub struct MonitorEntry {
     pub x: i32,
     pub y: i32,
     pub dpi: Option<u32>,
-    /// The kind of connection (display text).
+    /// The kind of connection: a product name (VGA, DVI, HDMI, DisplayPort, UDI, Miracast) or a code of [`crate::reasons::CONNECTION_CODES`]
+    /// (translated by the application).
     pub connection: &'static str,
     pub availability: Availability,
-}
-
-impl MonitorEntry {
-    /// What tells this monitor apart from another with the same name (screen only, never logged).
-    pub fn distinguisher(&self) -> String {
-        format!(
-            "{} · {} · pozycja ({}, {})",
-            self.identity.device, self.connection, self.x, self.y
-        )
-    }
-
-    /// Resolution, refresh rate and orientation (screen only).
-    pub fn mode_text(&self) -> String {
-        let hz = if self.refresh_mhz == 0 {
-            "? Hz".to_string()
-        } else {
-            format!("{:.2} Hz", f64::from(self.refresh_mhz) / 1000.0)
-        };
-        let orient = match self.rotation {
-            0 => "poziomo".to_string(),
-            r => format!("obrót {r}°"),
-        };
-        let dpi = self.dpi.map_or(String::new(), |d| format!(" · {d} DPI"));
-        format!("{}×{} · {hz} · {orient}{dpi}", self.width, self.height)
-    }
 }
 
 /// The list of one reading.
@@ -194,7 +170,7 @@ pub struct MonitorList {
     pub entries: Vec<MonitorEntry>,
     /// The fingerprint of the whole topology (every identity of this list carries it).
     pub topology: u64,
-    /// Why the list is incomplete or nothing can be chosen (shown to the user).
+    /// Why the list is incomplete or nothing can be chosen: a reason code of [`crate::reasons`] (translated by the application).
     pub problem: Option<String>,
 }
 
@@ -203,13 +179,13 @@ fn connection(technology: i32) -> &'static str {
         0 => "VGA",
         4 => "DVI",
         5 => "HDMI",
-        6 | 11 | 13 => "ekran wbudowany",
-        i32::MIN => "ekran wbudowany",
+        6 | 11 | 13 => crate::reasons::CONNECTION_INTERNAL,
+        i32::MIN => crate::reasons::CONNECTION_INTERNAL,
         10 => "DisplayPort",
         12 => "UDI",
         15 => "Miracast",
-        16 | 17 => "wyświetlacz pośredni",
-        _ => "inne złącze",
+        16 | 17 => crate::reasons::CONNECTION_INDIRECT,
+        _ => crate::reasons::CONNECTION_OTHER,
     }
 }
 
@@ -243,7 +219,8 @@ pub fn build_list(raw: &RawTopology, salt: IdSalt) -> MonitorList {
         };
         let mut e = MonitorEntry {
             identity: identity.clone(),
-            name: "Monitor (nazwa niedostępna)".into(),
+            // empty = no friendly name (the application shows a translated stand-in)
+            name: String::new(),
             primary: m.primary,
             width: 0,
             height: 0,
@@ -252,15 +229,13 @@ pub fn build_list(raw: &RawTopology, salt: IdSalt) -> MonitorList {
             x: 0,
             y: 0,
             dpi: m.dpi,
-            connection: "nieznane złącze",
+            connection: crate::reasons::CONNECTION_UNKNOWN,
             availability: Availability::Available,
         };
         let unsupported = |why: &str| Availability::Unsupported(why.to_string());
         match sources.as_slice() {
             [] => {
-                e.availability = unsupported(
-                    "niepełna identyfikacja: brak danych topologii (CCD) dla tego obszaru pulpitu",
-                );
+                e.availability = unsupported(crate::reasons::NO_TOPOLOGY_DATA);
             }
             [s] => {
                 identity.adapter_luid = s.adapter_luid;
@@ -270,7 +245,7 @@ pub fn build_list(raw: &RawTopology, salt: IdSalt) -> MonitorList {
                 e.x = s.x;
                 e.y = s.y;
                 match s.targets.as_slice() {
-                    [] => e.availability = unsupported("źródło obrazu bez monitora fizycznego"),
+                    [] => e.availability = unsupported(crate::reasons::NO_PHYSICAL_MONITOR),
                     [t] => {
                         if !t.friendly.trim().is_empty() {
                             e.name = t.friendly.trim().chars().take(64).collect();
@@ -292,19 +267,18 @@ pub fn build_list(raw: &RawTopology, salt: IdSalt) -> MonitorList {
                             t.technology.hash(h);
                         });
                         if !t.available {
-                            e.availability = Availability::Gone("monitor jest odłączony".into());
+                            e.availability =
+                                Availability::Gone(crate::reasons::DISCONNECTED.into());
                         } else if s.width == 0 || s.height == 0 {
-                            e.availability = unsupported("monitor nie ma trybu obrazu");
+                            e.availability = unsupported(crate::reasons::NO_DISPLAY_MODE);
                         }
                     }
                     _ => {
-                        e.availability = unsupported(
-                            "tryb klonowania: ten sam obraz pokazuje kilka monitorów fizycznych (tożsamość niejednoznaczna)",
-                        );
+                        e.availability = unsupported(crate::reasons::CLONE_MODE);
                     }
                 }
             }
-            _ => e.availability = unsupported("niejednoznaczna nazwa urządzenia w topologii"),
+            _ => e.availability = unsupported(crate::reasons::AMBIGUOUS_DEVICE_NAME),
         }
         if identity.target != 0 {
             identity.fingerprint = salted(salt, "monitor", |h| {
@@ -320,7 +294,9 @@ pub fn build_list(raw: &RawTopology, salt: IdSalt) -> MonitorList {
         entries.push(e);
     }
     if raw.monitors.len() > MAX_MONITORS {
-        problem.get_or_insert_with(|| format!("pokazano tylko {MAX_MONITORS} monitorów"));
+        problem.get_or_insert_with(|| {
+            crate::reasons::with_detail(crate::reasons::LIST_TRUNCATED, MAX_MONITORS)
+        });
     }
     // ambiguity: a repeated source, handle, target or fingerprint makes every entry involved unselectable (never "the first one")
     let n = entries.len();
@@ -334,16 +310,18 @@ pub fn build_list(raw: &RawTopology, salt: IdSalt) -> MonitorList {
                 || (a.fingerprint != 0 && a.fingerprint == b.fingerprint)
         });
         if repeated {
-            entries[i].availability = Availability::Unsupported(
-                "niejednoznaczna tożsamość: te same identyfikatory ma inny wpis topologii".into(),
-            );
+            entries[i].availability =
+                Availability::Unsupported(crate::reasons::AMBIGUOUS_IDENTITY.into());
         }
     }
     if let Some(p) = &problem
         && raw.problem.is_some()
     {
         for e in &mut entries {
-            e.availability = Availability::Unsupported(format!("topologia nieczytelna: {p}"));
+            e.availability = Availability::Unsupported(crate::reasons::with_detail(
+                crate::reasons::TOPOLOGY_UNREADABLE,
+                p,
+            ));
         }
     }
     let mut prints: Vec<u64> = entries.iter().map(|e| e.identity.fingerprint).collect();
@@ -519,7 +497,11 @@ pub(crate) mod tests {
         assert_eq!(a.name, b.name, "the same friendly name");
         assert_ne!(a.identity, b.identity);
         assert_ne!(a.identity.target, b.identity.target);
-        assert_ne!(a.distinguisher(), b.distinguisher());
+        assert_ne!(
+            (a.identity.device.as_str(), a.x),
+            (b.identity.device.as_str(), b.x),
+            "device and position tell them apart"
+        );
         for e in &l.entries {
             assert_eq!(e.availability, Availability::Available);
             assert!(
@@ -528,7 +510,11 @@ pub(crate) mod tests {
             assert_eq!(e.identity.topology, l.topology);
         }
         assert!(a.primary && !b.primary);
-        assert_eq!(a.mode_text(), "1920×1080 · 60.00 Hz · poziomo · 96 DPI");
+        assert_eq!(
+            (a.width, a.height, a.refresh_mhz, a.rotation, a.dpi),
+            (1920, 1080, 60_000, 0, Some(96))
+        );
+        assert_eq!(a.connection, "HDMI");
     }
 
     #[test]
@@ -540,11 +526,7 @@ pub(crate) mod tests {
             a.entries[0].identity.fingerprint,
             b.entries[0].identity.fingerprint
         );
-        let shown = format!(
-            "{a:?} {} {}",
-            identity_arg(&a.entries[0].identity),
-            a.entries[0].distinguisher()
-        );
+        let shown = format!("{a:?} {}", identity_arg(&a.entries[0].identity));
         for secret in ["p-a", "p-b", "1234", "5678", "4660", "22136"] {
             assert!(!shown.contains(secret), "{secret} leaked: {shown}");
         }
@@ -558,11 +540,13 @@ pub(crate) mod tests {
         t.monitors.push(gdi(0x30, 9, false)); // an HMONITOR without CCD source (pseudo-monitor / no access)
         let l = build_list(&t, IdSalt::fixed(SALT));
         assert!(
-            matches!(&l.entries[0].availability, Availability::Unsupported(w) if w.contains("klonowania"))
+            matches!(&l.entries[0].availability, Availability::Unsupported(w) if w == crate::reasons::CLONE_MODE)
         );
-        assert!(matches!(&l.entries[1].availability, Availability::Gone(_)));
         assert!(
-            matches!(&l.entries[2].availability, Availability::Unsupported(w) if w.contains("niepełna"))
+            matches!(&l.entries[1].availability, Availability::Gone(w) if w == crate::reasons::DISCONNECTED)
+        );
+        assert!(
+            matches!(&l.entries[2].availability, Availability::Unsupported(w) if w == crate::reasons::NO_TOPOLOGY_DATA)
         );
         assert!(
             !recording_core::source::SourceIdentity::Monitor(l.entries[2].identity.clone())
@@ -572,10 +556,13 @@ pub(crate) mod tests {
         let mut t = two_identical();
         t.monitors[1].hmonitor = 0x10;
         let l = build_list(&t, IdSalt::fixed(SALT));
-        assert!(l.entries.iter().all(|e| matches!(&e.availability, Availability::Unsupported(w) if w.contains("niejednoznaczna"))));
+        assert!(l.entries.iter().all(|e| matches!(&e.availability, Availability::Unsupported(w) if w == crate::reasons::AMBIGUOUS_IDENTITY)));
         // a reading with a problem refuses everything
         let mut t = two_identical();
-        t.problem = Some("brak dostępu".into());
+        t.problem = Some(crate::reasons::with_detail(
+            crate::reasons::TOPOLOGY_READ_FAILED,
+            5,
+        ));
         let l = build_list(&t, IdSalt::fixed(SALT));
         assert!(
             l.entries

@@ -636,9 +636,14 @@ fn the_monitor_list_reads_metadata_only_and_never_prints_hardware_data() {
             && !list
                 .contains("#[derive(Clone, PartialEq, Eq, Default, Debug)]\npub struct RawTarget")
     );
-    let shown = &list[list.find("pub fn distinguisher(").expect("distinguisher")
-        ..list.find("pub fn mode_text(").expect("mode_text")];
-    assert!(!shown.contains("device_path") && !shown.contains("edid"));
+    // Task 037 (LOC-1): the shown texts are composed by the application from the fields of `MonitorEntry`; the entry itself must not carry the
+    // device path or the EDID ids (stronger than the former check of the two display functions, which moved to the application)
+    let entry = &list[list.find("pub struct MonitorEntry {").expect("entry")..];
+    let entry = &entry[..entry.find("\n}").expect("end of entry")];
+    assert!(
+        !entry.contains("device_path") && !entry.contains("edid"),
+        "{entry}"
+    );
 }
 
 /// Task 036 (ADR 0068 §9): the synthetic topology and the synthetic monitor backend live only in the test tool; the tool never reads the real topology

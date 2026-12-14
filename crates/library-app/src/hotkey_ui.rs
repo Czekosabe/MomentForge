@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::Duration;
 
 use eframe::egui;
+use localization::{Msg, t};
 
 use crate::hotkey_sys::{HotkeyService, StopResult};
 use crate::hotkeys::{
@@ -123,14 +124,31 @@ pub fn vk_of(key: egui::Key) -> Option<u16> {
 }
 
 /// The text of a registration error code.
-fn code_text(code: u32) -> String {
+fn code_text(code: u32) -> Msg {
     match code {
-        hotkeys::ERROR_HOTKEY_ALREADY_REGISTERED => {
-            "kombinacja jest już zajęta przez inny program lub system (kod 1409)".into()
-        }
-        hotkeys::ERROR_HOTKEY_NOT_REGISTERED => "system nie zna tej rejestracji (kod 1419)".into(),
-        c => format!("kod błędu systemu {c}"),
+        hotkeys::ERROR_HOTKEY_ALREADY_REGISTERED => Msg::new("hk.code.already-registered"),
+        hotkeys::ERROR_HOTKEY_NOT_REGISTERED => Msg::new("hk.code.not-registered"),
+        c => Msg::new("hk.code.other").text("code", c.to_string()),
     }
+}
+
+/// Registrations whose release was not confirmed: `binding (code N)`, joined (bindings and codes are not translated).
+fn unreleased_list<'a>(items: impl Iterator<Item = (String, u32)> + 'a) -> String {
+    items
+        .map(|(b, c)| {
+            Msg::new("hk.unreleased-item")
+                .text("binding", b)
+                .text("code", c.to_string())
+                .render()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Sets the accessibility id of a widget (UI Automation `AutomationId`): stable, independent of the shown text and of the interface language.
+fn a11y_id(ui: &egui::Ui, r: &egui::Response, id: &str) {
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
 }
 
 /// How serious a shown state is (colour only).
@@ -156,20 +174,20 @@ pub struct HotkeyPanel {
     load: LoadStatus,
     /// A file of an unsupported format is not overwritten until the user restores the defaults.
     save_blocked: bool,
-    save_error: Option<String>,
+    save_error: Option<Msg>,
     service: Option<HotkeyService>,
-    service_error: Option<String>,
+    service_error: Option<Msg>,
     /// Generation of the configuration last sent to the registrar.
     generation: u64,
     /// The report of the registrar for `generation` (None = not yet / no registrar).
     report: Option<ApplyReport>,
     /// Registrations whose release was not confirmed when the registrar was stopped.
-    stop_problem: Option<String>,
+    stop_problem: Option<Msg>,
     /// The configuration changed: the registrar must be brought in line at the next tick.
     dirty: bool,
     open: bool,
     editing: Option<HotkeyAction>,
-    edit_problem: Option<String>,
+    edit_problem: Option<Msg>,
     /// After an edit: (action, new combination, previous combination). If the system refuses the new one while the previous one was not
     /// registered (no refused change is then reported), the configuration still returns to the previous one.
     /// The last element is the generation it belongs to (set by the first sync after the edit); a report of any other generation discards it.
@@ -177,7 +195,7 @@ pub struct HotkeyPanel {
     /// A registrar being stopped on a helper thread (the UI thread never waits for the confirmation): its thread id and the result channel.
     /// While it is pending no new registrar starts (a new one could otherwise be refused by the old thread's registrations).
     stopping: Option<(u32, Receiver<StopResult>)>,
-    notice: Option<String>,
+    notice: Option<Msg>,
     log: Vec<(String, String)>,
     /// Accepted triggers, triggers dropped while editing, triggers dropped as stale (configuration changed meanwhile).
     pub accepted: u64,
@@ -257,18 +275,14 @@ impl HotkeyPanel {
 
     fn save(&mut self) {
         if self.save_blocked {
-            self.save_error = Some(
-                "Pliku ustawień skrótów nie odczytano (nieobsługiwana wersja albo błąd odczytu) — zmiany działają do zamknięcia programu, ale nie są zapisywane, dopóki nie przywrócisz ustawień domyślnych.".into(),
-            );
+            self.save_error = Some(Msg::new("hk.save.blocked"));
             return;
         }
         match hotkeys::save(&self.path, &self.cfg) {
             Ok(()) => self.save_error = None,
             Err(e) => {
-                self.save_error = Some(format!(
-                    "Nie można zapisać ustawień skrótów ({}).",
-                    e.kind()
-                ))
+                self.save_error =
+                    Some(Msg::new("hk.save.failed").text("detail", e.kind().to_string()));
             }
         }
     }
@@ -300,7 +314,7 @@ impl HotkeyPanel {
                 Ok(t) => t,
                 Err(e) => {
                     // the thread ended on its own (fault): nothing is registered any more
-                    self.service_error = Some(e.text());
+                    self.service_error = Some(e.msg());
                     self.service = None;
                     self.report = None;
                     self.push_log("hotkey-service", "\"state\":\"gone\"".into());
@@ -351,9 +365,7 @@ impl HotkeyPanel {
             Ok(_) => self.stopping = Some((tid, rx)),
             Err(_) => {
                 // the closure (and the registrar) was dropped: its Drop stopped it with a bounded wait, the result is unknown
-                self.stop_problem = Some(
-                    "Rejestrator zatrzymany bez potwierdzenia zwolnienia (nie można utworzyć wątku pomocniczego).".into(),
-                );
+                self.stop_problem = Some(Msg::new("hk.stop.no-helper"));
                 self.push_log(
                     "hotkey-service",
                     format!("\"state\":\"stop-not-confirmed\",\"thread\":{tid}"),
@@ -406,18 +418,12 @@ impl HotkeyPanel {
                 );
             }
             StopResult::Stopped(left) => {
-                let codes: Vec<String> = left
-                    .iter()
-                    .map(|l| format!("{} (kod {})", l.binding, l.code))
-                    .collect();
-                self.stop_problem = Some(format!(
-                    "Nie potwierdzono zwolnienia: {}.",
-                    codes.join(", ")
-                ));
+                let codes = unreleased_list(left.iter().map(|l| (l.binding.to_string(), l.code)));
+                self.stop_problem = Some(Msg::new("hk.stop.unreleased").text("list", codes));
                 self.push_log("hotkey-service", format!("\"state\":\"stopped\",\"thread\":{tid},\"released\":false,\"unreleased\":{}", left.len()));
             }
             StopResult::NotConfirmed => {
-                self.stop_problem = Some("Rejestrator nie potwierdził zwolnienia skrótów (brak odpowiedzi w ciągu 1 s); skróty mogą pozostać zajęte do zamknięcia programu.".into());
+                self.stop_problem = Some(Msg::new("hk.stop.not-confirmed"));
                 self.push_log(
                     "hotkey-service",
                     format!("\"state\":\"stop-not-confirmed\",\"thread\":{tid}"),
@@ -457,7 +463,7 @@ impl HotkeyPanel {
                     self.service_error = None;
                 }
                 Err(e) => {
-                    self.service_error = Some(e.text());
+                    self.service_error = Some(e.msg());
                     self.push_log("hotkey-service", "\"state\":\"start-failed\"".into());
                     return;
                 }
@@ -466,7 +472,7 @@ impl HotkeyPanel {
         if let Some(s) = &self.service
             && let Err(e) = s.apply(generation, wanted)
         {
-            self.service_error = Some(e.text());
+            self.service_error = Some(e.msg());
         }
     }
 
@@ -477,9 +483,8 @@ impl HotkeyPanel {
         }
         let st = s.status();
         if let Some(code) = st.fault {
-            self.service_error = Some(format!(
-                "pętla komunikatów rejestratora zakończyła się błędem (kod {code})"
-            ));
+            self.service_error =
+                Some(Msg::new("hk.service.loop-failed").text("code", code.to_string()));
         }
         if st.generation != self.generation {
             return;
@@ -536,11 +541,13 @@ impl HotkeyPanel {
             if let Some(c) = self.cfg.get_mut(action) {
                 c.binding = Some(kept);
             }
-            self.notice = Some(format!(
-                "Nie zmieniono skrótu „{}”: {wanted} — {}. Aktywna pozostaje poprzednia kombinacja {kept}.",
-                action.label(),
-                code_text(code)
-            ));
+            self.notice = Some(
+                Msg::new("hk.notice.change-kept")
+                    .sub("action", action.label())
+                    .text("wanted", wanted.to_string())
+                    .sub("why", code_text(code))
+                    .text("kept", kept.to_string()),
+            );
             self.changed();
         }
         // the new combination was refused and the previous one was not registered: the configuration returns to it, its real state follows
@@ -549,98 +556,93 @@ impl HotkeyPanel {
             if let Some(c) = self.cfg.get_mut(action) {
                 c.binding = Some(old);
             }
-            self.notice = Some(format!(
-                "Nie zmieniono skrótu „{}”: {wanted} — {}. Przywrócono poprzednie przypisanie {old}; jego stan rejestracji — poniżej.",
-                action.label(),
-                code_text(code)
-            ));
+            self.notice = Some(
+                Msg::new("hk.notice.change-restored")
+                    .sub("action", action.label())
+                    .text("wanted", wanted.to_string())
+                    .sub("why", code_text(code))
+                    .text("old", old.to_string()),
+            );
             self.changed();
         }
     }
 
     /// The state of one action as shown: what is wanted and what is really registered.
-    pub fn state_text(&self, a: HotkeyAction) -> (String, Severity) {
+    pub fn state_text(&self, a: HotkeyAction) -> (Msg, Severity) {
         if !a.implemented() {
-            return (
-                "niedostępne — ta funkcja jeszcze nie istnieje (skrót nie jest rejestrowany)"
-                    .into(),
-                Severity::Neutral,
-            );
+            return (Msg::new("hk.state.not-implemented"), Severity::Neutral);
         }
         if self.editing == Some(a) {
-            return (
-                "edycja — naciśnij nową kombinację (Esc anuluje); do zakończenia edycji skrót nie uruchamia akcji".into(),
-                Severity::Neutral,
-            );
+            return (Msg::new("hk.state.editing"), Severity::Neutral);
         }
         let unreleased = self
             .report
             .as_ref()
             .map(|r| {
-                r.unreleased
-                    .iter()
-                    .filter(|u| u.action == a)
-                    .map(|u| format!("{} (kod {})", u.binding, u.code))
-                    .collect::<Vec<_>>()
+                unreleased_list(
+                    r.unreleased
+                        .iter()
+                        .filter(|u| u.action == a)
+                        .map(|u| (u.binding.to_string(), u.code)),
+                )
             })
             .unwrap_or_default();
-        let suffix = if unreleased.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " · nie potwierdzono zwolnienia poprzedniej rejestracji: {}",
-                unreleased.join(", ")
-            )
-        };
         let (text, sev) = match self.cfg.inactive_reason(a) {
-            Some(Inactive::MasterOff) => (
-                "nieaktywny — wszystkie skróty globalne są wyłączone".into(),
-                Severity::Neutral,
+            Some(Inactive::MasterOff) => (Msg::new("hk.state.master-off"), Severity::Neutral),
+            Some(Inactive::Disabled) => (Msg::new("hk.state.disabled"), Severity::Neutral),
+            Some(Inactive::NoBinding) => (Msg::new("hk.state.no-binding"), Severity::Neutral),
+            Some(Inactive::Invalid(p)) => (
+                Msg::new("hk.state.invalid").sub("why", p.msg()),
+                Severity::Problem,
             ),
-            Some(Inactive::Disabled) => ("wyłączony".into(), Severity::Neutral),
-            Some(Inactive::NoBinding) => ("brak przypisanej kombinacji".into(), Severity::Neutral),
-            Some(Inactive::Invalid(p)) => (format!("konflikt: {}", p.text()), Severity::Problem),
             Some(Inactive::Duplicate(o)) => (
-                format!("konflikt: ta sama kombinacja co „{}”", o.label()),
+                Msg::new("hk.state.duplicate").sub("action", o.label()),
                 Severity::Problem,
             ),
             None => {
                 if let Some(e) = &self.service_error {
-                    (format!("błąd rejestratora: {e}"), Severity::Problem)
+                    (
+                        Msg::new("hk.state.service-error").sub("error", e.clone()),
+                        Severity::Problem,
+                    )
                 } else {
                     match self
                         .report
                         .as_ref()
                         .and_then(|r| r.results.iter().find(|(x, _, _)| *x == a))
                     {
-                        None => ("rejestrowanie…".into(), Severity::Neutral),
+                        None => (Msg::new("hk.state.registering"), Severity::Neutral),
                         Some((_, b, RegOutcome::Registered { .. })) => (
-                            format!("aktywny — {b} zarejestrowany w systemie"),
+                            Msg::new("hk.state.registered").text("binding", b.to_string()),
                             Severity::Ok,
                         ),
                         Some((_, b, RegOutcome::Failed { code })) => (
-                            format!("błąd rejestracji {b}: {}", code_text(*code)),
+                            Msg::new("hk.state.failed")
+                                .text("binding", b.to_string())
+                                .sub("why", code_text(*code)),
                             Severity::Problem,
                         ),
                         Some((_, b, RegOutcome::ChangeFailed { code, kept })) => (
-                            format!(
-                                "zmiana na {b} nieudana ({}); aktywna pozostaje {kept}",
-                                code_text(*code)
-                            ),
+                            Msg::new("hk.state.change-failed")
+                                .text("binding", b.to_string())
+                                .sub("why", code_text(*code))
+                                .text("kept", kept.to_string()),
                             Severity::Problem,
                         ),
                     }
                 }
             }
         };
-        (
-            format!("{text}{suffix}"),
-            if suffix.is_empty() {
-                sev
-            } else {
-                Severity::Problem
-            },
-        )
+        if unreleased.is_empty() {
+            (text, sev)
+        } else {
+            (
+                Msg::new("hk.state.with-unreleased")
+                    .sub("state", text)
+                    .text("list", unreleased),
+                Severity::Problem,
+            )
+        }
     }
 
     /// Whether the action is really registered now (tests).
@@ -704,7 +706,7 @@ impl HotkeyPanel {
                 break;
             }
             let Some(vk) = vk_of(key) else {
-                self.edit_problem = Some(hotkeys::BindingProblem::UnknownKey.text());
+                self.edit_problem = Some(hotkeys::BindingProblem::UnknownKey.msg());
                 continue;
             };
             let mut mods = 0;
@@ -719,7 +721,11 @@ impl HotkeyPanel {
             }
             let b = Binding { mods, vk };
             if let Some(p) = b.problem() {
-                self.edit_problem = Some(format!("{b}: {}", p.text()));
+                self.edit_problem = Some(
+                    Msg::new("hk.edit.problem")
+                        .text("binding", b.to_string())
+                        .sub("why", p.msg()),
+                );
                 continue;
             }
             if let Some(other) = self
@@ -728,10 +734,11 @@ impl HotkeyPanel {
                 .iter()
                 .find(|c| c.action != action && c.binding == Some(b))
             {
-                self.edit_problem = Some(format!(
-                    "{b}: ta sama kombinacja jest przypisana do „{}”.",
-                    other.action.label()
-                ));
+                self.edit_problem = Some(
+                    Msg::new("hk.edit.duplicate")
+                        .text("binding", b.to_string())
+                        .sub("action", other.action.label()),
+                );
                 continue;
             }
             let previous = self.cfg.get(action).and_then(|c| c.binding);
@@ -744,7 +751,9 @@ impl HotkeyPanel {
                 .map(|p| (action, b, p, None));
             self.edit_problem = None;
             self.notice = HotkeyConfig::reserved_for_future(b).map(|f| {
-                format!("Uwaga: {b} jest domyślną kombinacją przyszłej funkcji „{}” (ta funkcja jeszcze nie istnieje).", f.label())
+                Msg::new("hk.notice.future")
+                    .text("binding", b.to_string())
+                    .sub("action", f.label())
             });
             self.push_log(
                 "hotkey-edit",
@@ -806,18 +815,32 @@ impl HotkeyPanel {
         self.changed();
     }
 
-    fn load_text(&self) -> Option<String> {
+    fn load_text(&self) -> Option<Msg> {
         match &self.load {
             LoadStatus::Missing | LoadStatus::Loaded => None,
-            LoadStatus::Problem(LoadProblem::Damaged(w)) => Some(format!(
-                "Plik ustawień skrótów jest uszkodzony ({w}) — użyto ustawień domyślnych ze skrótami wyłączonymi. Zapis zmian zastąpi plik."
-            )),
-            LoadStatus::Problem(LoadProblem::Unsupported(v)) => Some(format!(
-                "Plik ustawień skrótów ma nieobsługiwaną wersję formatu ({v}) — użyto ustawień domyślnych ze skrótami wyłączonymi; plik nie zostanie nadpisany, dopóki nie wybierzesz „Przywróć domyślne przypisania”."
-            )),
-            LoadStatus::Problem(LoadProblem::Unreadable(w)) => Some(format!(
-                "Nie można odczytać pliku ustawień skrótów ({w}) — użyto ustawień domyślnych ze skrótami wyłączonymi; plik nie zostanie nadpisany, dopóki nie wybierzesz „Przywróć domyślne przypisania”."
-            )),
+            LoadStatus::Problem(LoadProblem::Damaged(w)) => {
+                Some(Msg::new("hk.load.damaged").text("detail", w.clone()))
+            }
+            LoadStatus::Problem(LoadProblem::Unsupported(v)) => Some(
+                Msg::new("hk.load.unsupported")
+                    .text("version", v.to_string())
+                    .sub("restore", Msg::new("hk.restore")),
+            ),
+            LoadStatus::Problem(LoadProblem::Unreadable(w)) => Some(
+                Msg::new("hk.load.unreadable")
+                    .text("detail", w.clone())
+                    .sub("restore", Msg::new("hk.restore")),
+            ),
+        }
+    }
+
+    /// The stable accessibility id of the settings-file notice (L-262): one per kind of problem, independent of the shown text and language.
+    fn load_id(&self) -> Option<&'static str> {
+        match &self.load {
+            LoadStatus::Missing | LoadStatus::Loaded => None,
+            LoadStatus::Problem(LoadProblem::Damaged(_)) => Some("mf.hk.load.damaged"),
+            LoadStatus::Problem(LoadProblem::Unsupported(_)) => Some("mf.hk.load.unsupported"),
+            LoadStatus::Problem(LoadProblem::Unreadable(_)) => Some("mf.hk.load.unreadable"),
         }
     }
 
@@ -836,7 +859,9 @@ impl HotkeyPanel {
         }
         let mut open = true;
         let mut act: Option<PanelAct> = None;
-        egui::Window::new("Skróty klawiszowe")
+        // the id does not come from the (translated) title: a language switch keeps the window, its position and size
+        egui::Window::new(t("hk.title"))
+            .id(egui::Id::unique("mf.hk.window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -858,92 +883,135 @@ impl HotkeyPanel {
 
     fn body(&self, ui: &mut egui::Ui) -> Option<PanelAct> {
         let mut act = None;
-        if let Some(t) = self.load_text() {
-            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), t);
+        if let Some(m) = self.load_text() {
+            let r = ui.colored_label(egui::Color32::from_rgb(240, 170, 60), m.render());
+            if let Some(id) = self.load_id() {
+                a11y_id(ui, &r, id);
+            }
         }
         let mut master = self.cfg.master;
-        if ui
-            .checkbox(&mut master, "Włącz globalne skróty klawiszowe")
-            .on_hover_text("Skróty działają także wtedy, gdy MomentForge jest w tle. Wyłączenie zwalnia ich rejestrację w systemie, zachowując przypisania.")
-            .changed()
-        {
+        let r = ui
+            .checkbox(&mut master, t("hk.master"))
+            .on_hover_text(t("hk.master.hint"));
+        a11y_id(ui, &r, "mf.hk.master");
+        if r.changed() {
             act = Some(PanelAct::Master(master));
         }
-        ui.small("Domyślnie wyłączone — włącz je świadomie. Wyłączenie skrótów nie zatrzymuje trwającego nagrania i nie blokuje przycisków w oknie „Nagrywanie okna”. Kombinacja może być zajęta przez inny program — wtedy zobaczysz błąd rejestracji.");
+        ui.small(
+            Msg::new("hk.master.note")
+                .sub("recorder", Msg::new("nav.recorder"))
+                .render(),
+        );
         ui.separator();
-        egui::Grid::new("hotkey-grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
-            for a in HotkeyAction::ALL {
-                if a.implemented() {
-                    let c = self.cfg.get(a);
-                    ui.label(a.label());
-                    let binding = c.and_then(|c| c.binding).map_or_else(|| "brak".to_string(), |b| b.to_string());
-                    if self.editing == Some(a) {
-                        ui.label(egui::RichText::new("Naciśnij nową kombinację… (Esc — anuluj)").strong());
-                        if ui.button("Anuluj zmianę").clicked() {
-                            act = Some(PanelAct::Cancel);
+        egui::Grid::new("hotkey-grid")
+            .num_columns(4)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for a in HotkeyAction::ALL {
+                    if a.implemented() {
+                        let c = self.cfg.get(a);
+                        ui.label(a.label().render());
+                        // the combination itself is never translated (key names)
+                        let binding = c
+                            .and_then(|c| c.binding)
+                            .map_or_else(|| t("common.none"), |b| b.to_string());
+                        if self.editing == Some(a) {
+                            ui.label(egui::RichText::new(t("hk.edit.prompt")).strong());
+                            let r = ui.button(t("hk.edit.cancel"));
+                            a11y_id(ui, &r, "mf.hk.cancel");
+                            if r.clicked() {
+                                act = Some(PanelAct::Cancel);
+                            }
+                        } else {
+                            let r = ui.label(egui::RichText::new(binding).monospace());
+                            a11y_id(ui, &r, &format!("mf.hk.binding.{}", a.key()));
+                            let r = ui
+                                .add_enabled(
+                                    self.editing.is_none(),
+                                    egui::Button::new(
+                                        Msg::new("hk.edit.button")
+                                            .sub("action", a.label())
+                                            .render(),
+                                    ),
+                                )
+                                .on_hover_text(t("hk.edit.hint"));
+                            a11y_id(ui, &r, &format!("mf.hk.edit.{}", a.key()));
+                            if r.clicked() {
+                                act = Some(PanelAct::Edit(a));
+                            }
                         }
+                        let mut on = c.is_some_and(|c| c.enabled);
+                        let r = ui.checkbox(
+                            &mut on,
+                            Msg::new("hk.enabled").sub("action", a.label()).render(),
+                        );
+                        a11y_id(ui, &r, &format!("mf.hk.enabled.{}", a.key()));
+                        if r.changed() {
+                            act = Some(PanelAct::Enabled(a, on));
+                        }
+                        ui.end_row();
                     } else {
-                        ui.label(egui::RichText::new(binding).monospace());
-                        if ui
-                            .add_enabled(self.editing.is_none(), egui::Button::new(format!("Zmień kombinację: {}", a.label())))
-                            .on_hover_text("Naciśnij przycisk, a potem nową kombinację klawiszy (z Ctrl lub Alt). Podczas edycji skrót nie uruchamia akcji. Kombinacja już zarejestrowana (przez MomentForge lub inny program) nie dociera do pola — Esc anuluje.")
-                            .clicked()
-                        {
-                            act = Some(PanelAct::Edit(a));
-                        }
+                        ui.label(egui::RichText::new(a.label().render()).weak());
+                        ui.label(
+                            egui::RichText::new(a.default_binding().to_string())
+                                .monospace()
+                                .weak(),
+                        );
+                        ui.label(egui::RichText::new(t("hk.unavailable")).weak());
+                        ui.label("");
+                        ui.end_row();
                     }
-                    let mut on = c.is_some_and(|c| c.enabled);
-                    if ui.checkbox(&mut on, format!("Włączony: {}", a.label())).changed() {
-                        act = Some(PanelAct::Enabled(a, on));
-                    }
-                    ui.end_row();
-                } else {
-                    ui.label(egui::RichText::new(a.label()).weak());
-                    ui.label(egui::RichText::new(a.default_binding().to_string()).monospace().weak());
-                    ui.label(egui::RichText::new("niedostępne").weak());
+                    let (text, sev) = self.state_text(a);
                     ui.label("");
+                    let r = ui.label(
+                        egui::RichText::new(Msg::new("hk.state").sub("state", text).render())
+                            .color(Self::color(sev, ui))
+                            .small(),
+                    );
+                    a11y_id(ui, &r, &format!("mf.hk.state.{}", a.key()));
                     ui.end_row();
                 }
-                let (text, sev) = self.state_text(a);
-                ui.label("");
-                ui.label(egui::RichText::new(format!("Stan: {text}")).color(Self::color(sev, ui)).small());
-                ui.end_row();
-            }
-        });
+            });
         if let Some(p) = &self.edit_problem {
-            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), p);
+            let r = ui.colored_label(egui::Color32::from_rgb(240, 170, 60), p.render());
+            a11y_id(ui, &r, "mf.hk.edit-problem");
         }
         if let Some(n) = &self.notice {
-            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), n);
+            let r = ui.colored_label(egui::Color32::from_rgb(240, 170, 60), n.render());
+            a11y_id(ui, &r, "mf.hk.notice");
         }
         if let Some(e) = &self.save_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, e);
+            ui.colored_label(egui::Color32::LIGHT_RED, e.render());
         }
         if let Some(p) = &self.stop_problem {
-            ui.colored_label(egui::Color32::LIGHT_RED, p);
+            ui.colored_label(egui::Color32::LIGHT_RED, p.render());
         }
         ui.separator();
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.editing.is_none(), egui::Button::new("Przywróć domyślne przypisania"))
-                .on_hover_text("Przywraca domyślne kombinacje i przełączniki poszczególnych skrótów. Główny przełącznik pozostaje bez zmian.")
-                .clicked()
-            {
+            let r = ui
+                .add_enabled(self.editing.is_none(), egui::Button::new(t("hk.restore")))
+                .on_hover_text(t("hk.restore.hint"));
+            a11y_id(ui, &r, "mf.hk.restore");
+            if r.clicked() {
                 act = Some(PanelAct::Restore);
             }
         });
         let svc = match (&self.service, &self.service_error) {
-            (_, Some(e)) => format!("Rejestrator skrótów: błąd — {e}"),
-            (Some(s), None) => format!("Rejestrator skrótów: aktywny (wątek {})", s.thread_id()),
-            (None, None) => {
-                "Rejestrator skrótów: nieaktywny (brak skrótów do zarejestrowania)".into()
+            (_, Some(e)) => Msg::new("hk.service.state-error").sub("error", e.clone()),
+            (Some(s), None) => {
+                Msg::new("hk.service.state-active").text("thread", s.thread_id().to_string())
             }
+            (None, None) => Msg::new("hk.service.state-idle"),
         };
-        ui.small(svc);
-        ui.small(format!(
-            "Wyzwolenia przyjęte: {} · odrzucone podczas edycji: {} · odrzucone jako nieaktualne: {}",
-            self.accepted, self.dropped_editing, self.dropped_stale
-        ));
+        ui.small(svc.render());
+        let u = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        ui.small(
+            Msg::new("hk.triggers")
+                .num("accepted", u(self.accepted))
+                .num("editing", u(self.dropped_editing))
+                .num("stale", u(self.dropped_stale))
+                .render(),
+        );
         act
     }
 }
@@ -1083,8 +1151,8 @@ mod tests {
         assert_eq!(p.editing, Some(T));
         assert!(
             p.edit_problem
-                .as_deref()
-                .is_some_and(|t| t.contains("AltGr"))
+                .as_ref()
+                .is_some_and(|t| t.render().contains("AltGr"))
         );
         frame(
             &ctx,
@@ -1099,7 +1167,11 @@ mod tests {
                 },
             ),
         );
-        assert!(p.edit_problem.as_deref().is_some_and(|t| t.contains("F12")));
+        assert!(
+            p.edit_problem
+                .as_ref()
+                .is_some_and(|t| t.render().contains("F12"))
+        );
         frame(
             &ctx,
             &mut p,
@@ -1182,14 +1254,14 @@ mod tests {
         assert!(!p.is_registered(T));
         assert_eq!(p.config().get(T).and_then(|c| c.binding), Some(x));
         assert!(p.config().get(T).expect("t").enabled);
-        assert!(p.state_text(T).0.contains("wyłączone"));
+        assert_eq!(p.state_text(T).0.key, "hk.state.master-off");
         // back on: the same combination again; the individual switch off releases it too
         p.set_master(true);
         assert!(wait_registered(&ctx, &mut p, T));
         p.set_enabled(T, false);
         assert!(wait_stopped(&ctx, &mut p));
         assert!(!p.is_registered(T));
-        assert_eq!(p.state_text(T).0, "wyłączony");
+        assert_eq!(p.state_text(T).0, Msg::new("hk.state.disabled"));
         p.set_enabled(T, true);
         assert!(wait_registered(&ctx, &mut p, T));
         // editing keeps the registration (a change is registered before the old one is released), but a trigger that arrives while editing
@@ -1337,7 +1409,8 @@ mod tests {
         // refused with the system's code; the configuration returns to X and X is registered again
         assert!(
             p.notice
-                .as_deref()
+                .as_ref()
+                .map(Msg::render)
                 .is_some_and(|n| n.contains("1409") && n.contains("F17")),
             "{:?}",
             p.notice
@@ -1382,6 +1455,84 @@ mod tests {
         p.restore_defaults();
         frame(&ctx, &mut p, vec![]);
         assert_eq!(hotkeys::load(&f).1, LoadStatus::Loaded);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// L-262: the settings-file notice carries a stable accessibility id per kind of problem, and the id reaches the accessibility tree (the
+    /// UI Automation `AutomationId` the maintained UI scripts search) - independent of the shown text and of the interface language.
+    #[test]
+    fn the_settings_file_notice_has_a_stable_id_in_the_accessibility_tree() {
+        let ids_in_tree = |p: &mut HotkeyPanel| -> Vec<String> {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut found = Vec::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput::default();
+                let mut output = ctx.run_ui(raw, |ui| p.show(ui.ctx()));
+                output.textures_delta.clear();
+                if let Some(u) = output.platform_output.accesskit_update {
+                    found = u
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, n)| n.author_id().map(str::to_string))
+                        .filter(|a| a.starts_with("mf.hk.load"))
+                        .collect();
+                }
+            }
+            found
+        };
+        let d = dir("notice-id");
+        let f = d.join(hotkeys::FILE_NAME);
+        std::fs::write(
+            &f,
+            "format=1
+master=on
+unknown-key=1
+",
+        )
+        .expect("w");
+        let mut p = HotkeyPanel::new(&d);
+        assert!(matches!(
+            p.load,
+            LoadStatus::Problem(LoadProblem::Damaged(_))
+        ));
+        p.open = true;
+        assert_eq!(ids_in_tree(&mut p), vec!["mf.hk.load.damaged".to_string()]);
+        drop(p);
+        std::fs::write(
+            &f,
+            HotkeyConfig::default()
+                .encode()
+                .replace("format=1", "format=9"),
+        )
+        .expect("w");
+        let mut p = HotkeyPanel::new(&d);
+        p.open = true;
+        assert_eq!(
+            ids_in_tree(&mut p),
+            vec!["mf.hk.load.unsupported".to_string()]
+        );
+        drop(p);
+        std::fs::write(&f, HotkeyConfig::default().encode()).expect("w");
+        let mut p = HotkeyPanel::new(&d);
+        p.open = true;
+        assert!(ids_in_tree(&mut p).is_empty(), "no notice, no id");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&d);
+        // unreadable: a directory in place of the file (as in a_settings_file_that_cannot_be_read_is_not_overwritten)
+        let d = dir("notice-id-unreadable");
+        std::fs::create_dir_all(d.join(hotkeys::FILE_NAME).join("x")).expect("dir");
+        let mut p = HotkeyPanel::new(&d);
+        assert!(matches!(
+            p.load,
+            LoadStatus::Problem(LoadProblem::Unreadable(_))
+        ));
+        p.open = true;
+        assert_eq!(
+            ids_in_tree(&mut p),
+            vec!["mf.hk.load.unreadable".to_string()]
+        );
+        drop(p);
         let _ = std::fs::remove_dir_all(&d);
     }
 

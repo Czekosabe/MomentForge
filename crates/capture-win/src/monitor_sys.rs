@@ -65,7 +65,7 @@ pub fn read_topology() -> RawTopology {
     RawTopology {
         sources: Vec::new(),
         monitors: gdi_monitors(),
-        problem: Some("topologia zmieniała się w trakcie odczytu".into()),
+        problem: Some(crate::reasons::TOPOLOGY_CHANGING.into()),
     }
 }
 
@@ -87,12 +87,16 @@ fn ccd() -> Result<Vec<RawSource>, String> {
         )
     };
     if r == ERROR_INSUFFICIENT_BUFFER {
-        return Err(format!(
-            "więcej niż {MAX_PATHS} ścieżek obrazu (ograniczenie listy)"
+        return Err(crate::reasons::with_detail(
+            crate::reasons::TOO_MANY_PATHS,
+            MAX_PATHS,
         ));
     }
     if r != ERROR_SUCCESS {
-        return Err(format!("odczyt topologii nie powiódł się (błąd {r})"));
+        return Err(crate::reasons::with_detail(
+            crate::reasons::TOPOLOGY_READ_FAILED,
+            r,
+        ));
     }
     paths.truncate((np as usize).min(MAX_PATHS));
     modes.truncate((nm as usize).min(MAX_MODES));

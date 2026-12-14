@@ -113,7 +113,10 @@ pub fn run() -> i32 {
                         match HotkeyService::start(Arc::new(|| {})) {
                             Ok(s) => svc = Some(s),
                             Err(e) => {
-                                out(&format!("ERR {}", e.text()));
+                                out(&format!(
+                                    "ERR {}",
+                                    e.msg().render_in(localization::Lang::EN)
+                                ));
                                 break 'cmd;
                             }
                         }
@@ -121,7 +124,10 @@ pub fn run() -> i32 {
                     let Some(s) = &svc else { break 'cmd };
                     generation += 1;
                     if let Err(e) = s.apply(generation, wanted) {
-                        out(&format!("ERR {}", e.text()));
+                        out(&format!(
+                            "ERR {}",
+                            e.msg().render_in(localization::Lang::EN)
+                        ));
                         break 'cmd;
                     }
                     let end = Instant::now() + Duration::from_secs(3);

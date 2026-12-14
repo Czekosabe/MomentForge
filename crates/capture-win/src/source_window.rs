@@ -222,7 +222,7 @@ pub fn user_window_candidate(
         "the window is not a listed window of the given process inside the scope (closed, hidden from the list, another process or outside the scope)",
     )?;
     Ok(Candidate {
-        label: "okno wybrane przez użytkownika".into(),
+        label: "user-selected window".into(),
         ..window_list::candidate(id, &e)
     })
 }

@@ -34,6 +34,8 @@ player-ffmpeg = { path = "../player-ffmpeg", version = "0.0.0" }
 capture-win = { path = "../capture-win", version = "0.0.0" }
 recording-core = { path = "../recording-core", version = "0.0.0" }
 proc-job = { path = "../proc-job", version = "0.0.0" }
+# Task 037 (ADR 0069): the localization foundation (language registry, resources, automatic choice, setting); workspace crate, pure std, no package.
+localization = { path = "../localization", version = "0.0.0" }
 # Same pins as the UI PoC (Task 008): eframe/egui 0.37.0 with its own wgpu. No bundled fonts: the system UI font is loaded at run time.
 eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "accesskit"] }
 # Reused as they are (not modified): the limited H.264 player and own-process counters (Task 006/007), JSON writer of the harness.
@@ -60,7 +62,16 @@ windows = { version = "0.62", features = [
     # Task 035 (ADR 0067): RegisterHotKey/UnregisterHotKey of the global hotkeys; feature flag of the pinned package, no new package
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    # Task 037 (L-277): the tests load the Microsoft dialog library by name (LoadLibraryExW/GetProcAddress); feature flag of the pinned package, no new package
+    "Win32_System_LibraryLoader",
+    # Task 037 (ADR 0069 §2): GetUserPreferredUILanguages (the Windows user UI language, read only); feature flag of the pinned package, no new package
+    "Win32_Globalization",
 ] }
+
+# Task 037 (L-277): TESTS ONLY - the `#[implement]` macro of `windows` expands to paths of `windows-core`, so the test observer of the dialog (readiness and the documented
+# `IFileDialog::Close` from a callback) needs it as a direct dependency. The package is already locked (0.62.2, same version as the one `windows` uses); no new package.
+[dev-dependencies]
+windows-core = "=0.62.2"
 
 [lints]
 workspace = true

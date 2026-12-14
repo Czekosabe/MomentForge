@@ -9,6 +9,7 @@
 //!        [--ui-review DIR] [--window-size WxH] [--ffmpeg-dir DIR] [--editor-selftest FILE]
 //!        [--rec-ffmpeg FFMPEG.EXE] [--rec-worker MF-REC-WORKER.EXE] [--rec-out DIR] [--rec-scope own:<pid>:<created>[+...]|session] [--rec-event-log FILE]
 //!        [--rec-seconds 1..300] [--rec-encoder nvenc|amf|openh264] [--rec-fps N]   (Task 034: the window picker, "Nagrywanie okna")
+//!        [--ui-languages "pl-PL;en-US"|none|error:CODE]   (Task 037: replaces the reading of the Windows UI languages; tests and diagnostics)
 //!        | --hotkey-probe   (Task 035: test tool of the global hotkeys in an own process; F13-F24 combinations only)
 //!        | --io-probe FILE... [--out FILE]
 //!        | --render-probe none|wgpu|empty [--backend default|dx12|vulkan|gl] [--idle-secs S] [--anim-secs S] [--out FILE]` (`--ui-review`: scripted review of this window with screenshots of the window only; use synthetic data)
@@ -32,6 +33,7 @@ mod hotkey_sys;
 mod hotkey_ui;
 mod hotkeys;
 mod ioprobe;
+mod language_ui;
 mod memprofile;
 mod org_ui;
 mod png_out;
@@ -41,6 +43,8 @@ mod renderprobe;
 mod rule_editor;
 mod theme;
 mod thumbgen;
+mod ui_language_sys;
+mod ui_text;
 mod video;
 mod views_ui;
 #[cfg(test)]
@@ -154,6 +158,9 @@ pub struct Args {
     pub recovery_crash: Option<String>,
     /// Task 034: the window picker (`--rec-worker`, `--rec-ffmpeg`, `--rec-out`, `--rec-scope`, `--rec-event-log`, `--rec-seconds`, `--rec-encoder`, `--rec-fps`).
     pub recorder: recorder_ui::RecorderConfig,
+    /// Task 037 (LOC-1, ADR 0069 §2): `--ui-languages "pl-PL;en-US" | none | error:<code>` - a documented test and diagnostic option that
+    /// replaces the READING of the Windows preferred UI languages (nothing of the system is changed); without it Windows is read.
+    pub ui_languages: Option<String>,
 }
 
 fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
@@ -232,6 +239,7 @@ fn parse_args() -> Args {
         recovery_expect: get("--recovery-expect").map(PathBuf::from),
         recovery_state: get("--recovery-state"),
         recovery_crash: get("--recovery-crash"),
+        ui_languages: get("--ui-languages"),
         ffmpeg_dir,
         window: get("--window-size")
             .and_then(|v| {
@@ -284,9 +292,16 @@ fn main() -> eframe::Result {
     let args = parse_args();
     // memory point "process start": before the window and the renderer exist
     let at_start = app::MemPoint::capture("process_main_start");
+    // the interface language (LOC-1): the saved setting and the Windows user UI language, read once before the window exists (its title)
+    let source: Box<dyn localization::detect::UiLanguageSource> = match &args.ui_languages {
+        Some(v) => Box::new(localization::detect::FixedUiLanguages::from_option(v)),
+        None => Box::new(ui_language_sys::WindowsUiLanguages),
+    };
+    let language = language_ui::Language::new(&args.dirs.settings, source);
+    localization::set_current(language.lang());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MomentForge — Biblioteka i edytor")
+            .with_title(localization::t("app.title"))
             .with_icon(official_icon())
             .with_inner_size([args.window.0, args.window.1])
             .with_min_inner_size([760.0, 420.0]),
@@ -297,7 +312,7 @@ fn main() -> eframe::Result {
         "MomentForge Library",
         options,
         Box::new(move |cc| {
-            app::App::new(cc, args.clone(), at_start.clone())
+            app::App::new(cc, args.clone(), at_start.clone(), language)
                 .map(|a| Box::new(a) as Box<dyn eframe::App>)
         }),
     )

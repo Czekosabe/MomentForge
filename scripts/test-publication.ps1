@@ -484,6 +484,84 @@ try {
     Write-MfEvidence $rn
     Add-MfPubCase 'PUB-80' 'SCOPE-NONASCII (L-180 d): a non-ASCII file in the scope is recorded by its real name and a content change after the approval is detected by the scope hash (P03/P05) -> FAIL' 1 (Invoke-MfCheckPre $rn) 'P03|P05'
     Add-MfPubCase 'PUB-81' 'SCOPE-NONASCII: the recorded scope lists the real name (no escaped "\nnn" form)' 0 $(if (@($recN.files) -ccontains $nonAscii -and (@($recN.files) -join '|') -notmatch '\\\d{3}') { 0 } else { Write-Host "    files: $(@($recN.files) -join ' | ')"; 1 })
+
+    # ---- P11: the ONE audited synthetic datum (D-267, L-276). Every fixture is made up; private-looking strings are assembled at run time so that this test file itself holds no
+    # scanned datum. The real hotkeys script supplies the audited line; mutations of it must NOT be excused, and every other private datum must still fail P11.
+    $realHk = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'measure-ui-hotkeys.ps1'))
+    $fakePath = 'C:' + '\Users\' + 'nobody'
+    $fakeMail = 'fixture.user' + '@' + 'gmail.com'
+    $dm = [regex]::Match($realHk, '(?i)C:\\Users\\[^\\\s]+')
+    $auditedLineStart = $realHk.LastIndexOf("`n", $dm.Index) + 1
+    $auditedLine = $realHk.Substring($auditedLineStart, $realHk.IndexOf("`n", $dm.Index) - $auditedLineStart)
+    $p11Row = '| D-267 | scratch copy of the audited-exception decision (tests only): scripts/measure-ui-hotkeys.ps1 | Task | ZATWIERDZONA (tests only) |'
+    function New-MfP11Scratch([string]$Name, [string]$Body, [string]$Decision = 'ok', [string]$RelPath = 'scripts/measure-ui-hotkeys.ps1') {
+        $rp = New-MfScratchRepo $Name
+        $row = switch ($Decision) { 'ok' { $p11Row } 'unapproved' { $p11Row.Replace('ZATWIERDZONA', 'ODRZUCONA') } 'lowercase' { $p11Row.Replace('D-267', 'd-267') } default { '' } }
+        if ($row) {
+            Add-Content -LiteralPath (Join-Path $rp 'docs/DECISIONS.md') -Value $row
+            Invoke-MfGitHere $rp @('add', '-A'); Invoke-MfGitHere $rp @('commit', '-q', '-m', 'decision'); Invoke-MfGitHere $rp @('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        }
+        $full = Join-Path $rp $RelPath
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null
+        [IO.File]::WriteAllText($full, $Body)
+        [void](Invoke-MfChecker @('-Action', 'Prepare', '-Scope', 's1', '-Include', 'scripts', '-Root', $rp)); Write-MfEvidence $rp; Write-MfApproval $rp 's1'
+        $rp
+    }
+    $rp = New-MfP11Scratch 'p11a' $realHk
+    $code83 = Invoke-MfCheckPre $rp
+    Add-MfPubCase 'PUB-83' 'P11 control: the real hotkeys script (audited datum on its audited line) with the decision defined -> PASS and the exception is reported (excused: 1)' 0 $(if ($code83 -eq 0 -and $script:LastOut -match 'audited synthetic datum excused \(D-267\): 1') { 0 } else { Write-Host "    exit $code83"; 1 })
+    $rp = New-MfP11Scratch 'p11b' $realHk 'none'
+    Add-MfPubCase 'PUB-84' 'P11: the same file but the decision D-267 is not defined in DECISIONS.md -> the exception is void -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11b2' $realHk 'unapproved'
+    Add-MfPubCase 'PUB-85' 'P11: the decision row D-267 exists but is not approved (no ZATWIERDZONA) -> the exception is void -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11b3' $realHk 'lowercase'
+    Add-MfPubCase 'PUB-86' 'P11: the decision id written in lower case (d-267) is not the decision D-267 -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11c' ($auditedLine + "`n") 'ok' 'scripts/other.ps1'
+    Add-MfPubCase 'PUB-87' 'P11: the audited line in a DIFFERENT file (same value, outside the audited context) -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11d' $realHk.Replace($dm.Value, $dm.Value.Replace('someone', 'anyone'))
+    Add-MfPubCase 'PUB-88' 'P11: the audited file with the datum changed to another made-up path -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11e' ($realHk + "`n# note " + $fakePath + "`n")
+    Add-MfPubCase 'PUB-89' 'P11: the audited file plus ANOTHER profile path on a new line -> FAIL (the other match is still checked)' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11f' ($realHk + "`n# note " + $fakeMail + "`n")
+    Add-MfPubCase 'PUB-90' 'P11: the audited file plus an e-mail address (another pattern) on a new line -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11g' $realHk.Replace($auditedLine, $auditedLine + ' # ' + $fakePath)
+    Add-MfPubCase 'PUB-91' 'P11: the audited line extended with ANOTHER private datum in the SAME line -> FAIL (nothing in that line is excused)' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11g2' $realHk.Replace($auditedLine, $auditedLine + ' # harmless comment')
+    Add-MfPubCase 'PUB-92' 'P11 (line hash in isolation): the audited line changed by a NON-matching edit -> the line hash differs -> the audited datum is no longer excused -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11g3' $realHk.Replace($auditedLine, '# the audited line was removed; its value is now in a comment: ' + $dm.Value)
+    Add-MfPubCase 'PUB-93' 'P11: the audited line removed and its value moved to a comment line -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11h' $realHk.Replace($auditedLine, $auditedLine + "`n" + $auditedLine)
+    Add-MfPubCase 'PUB-94' 'P11: the audited line copied a second time in the same file (MaxCount 1) -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    $rp = New-MfP11Scratch 'p11i' ($realHk + "`n# note " + $dm.Value + "`n")
+    Add-MfPubCase 'PUB-95' 'P11: the same value on another line of the audited file (outside the audited line) -> FAIL' 1 (Invoke-MfCheckPre $rp) 'P11'
+    # the other six patterns still reject (they had no behavioural test; their strings are assembled at run time)
+    $otherPatterns = @(
+        @('user-name word', ('ka' + 'cpe')),
+        @('GitHub classic token', ('gh' + 'p_' + ('A1' * 12))),
+        @('GitHub fine-grained token', ('github' + '_pat_' + ('B2' * 12))),
+        @('private key header', ('-----BEGIN ' + 'RSA PRIVATE' + ' KEY-----')),
+        @('credential assignment', ('pass' + 'word = "' + 'Zx9Qw3Er5Ty7"'))
+    )
+    $n = 96
+    foreach ($op in $otherPatterns) {
+        $rp = New-MfP11Scratch ('p11p' + $n) ("# fixture`n# " + $op[1] + "`n") 'ok' 'scripts/other.ps1'
+        Add-MfPubCase ('PUB-' + $n) ('P11: ' + $op[0] + ' in an added file -> FAIL (pattern coverage)') 1 (Invoke-MfCheckPre $rp) 'P11'
+        $n++
+    }
+    # pins: nobody can widen the exception by an unrelated edit of the checker. The audited-entry block and the scan block (patterns, loop, result line) are pinned by SHA-256 (an
+    # intended change must update these constants here, in the same reviewed diff); none of their identifiers may occur OUTSIDE the two blocks (no later `+=` to the list, no alias
+    # shadowing the function); the hash helper is pinned too; exactly one entry with MaxCount 1 naming D-267. What the pin does NOT cover: arbitrary other code of the checker (that is
+    # what the behavioural cases above are for) and a replacement of this test file itself (reviewed in the diff).
+    $ck = ([IO.File]::ReadAllText($checker)) -replace "`r`n", "`n"
+    function Get-MfBlock([string]$Text, [string]$Name) { $m = [regex]::Match($Text, "(?s)# $Name-BEGIN[^\n]*\n(.*?)# $Name-END\n"); if ($m.Success -and ([regex]::Matches($Text, "# $Name-BEGIN")).Count -eq 1) { $m.Groups[1].Value } else { $null } }
+    $bAud = Get-MfBlock $ck 'P11-AUDITED'; $bScan = Get-MfBlock $ck 'P11-SCAN'
+    $shaFn = [regex]::Match($ck, '(?s)function Get-MfSha256Text\(\[string\]\$Text\) \{.*?\n\}\n')
+    $outside = $ck
+    foreach ($nm in 'P11-AUDITED', 'P11-SCAN') { $outside = [regex]::Replace($outside, "(?s)# $nm-BEGIN.*?# $nm-END\n", '') }
+    $leak = [regex]::Matches($outside, '(?i)p11Audited|Test-MfP11Excused|p11Excused|p11Decisions|privateHits|\$patterns\b|\$perFile|\$decRow').Count
+    $pinAud = '9CB93C6949D2712B1FE2F6DE6483530DB061EAD1B64BEDB2F6BF0291B03B6B3D'; $pinScan = '9EC5511276B10A55F9C9B18C0786C091E6DCEDC7554433B7A725E5C2C40265D4'; $pinSha = '5CC3EF348C6B944C173AC59778E84775296F4316B91470B74C57FA2F57FC40FD'
+    $okPin = ($null -ne $bAud) -and ($null -ne $bScan) -and ((Get-MfSha256Text $bAud) -ceq $pinAud) -and ((Get-MfSha256Text $bScan) -ceq $pinScan) -and $shaFn.Success -and (([regex]::Matches($ck, 'function Get-MfSha256Text')).Count -eq 1) -and ((Get-MfSha256Text $shaFn.Value) -ceq $pinSha) -and ($leak -eq 0) -and (([regex]::Matches($bAud, 'Path = ')).Count -eq 1) -and (([regex]::Matches($bAud, 'MaxCount = 1;')).Count -eq 1) -and ($bAud -cmatch "Decision = 'D-267'")
+    Add-MfPubCase 'PUB-101' 'P11: the audited-entry block (one entry, MaxCount 1, D-267), the scan block (patterns, loop, result line) and the hash helper equal their pinned SHA-256 values and no P11 identifier occurs outside the blocks' 0 $(if ($okPin) { 0 } else { Write-Host "    audited block $(if ($bAud) { Get-MfSha256Text $bAud } else { 'missing' }); scan block $(if ($bScan) { Get-MfSha256Text $bScan } else { 'missing' }); hash helper $(if ($shaFn.Success) { Get-MfSha256Text $shaFn.Value } else { 'missing' }); identifiers outside the blocks: $leak"; 1 })
 }
 finally {
     $full = (Resolve-Path -LiteralPath $work).Path

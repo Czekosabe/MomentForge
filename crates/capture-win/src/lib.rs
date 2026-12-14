@@ -24,6 +24,7 @@ pub mod identity;
 pub mod monitor_list;
 pub mod monitor_sys;
 pub mod probe;
+pub mod reasons;
 pub mod source_monitor;
 pub mod source_window;
 pub mod trace_report;

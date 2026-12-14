@@ -11,6 +11,7 @@ use library::service::{Cmd, LibraryService, QueryRequest, QueryResponse, QuerySe
 use library::thumbs::{ThumbCache, ThumbConfig, ThumbService, ThumbWant, thumb_key};
 use library::views::ViewSpec;
 use library::{ClipState, FolderInfo, Library, ScanOptions};
+use localization::{Msg, t};
 use media_core::model::MetaState;
 use mf_harness::json::Json;
 use playback_poc::sysinfo;
@@ -98,19 +99,19 @@ pub fn size_text(b: i64) -> String {
 
 /// At most `n` characters (never splits a character), with an ellipsis.
 #[must_use]
-/// Polish name of a sort key (the library crate keeps neutral English labels).
-pub fn sort_pl(k: SortKey) -> &'static str {
-    match k {
-        SortKey::Date => "Data (nagrania, a bez niej pliku)",
-        SortKey::Modified => "Data modyfikacji pliku",
-        SortKey::Name => "Nazwa",
-        SortKey::Game => "Gra",
-        SortKey::Size => "Rozmiar",
-        SortKey::Duration => "Długość",
-        SortKey::Resolution => "Rozdzielczość",
-        SortKey::Fps => "Klatki na sekundę",
-        SortKey::Codec => "Kodek",
-    }
+/// The shown name of a sort key in the interface language (LOC-1; the library crate keeps neutral English labels).
+pub fn sort_name(k: SortKey) -> String {
+    localization::t(match k {
+        SortKey::Date => "nav.sort.date",
+        SortKey::Modified => "nav.sort.modified",
+        SortKey::Name => "nav.sort.name",
+        SortKey::Game => "nav.sort.game",
+        SortKey::Size => "nav.sort.size",
+        SortKey::Duration => "nav.sort.duration",
+        SortKey::Resolution => "nav.sort.resolution",
+        SortKey::Fps => "nav.sort.fps",
+        SortKey::Codec => "nav.sort.codec",
+    })
 }
 
 pub fn clip_chars(s: &str, n: usize) -> String {
@@ -464,6 +465,10 @@ pub struct App {
     recorder: crate::recorder_ui::Recorder,
     /// Task 035 (ADR 0067): the global hotkeys (settings panel + dispatcher); nothing is registered unless the settings switch hotkeys on.
     hotkeys: crate::hotkey_ui::HotkeyPanel,
+    /// Task 037 (LOC-1, ADR 0069): the interface language (setting, automatic choice, window).
+    language: crate::language_ui::Language,
+    /// The language the window title was last set in (the title follows a switch without a restart).
+    title_lang: Option<localization::Lang>,
     /// State of the seek-series benchmark.
     seek_series: SeekSeries,
     /// Time of the last fast preview seek sent while the seek bar is dragged (Task 020: at most one every 120 ms).
@@ -545,6 +550,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         args: Args,
         at_start: MemPoint,
+        language: crate::language_ui::Language,
     ) -> Result<Self, BoxErr> {
         setup_fonts(&cc.egui_ctx);
         crate::theme::apply(&cc.egui_ctx);
@@ -655,6 +661,8 @@ impl App {
             about: crate::about::About::default(),
             recorder: crate::recorder_ui::Recorder::new(args.recorder.clone()),
             hotkeys: crate::hotkey_ui::HotkeyPanel::new(&args.dirs.settings),
+            language,
+            title_lang: None,
             seek_series: SeekSeries::default(),
             seek_preview_at: None,
             ui_master: (1.0, false),
@@ -1442,17 +1450,29 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        // a stable accessibility id, independent of the shown text and of the interface language
+        let id = |ui: &egui::Ui, r: &egui::Response, id: &str| {
+            ui.ctx()
+                .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.label("Szukaj:");
-            changed |= ui
+            let label = ui.label(t("nav.search"));
+            // the field is named by its (translated) label for assistive technology
+            let r = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("nazwa pliku…")
+                        .hint_text(t("nav.search.hint"))
                         .desired_width(200.0),
                 )
-                .changed();
+                .labelled_by(label.id);
+            id(ui, &r, "mf.nav.search");
+            changed |= r.changed();
             egui::ComboBox::from_id_salt("sort")
-                .selected_text(format!("Sortuj: {}", sort_pl(self.sort)))
+                .selected_text(
+                    Msg::new("nav.sort")
+                        .text("key", sort_name(self.sort))
+                        .render(),
+                )
                 .show_ui(ui, |ui| {
                     for k in [
                         SortKey::Date,
@@ -1465,28 +1485,30 @@ impl App {
                         SortKey::Fps,
                         SortKey::Codec,
                     ] {
-                        changed |= ui.selectable_value(&mut self.sort, k, sort_pl(k)).changed();
+                        changed |= ui
+                            .selectable_value(&mut self.sort, k, sort_name(k))
+                            .changed();
                     }
                 });
-            changed |= ui.checkbox(&mut self.desc, "malejąco").changed();
-            ui.label("Grupuj:");
-            for (g, t, tip) in [
-                (None, "brak", "Bez grup"),
-                (Some(GroupBy::Game), "gra", "Nagłówki grup według gry"),
+            changed |= ui.checkbox(&mut self.desc, t("nav.descending")).changed();
+            ui.label(t("nav.group"));
+            for (g, text, tip) in [
+                (None, "nav.group.none", "nav.group.none-hint"),
+                (Some(GroupBy::Game), "nav.group.game", "nav.group.game-hint"),
                 (
                     Some(GroupBy::Month),
-                    "miesiąc",
-                    "Nagłówki grup według miesiąca (czas lokalny) daty z listy",
+                    "nav.group.month",
+                    "nav.group.month-hint",
                 ),
                 (
                     Some(GroupBy::Folder),
-                    "folder",
-                    "Nagłówki grup według głównego folderu klipu (klip jest w jednej grupie)",
+                    "nav.group.folder",
+                    "nav.group.folder-hint",
                 ),
             ] {
                 if ui
-                    .selectable_label(self.org.group_by == g, t)
-                    .on_hover_text(tip)
+                    .selectable_label(self.org.group_by == g, t(text))
+                    .on_hover_text(t(tip))
                     .clicked()
                 {
                     self.org.group_by = g;
@@ -1494,85 +1516,99 @@ impl App {
                 }
             }
             changed |= ui
-                .checkbox(&mut self.org.search_notes, "szukaj w notatkach")
-                .on_hover_text("Domyślnie wyszukiwanie dotyczy tylko nazw plików; zaznacz, aby przeszukiwać też notatki")
+                .checkbox(&mut self.org.search_notes, t("nav.search-notes"))
+                .on_hover_text(t("nav.search-notes.hint"))
                 .changed();
             ui.separator();
-            ui.selectable_value(&mut self.list_mode, false, "Siatka");
-            ui.selectable_value(&mut self.list_mode, true, "Lista");
+            ui.selectable_value(&mut self.list_mode, false, t("nav.view.grid"));
+            ui.selectable_value(&mut self.list_mode, true, t("nav.view.list"));
             ui.separator();
             let active = self.filters_active();
             let label = if active > 0 {
-                format!("Filtry ({active})")
+                Msg::new("nav.filters.active")
+                    .num("n", i64::try_from(active).unwrap_or(i64::MAX))
+                    .render()
             } else {
-                "Filtry".to_string()
+                t("nav.filters")
             };
-            if ui
+            let r = ui
                 .selectable_label(self.filters_open || active > 0, label)
-                .on_hover_text("Gra, minimalny rozmiar, data, tylko dostępne, tylko ulubione")
-                .clicked()
-            {
+                .on_hover_text(t("nav.filters.hint"));
+            id(ui, &r, "mf.nav.filters");
+            if r.clicked() {
                 self.filters_open = !self.filters_open;
             }
             ui.separator();
-            if ui
-                .button("Odśwież")
-                .on_hover_text(
-                    "Ponownie przeskanuj wszystkie foldery (tylko zmiany są analizowane)",
-                )
-                .clicked()
-            {
+            let r = ui
+                .button(t("nav.refresh"))
+                .on_hover_text(t("nav.refresh.hint"));
+            id(ui, &r, "mf.nav.refresh");
+            if r.clicked() {
                 self.lib.send(Cmd::ScanAll);
             }
             if let Some(w) = &self.watcher {
                 let st = w.status();
                 let mut on = st.enabled;
-                let hover = format!(
-                    "Obserwuje dodane foldery i aktualizuje bibliotekę po zakończeniu zapisu nowych nagrań (bez ręcznego skanowania).
-Obserwowane: {}, oczekujące pliki: {}, zindeksowane: {}, oznaczone jako brakujące: {}, skany uzgadniające: {}{}",
-                    st.os_watches,
-                    st.pending,
-                    st.indexed,
-                    st.marked_missing,
-                    st.reconciles,
-                    if st.left_damaged > 0 {
-                        format!(", pozostawione jako uszkodzone/niedokończone: {}", st.left_damaged)
-                    } else {
-                        String::new()
-                    }
-                );
-                if ui.checkbox(&mut on, "Obserwuj foldery").on_hover_text(hover).changed() {
+                let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+                let hover = Msg::new(if st.left_damaged > 0 {
+                    "nav.watch.hint-damaged"
+                } else {
+                    "nav.watch.hint"
+                })
+                .num(
+                    "watches",
+                    n(u64::try_from(st.os_watches).unwrap_or(u64::MAX)),
+                )
+                .num("pending", n(u64::try_from(st.pending).unwrap_or(u64::MAX)))
+                .num("indexed", n(st.indexed))
+                .num("missing", n(st.marked_missing))
+                .num("reconciles", n(st.reconciles))
+                .num("damaged", n(st.left_damaged))
+                .render();
+                let r = ui.checkbox(&mut on, t("nav.watch")).on_hover_text(hover);
+                id(ui, &r, "mf.nav.watch");
+                if r.changed() {
                     w.set_enabled(on);
                 }
                 if !st.note.is_empty() {
+                    // the watcher's own note: inventoried for LOC-2
                     ui.small(st.note);
                 } else if st.pending > 0 {
-                    ui.small(format!("oczekuje na zakończenie zapisu: {}", st.pending));
+                    ui.small(
+                        Msg::new("nav.watch.pending")
+                            .num("n", n(u64::try_from(st.pending).unwrap_or(u64::MAX)))
+                            .render(),
+                    );
                 }
             }
             ui.separator();
             let rec = ui
-                .button("Nagrywanie okna")
-                .on_hover_text("Wybór okna lub monitora i ręczne nagrywanie obrazu (bez dźwięku)");
+                .button(t("nav.recorder"))
+                .on_hover_text(t("nav.recorder.hint"));
             // a stable accessibility id, independent of the shown text (Task 036)
-            ui.ctx()
-                .accesskit_node_builder(rec.id, |n| n.set_author_id("mf.rec.open".to_string()));
+            id(ui, &rec, "mf.rec.open");
             if rec.clicked() {
                 self.recorder.toggle();
             }
-            if ui
-                .button("Skróty klawiszowe")
-                .on_hover_text("Globalne skróty klawiszowe: przypisania, włączanie i wyłączanie")
-                .clicked()
-            {
+            let r = ui
+                .button(t("nav.hotkeys"))
+                .on_hover_text(t("nav.hotkeys.hint"));
+            id(ui, &r, "mf.nav.hotkeys");
+            if r.clicked() {
                 self.hotkeys.toggle();
             }
-            if ui
-                .button("O programie")
-                .on_hover_text("Logo, wersja (build), repozytorium, licencje komponentów (F1)")
-                .clicked()
-            {
+            let r = ui.button(t("nav.about")).on_hover_text(t("nav.about.hint"));
+            id(ui, &r, "mf.nav.about");
+            if r.clicked() {
                 self.about.toggle();
+            }
+            // the language setting: its label names both languages, so it can be found whatever the current language is
+            let r = ui
+                .button(t("nav.language"))
+                .on_hover_text(t("nav.language.hint"));
+            id(ui, &r, "mf.nav.language");
+            if r.clicked() {
+                self.language.toggle();
             }
         });
         if self.filters_open {
@@ -4171,6 +4207,11 @@ impl eframe::App for App {
     /// Runs before every frame and also while the window is hidden or minimised (eframe calls it after `request_repaint`, which the hotkey
     /// registrar thread sends with every trigger): global hotkeys work while MomentForge is in the background (Task 035, ADR 0067 §6).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // the language every text of this frame is rendered in (a switch applies at the next frame; nothing else is touched)
+        localization::set_current(self.language.lang());
+        for (kind, fields) in self.language.take_log() {
+            self.recorder.log_event(&kind, &fields);
+        }
         for action in self.hotkeys.poll(ctx) {
             match action {
                 crate::hotkeys::HotkeyAction::ToggleRecording => {
@@ -4203,6 +4244,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t_start = Instant::now();
         let ctx = ui.ctx().clone();
+        localization::set_current(self.language.lang());
+        if self.title_lang != Some(self.language.lang()) {
+            self.title_lang = Some(self.language.lang());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(localization::t("app.title")));
+        }
         // while a hotkey combination is edited, its keys are read (and consumed) here, before any other shortcut of the window sees them
         self.hotkeys.capture_keys(&ctx);
         if self.rec.on
@@ -4315,6 +4361,10 @@ impl eframe::App for App {
         self.about.show(ui.ctx());
         self.recorder.show(ui.ctx());
         self.hotkeys.show(ui.ctx());
+        self.language.show(ui.ctx());
+        for (kind, fields) in self.language.take_log() {
+            self.recorder.log_event(&kind, &fields);
+        }
         let left_r = egui::Panel::left("folders")
             .default_size(230.0)
             .show(ui, |ui| self.folder_panel(ui))

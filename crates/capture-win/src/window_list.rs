@@ -147,15 +147,13 @@ pub struct WindowEntry {
 }
 
 impl WindowEntry {
-    /// A short text that tells two windows with the same title apart (application ordinal, size, position, handle).
+    /// A language-independent text that tells two windows with the same title apart (size, position, handle); the application adds the
+    /// ordinal among the windows of the same application ([`WindowEntry::nth_of_app`]) in the interface language (LOC-1).
     pub fn distinguisher(&self) -> String {
         let size = self.rect.map_or("?".to_string(), |(l, t, r, b)| {
             format!("{}×{} @ {},{}", r - l, b - t, l, t)
         });
-        format!(
-            "okno {} z {} · {} · ID {:X}",
-            self.nth_of_app.0, self.nth_of_app.1, size, self.identity.binding.hwnd
-        )
+        format!("{} · ID {:X}", size, self.identity.binding.hwnd)
     }
 }
 
@@ -188,13 +186,13 @@ fn entry(sys: &dyn WindowSys, hwnd: u64, pid: u32, created: u64) -> Option<Windo
     let path = sys.image_path(pid);
     let image = path.as_deref().map_or_else(String::new, image_token);
     let availability = if path.is_none() {
-        Availability::Unsupported("nie można ustalić tożsamości procesu".into())
+        Availability::Unsupported(crate::reasons::PROCESS_IDENTITY_UNKNOWN.into())
     } else if f.protected == Some(true) {
-        Availability::Unsupported("okno chronione przed przechwytywaniem".into())
+        Availability::Unsupported(crate::reasons::CAPTURE_PROTECTED.into())
     } else if f.minimised {
-        Availability::Hidden("okno zminimalizowane".into())
+        Availability::Hidden(crate::reasons::MINIMISED.into())
     } else if f.cloaked {
-        Availability::Hidden("okno ukryte przez system".into())
+        Availability::Hidden(crate::reasons::CLOAKED.into())
     } else {
         Availability::Available
     };

@@ -155,7 +155,7 @@ fn candidate(
                         class: "(not describable)".into(),
                         token: format!("{}unknown", capture_win::identity::USER_TOKEN_PREFIX),
                     }),
-                    label: "okno wybrane przez użytkownika".into(),
+                    label: "user-selected window".into(),
                     availability: Availability::Gone(why.to_string()),
                 }),
             }

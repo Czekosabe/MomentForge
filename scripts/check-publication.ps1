@@ -295,16 +295,55 @@ else {
 # forbidden content and private data
 $forbidden = @($files | Where-Object { Test-MfForbiddenPath $_ })
 Add-MfPub 'P10 forbidden content (perf-results, tools, binaries, recordings, databases, CI config) absent' ($forbidden.Count -eq 0) $(if ($forbidden.Count) { ($forbidden | Select-Object -First 6) -join ', ' } else { 'none' })
+# P11-AUDITED-BEGIN (D-267, L-276)
+# The ONLY audited exception to P11, per MATCH (never per file, directory, category or line): ONE synthetic test datum - a made-up user-profile path that the hotkeys UI
+# script uses as the payload of a negative self-test mutation (it checks that the privacy criterion rejects such a path). It is excused ONLY when ALL of these hold:
+# the file path is exactly Path; the pattern is exactly pattern number PatternIndex; the SHA-256 of the matched text equals MatchSha256; the SHA-256 of the WHOLE line that
+# holds the match (CR removed) equals LineSha256 - so any other change of that line, including another private datum added to it, voids the exception for the line and
+# every match is reported; at most MaxCount matches per entry (a repeated copy is reported); and the decision named in Decision is defined in docs/DECISIONS.md as an approved row (ZATWIERDZONA) that names Path.
+# The values are stored as hashes so that this file does not itself contain the scanned datum. Any other match - in this file, in another file, elsewhere in the same
+# file, or another pattern in the same line - is reported as before. scripts/test-publication.ps1 pins this block and the scan block below by hash and checks that none of their identifiers occurs outside them (P11 cases).
+$p11Audited = @(
+    [pscustomobject]@{ Path = 'scripts/measure-ui-hotkeys.ps1'; PatternIndex = 0; MatchSha256 = '2DFCA83297E18F8DE98A59FDD2A3BB975D405AC75360F4266AFCD88895E8A77F'; LineSha256 = '299D48C3CAD6FA2E8769646449751E0F7F7124F18B6951492B67A3A4A8C6271C'; MaxCount = 1; Decision = 'D-267' }
+)
+# P11-AUDITED-END
+# P11-SCAN-BEGIN
 $privateHits = New-Object System.Collections.Generic.List[string]
 $patterns = @('(?i)C:\\Users\\[^\\\s]+', '(?i)\bkacpe\b', '(?i)[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com)(gmail|outlook|hotmail|yahoo|wp|o2|interia)\.[a-z]+', '\bghp_[A-Za-z0-9]{20,}', '\bgithub_pat_[A-Za-z0-9_]{20,}', '-----BEGIN [A-Z ]*PRIVATE KEY-----', '(?i)\b(api[_-]?key|secret|password)\s*[:=]\s*["''][^"'']{8,}')
+$p11Decisions = if (Test-Path -LiteralPath (Join-Path $Root 'docs/DECISIONS.md')) { [IO.File]::ReadAllText((Join-Path $Root 'docs/DECISIONS.md')) } else { '' }
+function Test-MfP11Excused([string]$Rel, [string]$Body, [int]$PatternIndex, [System.Text.RegularExpressions.Match]$Match, [hashtable]$Counter) {
+    foreach ($a in $p11Audited) {
+        if ($Rel -cne $a.Path -or $PatternIndex -ne $a.PatternIndex) { continue }
+        $decRow = [regex]::Match($p11Decisions, '(?m)^\|\s*' + [regex]::Escape($a.Decision) + '\s*\|[^\r\n]*')
+        if (-not $decRow.Success -or -not $decRow.Value.Contains('ZATWIERDZONA') -or -not $decRow.Value.Contains($a.Path)) { continue }
+        if ((Get-MfSha256Text $Match.Value) -cne $a.MatchSha256) { continue }
+        $ls = if ($Match.Index -eq 0) { 0 } else { $Body.LastIndexOf("`n", $Match.Index - 1) + 1 }
+        $le = $Body.IndexOf("`n", $Match.Index); if ($le -lt 0) { $le = $Body.Length }
+        if ((Get-MfSha256Text $Body.Substring($ls, $le - $ls).TrimEnd("`r")) -cne $a.LineSha256) { continue }
+        $key = "$($a.Path)|$($a.MatchSha256)"
+        if ($Counter.ContainsKey($key) -and $Counter[$key] -ge $a.MaxCount) { continue }
+        $Counter[$key] = 1 + $(if ($Counter.ContainsKey($key)) { $Counter[$key] } else { 0 })
+        return $true
+    }
+    return $false
+}
+$p11Excused = 0
 foreach ($f in $files) {
     $full = Join-Path $Root $f
     if (-not (Test-Path -LiteralPath $full)) { continue }
     if ((Get-Item -LiteralPath $full).Length -gt 4MB) { $privateHits.Add("$f (larger than 4 MiB: not scanned, FAIL)"); continue }
     $text = [IO.File]::ReadAllText($full)
-    foreach ($pt in $patterns) { if ($text -match $pt) { $privateHits.Add("$f ~ $($pt.Substring(0, [Math]::Min(24, $pt.Length)))") ; break } }
+    $perFile = @{}
+    $hit = $false
+    for ($pi = 0; $pi -lt $patterns.Count -and -not $hit; $pi++) {
+        foreach ($m in [regex]::Matches($text, $patterns[$pi], [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            if (Test-MfP11Excused $f $text $pi $m $perFile) { $p11Excused++; continue }
+            $privateHits.Add("$f ~ $($patterns[$pi].Substring(0, [Math]::Min(24, $patterns[$pi].Length)))"); $hit = $true; break
+        }
+    }
 }
-Add-MfPub 'P11 no private data (profile paths, user name, e-mail, tokens, keys) in the scope' ($privateHits.Count -eq 0) $(if ($privateHits.Count) { ($privateHits | Select-Object -First 6) -join '; ' } else { "$($files.Count) files scanned" })
+Add-MfPub 'P11 no private data (profile paths, user name, e-mail, tokens, keys) in the scope' ($privateHits.Count -eq 0) $(if ($privateHits.Count) { ($privateHits | Select-Object -First 6) -join '; ' } else { "$($files.Count) files scanned; audited synthetic datum excused (D-267): $p11Excused" })
+# P11-SCAN-END
 
 # gates run now (local), unless skipped by the negative tests
 if (-not $SkipGateRuns) {

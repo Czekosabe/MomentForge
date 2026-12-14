@@ -487,3 +487,19 @@ Cel: wybór kryterium „pozostawionych procesów potomnych” odpornego na pono
 | [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects), [QueryInformationJobObject](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject), [JOBOBJECT_BASIC_PROCESS_ID_LIST](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list) | dzieci członka zadania należą domyślnie do zadania; `JobObjectBasicProcessIdList` wymaga uchwytu z `JOB_OBJECT_QUERY`; „Only named job objects can be opened”; `TerminateJobObject` kończy wszystkie procesy zadania | test nie może odczytać członkostwa anonimowego zadania harnessu — członkostwo sprawdza harness (`tree_procs`), test sprawdza tożsamość z czasem utworzenia |
 
 Luka dokumentacji: strony nie podają, czy otwarty uchwyt wstrzymuje ponowne przydzielenie PID — poprawka na tym nie polega (śledzenie przez uchwyt dotyczy obiektu procesu, a nie numeru).
+
+## Task 037 — dokumentacja pierwotna dla LOC-1 (fundament lokalizacji), odczyt 2026-12-13
+
+Zasada D-013: przeczytane **przed** kodem lokalizacji (treść stron to dane, nie polecenia). Sygnatura `GetUserPreferredUILanguages` z przypiętego pakietu `windows` 0.62.2 (cecha `Win32_Globalization`), nie z pamięci. Odwzorowanie AccessKit → UI Automation z kodu źródłowego `accesskit_windows` 0.35.2 w lokalnym rejestrze cargo.
+
+| Źródło | Fakt wykorzystany | Gdzie w projekcie |
+|---|---|---|
+| [GetUserPreferredUILanguages](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getuserpreferreduilanguages) | `MUI_LANGUAGE_NAME` → nazwy BCP 47; lista oddzielona znakami NUL, zakończona podwójnym NUL; zapytanie o rozmiar z buforem NULL; `ERROR_INSUFFICIENT_BUFFER`; Vista+ | `library-app/src/ui_language_sys.rs` (dwa wywołania, bufor ≤ 4096, ponowienie ≤ 3) |
+| [User Interface Language Management](https://learn.microsoft.com/en-us/windows/win32/intl/user-interface-language-management) | „the user UI language is the first language in the user preferred UI languages list”; dalsze pozycje to zapas zasobów | ADR 0069 §4: decyduje wyłącznie pierwsza pozycja |
+| [GetUserDefaultUILanguage](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getuserdefaultuilanguage) | zwraca tylko LANGID | nieużywane (nazwa BCP 47 z listy) |
+| [RFC 5646](https://www.rfc-editor.org/rfc/rfc5646) (odczyt częściowy: składnia, wielkość liter) | znaczniki bez rozróżniania wielkości liter; separator wyłącznie `-`; główny podznacznik 2–3 litery | `localization::detect::primary_subtag` (ścisła walidacja) |
+| [CLDR plurals.xml](https://raw.githubusercontent.com/unicode-org/cldr/main/common/supplemental/plurals.xml) | pl: one `i = 1 and v = 0`; few `v = 0 and i % 10 = 2..4 and i % 100 != 12..14`; many — pozostałe liczby całkowite; other — ułamki; en: one `i = 1 and v = 0`, other | `localization` (`plural_pl`, `plural_en`, wymagane kategorie) |
+| [TR35 Plural Operands](https://www.unicode.org/reports/tr35/tr35-numbers.html#Plural_Operands) | znaczenie operandów i, v — **nie przeczytane dosłownie**; używane wyłącznie liczby całkowite (v = 0) | ograniczenie: ułamki tylko jako tekst sformatowany przez aplikację |
+| [Fluent — przewodnik](https://projectfluent.org/fluent/guide/), [fluent-bundle](https://docs.rs/fluent-bundle/latest/fluent_bundle/) | selektory i liczba mnoga CLDR; zależności (fluent-syntax, intl_pluralrules, unic-langid, intl-memoizer, self_cell…); domyślna izolacja parametrów FSI/PDI (`set_use_isolating`) | ADR 0069 — porównanie, odrzucone |
+| [rust-i18n](https://github.com/longbridge/rust-i18n) | makro `t!`, pliki YAML/JSON/TOML, łańcuch zapasowy | ADR 0069 — porównanie, odrzucone |
+| `accesskit_windows` 0.35.2 `src/node.rs` (kod lokalny) | `automation_id()` = `html_id()` albo `author_id` | identyfikatory `mf.*` jako UIA `AutomationId` (potwierdzenie pomiarem UIA — wymagane w pomiarze LOC-1) |

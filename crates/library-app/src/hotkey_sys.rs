@@ -127,17 +127,15 @@ pub enum ServiceError {
 }
 
 impl ServiceError {
-    pub fn text(&self) -> String {
+    /// The error as a message of the interface language (LOC-1); the details are diagnostic and shown as they are.
+    pub fn msg(&self) -> localization::Msg {
+        use localization::Msg;
         match self {
-            ServiceError::Spawn(e) => format!("nie można uruchomić wątku rejestratora ({e})"),
-            ServiceError::NotReady => {
-                "wątek rejestratora zakończył się przed przygotowaniem kolejki komunikatów".into()
-            }
-            ServiceError::Busy => "rejestrator nie nadąża z poleceniami".into(),
-            ServiceError::Gone => "wątek rejestratora zakończył pracę".into(),
-            ServiceError::Wake(c) => {
-                format!("nie można przekazać polecenia do wątku rejestratora (kod {c})")
-            }
+            ServiceError::Spawn(e) => Msg::new("hk.service.spawn").text("detail", e.clone()),
+            ServiceError::NotReady => Msg::new("hk.service.not-ready"),
+            ServiceError::Busy => Msg::new("hk.service.busy"),
+            ServiceError::Gone => Msg::new("hk.service.gone"),
+            ServiceError::Wake(c) => Msg::new("hk.service.wake").text("code", c.to_string()),
         }
     }
 }

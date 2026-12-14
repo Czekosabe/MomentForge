@@ -39,7 +39,10 @@ use capture_win::monitor_list::{
 use capture_win::source_monitor;
 use capture_win::window_list::{self, ListOptions, ListScope, WindowEntry};
 use eframe::egui;
+use localization::{Msg, t};
 use recording_core::source::{Availability, MonitorIdentity, WindowIdentity};
+
+use crate::ui_text;
 
 /// What the recorder records: one window or one monitor (games: Phase 06-J).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,16 +68,23 @@ enum RecTarget {
 }
 
 impl RecTarget {
-    fn label(&self) -> String {
+    fn label(&self) -> Msg {
         match self {
-            RecTarget::Window(w) => format!("{} — {}", w.title, w.app),
-            RecTarget::Monitor(m) => format!("monitor {}", m.name),
+            RecTarget::Window(w) => Msg::new("rec.target.window")
+                .text("title", w.title.clone())
+                .text("app", w.app.clone()),
+            RecTarget::Monitor(m) => {
+                Msg::new("rec.target.monitor").sub("name", ui_text::monitor_name(m))
+            }
         }
     }
-    fn distinguisher(&self) -> String {
+    fn distinguisher(&self) -> Msg {
         match self {
-            RecTarget::Window(w) => format!("Nagrywane okno: {}", w.distinguisher()),
-            RecTarget::Monitor(m) => format!("Nagrywany monitor: {}", m.distinguisher()),
+            RecTarget::Window(w) => {
+                Msg::new("rec.target.window-detail").sub("detail", ui_text::window_distinguisher(w))
+            }
+            RecTarget::Monitor(m) => Msg::new("rec.target.monitor-detail")
+                .sub("detail", ui_text::monitor_distinguisher(m)),
         }
     }
 }
@@ -127,8 +137,8 @@ pub enum CommandOutcome {
     /// The worker was started (the state is "Uruchamianie…" until the first picture).
     Started,
     StopRequested,
-    /// Not started: the reason in Polish (also shown as the state).
-    Refused(String),
+    /// Not started: the reason (a message, rendered in the interface language when shown; also shown as the state).
+    Refused(Msg),
     /// Nothing done: why.
     Ignored(&'static str),
 }
@@ -177,13 +187,13 @@ pub enum RecState {
         rejected_return: bool,
     },
     Stopping,
-    /// Not started: the reason in Polish and the worker's detail.
+    /// Not started: the reason (a message) and the worker's detail (diagnostic text, shown as it is).
     Refused {
-        why: String,
+        why: Msg,
         detail: String,
     },
     Ended {
-        summary: String,
+        summary: Msg,
         ok: bool,
     },
 }
@@ -235,7 +245,7 @@ pub struct Recorder {
     /// The list being built on its own thread (never on the UI thread: up to 256 windows with icon requests of up to 50 ms each; review A2).
     listing: Option<Receiver<Vec<WindowEntry>>>,
     selected: Option<WindowIdentity>,
-    notice: Option<String>,
+    notice: Option<Msg>,
     state: RecState,
     session: Option<Session>,
     worker_lines: Vec<String>,
@@ -338,10 +348,7 @@ impl Recorder {
             && !self.monitors.iter().any(|e| e.identity == *sel)
         {
             self.monitor_selected = None;
-            self.notice = Some(
-                "Wybrany monitor zniknął lub zmieniła się konfiguracja ekranów — wybierz monitor ponownie."
-                    .into(),
-            );
+            self.notice = Some(Msg::new("rec.notice.monitor-dropped"));
             self.event("selection-dropped", "\"why\":\"monitor-not-listed\"");
         }
         let available = self
@@ -443,7 +450,7 @@ impl Recorder {
                     if origin == CommandOrigin::Hotkey {
                         // the reason must be visible: the window opens (nothing else is chosen, nothing starts)
                         self.set_state(RecState::Refused {
-                            why: format!("Skrót klawiszowy: {why}"),
+                            why: Msg::new("rec.refused.hotkey").sub("why", why.clone()),
                             detail: String::new(),
                         });
                         if !self.open {
@@ -462,7 +469,7 @@ impl Recorder {
                         }
                         CommandOutcome::Refused(why)
                     }
-                    _ => CommandOutcome::Refused("Nagrywanie nie zostało rozpoczęte.".into()),
+                    _ => CommandOutcome::Refused(Msg::new("rec.refused.not-started")),
                 }
             }
         }
@@ -551,10 +558,7 @@ impl Recorder {
             && !self.entries.iter().any(|e| e.identity == *sel)
         {
             self.selected = None;
-            self.notice = Some(
-                "Wybrane okno zniknęło z listy lub zmieniło tożsamość — wybierz okno ponownie."
-                    .into(),
-            );
+            self.notice = Some(Msg::new("rec.notice.window-dropped"));
             self.event("selection-dropped", "\"why\":\"not-listed\"");
         }
         let available = self
@@ -585,42 +589,43 @@ impl Recorder {
     }
 
     /// Why "Rozpocznij nagrywanie" is not possible now (`None` = it is).
-    fn start_blocker(&self) -> Option<String> {
+    fn start_blocker(&self) -> Option<Msg> {
         if self.session.is_some() {
-            return Some("Trwa nagrywanie — najpierw je zatrzymaj.".into());
+            return Some(Msg::new("rec.blocker.recording"));
         }
         if self.mode == SourceMode::Monitor {
             let Some(e) = self.selected_monitor() else {
-                return Some("Najpierw wybierz monitor z listy.".into());
+                return Some(Msg::new("rec.blocker.choose-monitor"));
             };
             match &e.availability {
                 Availability::Available => {}
                 Availability::Hidden(w) | Availability::Unsupported(w) | Availability::Gone(w) => {
-                    return Some(format!("Tego monitora nie można teraz nagrać: {w}."));
+                    return Some(
+                        Msg::new("rec.blocker.monitor-unavailable").sub("why", ui_text::reason(w)),
+                    );
                 }
             }
             if !source_monitor::live_monitor_capture_released() {
-                return Some(
-                    "Nagrywanie monitora jest zablokowane do czasu weryfikacji na rzeczywistym sprzęcie (Task 036)."
-                        .into(),
-                );
+                return Some(Msg::new("rec.blocker.monitor-blocked"));
             }
         } else {
             let Some(e) = self.selected_entry() else {
-                return Some("Najpierw wybierz okno z listy.".into());
+                return Some(Msg::new("rec.blocker.choose-window"));
             };
             match &e.availability {
                 Availability::Available => {}
                 Availability::Hidden(w) | Availability::Unsupported(w) | Availability::Gone(w) => {
-                    return Some(format!("Tego okna nie można teraz nagrać: {w}."));
+                    return Some(
+                        Msg::new("rec.blocker.window-unavailable").sub("why", ui_text::reason(w)),
+                    );
                 }
             }
         }
         if self.cfg.ffmpeg.as_ref().is_none_or(|p| !p.is_file()) {
-            return Some("Brak FFmpeg dla nagrywania (--rec-ffmpeg).".into());
+            return Some(Msg::new("rec.blocker.no-ffmpeg"));
         }
         if self.worker_path().is_none_or(|p| !p.is_file()) {
-            return Some("Brak programu nagrywającego (mf-rec-worker).".into());
+            return Some(Msg::new("rec.blocker.no-worker"));
         }
         None
     }
@@ -644,7 +649,7 @@ impl Recorder {
             .join(format!("rec-{stamp}-{}", self.run_no));
         if let Err(e) = std::fs::create_dir_all(&self.cfg.out_root) {
             self.set_state(RecState::Refused {
-                why: "Nie można utworzyć folderu nagrań.".into(),
+                why: Msg::new("rec.refused.out-folder"),
                 detail: e.to_string(),
             });
             return None;
@@ -665,7 +670,7 @@ impl Recorder {
         );
         if !source_monitor::live_monitor_capture_released() {
             self.set_state(RecState::Refused {
-                why: "Nagrywanie monitora jest zablokowane do czasu weryfikacji na rzeczywistym sprzęcie (Task 036).".into(),
+                why: Msg::new("rec.blocker.monitor-blocked"),
                 detail: source_monitor::BLOCKED_REASON.into(),
             });
             return;
@@ -675,7 +680,7 @@ impl Recorder {
             Err(stale) => {
                 self.monitor_selected = None;
                 self.set_state(RecState::Refused {
-                    why: "Wybór jest nieaktualny: monitor został odłączony lub zmieniła się konfiguracja ekranów. Odśwież listę i wybierz monitor ponownie.".into(),
+                    why: Msg::new("rec.refused.stale-monitor"),
                     detail: stale.to_string(),
                 });
                 self.event("stale-selection", "\"mode\":\"monitor\"");
@@ -743,15 +748,13 @@ impl Recorder {
             Some(e) if e.identity == sel && e.availability == Availability::Available => e,
             other => {
                 let why = match other {
-                    None => "okno zostało zamknięte lub nie należy już do wybranego procesu",
-                    Some(e) if e.identity != sel => "okno zmieniło tożsamość (klasa lub program)",
-                    Some(_) => "okno jest teraz ukryte, zminimalizowane lub chronione",
+                    None => "rec.stale.closed",
+                    Some(e) if e.identity != sel => "rec.stale.identity",
+                    Some(_) => "rec.stale.unavailable",
                 };
                 self.selected = None;
                 self.set_state(RecState::Refused {
-                    why: format!(
-                        "Wybór jest nieaktualny: {why}. Odśwież listę i wybierz okno ponownie."
-                    ),
+                    why: Msg::new("rec.refused.stale-window").sub("why", Msg::new(why)),
                     detail: String::new(),
                 });
                 self.event("stale-selection", "");
@@ -810,7 +813,7 @@ impl Recorder {
             Ok(j) => j,
             Err(code) => {
                 self.set_state(RecState::Refused {
-                    why: "Nie można przygotować procesu nagrywania.".into(),
+                    why: Msg::new("rec.refused.job"),
                     detail: format!("job object: error {code}"),
                 });
                 return;
@@ -825,7 +828,7 @@ impl Recorder {
             Ok(c) => c,
             Err(e) => {
                 self.set_state(RecState::Refused {
-                    why: "Nie można uruchomić procesu nagrywania.".into(),
+                    why: Msg::new("rec.refused.spawn"),
                     detail: e,
                 });
                 return;
@@ -946,14 +949,14 @@ impl Recorder {
             }
         } else if let Some(rest) = l.strip_prefix("REFUSED ") {
             let (stage, why) = rest.split_once(':').unwrap_or((rest, ""));
-            let stage_pl = match stage.trim() {
-                "select" => "wybór",
-                "authorize" => "autoryzacja",
-                "start" => "uruchomienie przechwytywania",
-                other => other,
+            let stage = match stage.trim() {
+                "select" => Msg::new("rec.stage.select"),
+                "authorize" => Msg::new("rec.stage.authorize"),
+                "start" => Msg::new("rec.stage.start"),
+                other => Msg::new("common.verbatim").text("text", other),
             };
             self.set_state(RecState::Refused {
-                why: format!("Nagrywanie nie zostało rozpoczęte (etap: {stage_pl})."),
+                why: Msg::new("rec.refused.worker").sub("stage", stage),
                 detail: why.trim().to_string(),
             });
         } else if let Some(json) = l.strip_prefix("SOURCE ") {
@@ -988,41 +991,28 @@ impl Recorder {
             .capturing_at
             .map_or(0.0, |t| t.elapsed().as_secs_f64())
             .min(s.started.elapsed().as_secs_f64());
+        let file = file.display().to_string();
+        let grace = i64::try_from(GRACE_MS / 1000).unwrap_or(i64::MAX);
         let (summary, ok) = match (s.end_reason.as_deref(), code) {
-            (Some("UserRequest"), Some(0)) => (
-                format!(
-                    "Nagrywanie zakończone (zatrzymane przez użytkownika). Plik: {}",
-                    file.display()
-                ),
-                true,
-            ),
+            (Some("UserRequest"), Some(0)) => (Msg::new("rec.ended.user").text("file", file), true),
             (Some("SourceGone"), _) => (
                 match s.target {
-                    RecTarget::Window(_) => format!(
-                        "Nagrywanie zakończone: okno zostało utracone (zamknięte, ukryte lub zastąpione innym oknem) i nie wróciło w ciągu {} s. Nic innego nie zostało nagrane. Plik: {}",
-                        GRACE_MS / 1000,
-                        file.display()
-                    ),
-                    RecTarget::Monitor(_) => format!(
-                        "Nagrywanie zakończone: monitor został odłączony lub zmieniła się konfiguracja ekranów i ten sam monitor nie wrócił w ciągu {} s. Nic innego nie zostało nagrane. Plik: {}",
-                        GRACE_MS / 1000,
-                        file.display()
-                    ),
-                },
+                    RecTarget::Window(_) => Msg::new("rec.ended.window-gone"),
+                    RecTarget::Monitor(_) => Msg::new("rec.ended.monitor-gone"),
+                }
+                .num("secs", grace)
+                .text("file", file),
                 false,
             ),
             (Some(r), _) => (
-                format!(
-                    "Nagrywanie zakończone z błędem ({r}). Plik: {}",
-                    file.display()
-                ),
+                Msg::new("rec.ended.error")
+                    .text("reason", r)
+                    .text("file", file),
                 false,
             ),
             (None, c) => (
-                format!(
-                    "Proces nagrywania zakończył się nieoczekiwanie (kod {}).",
-                    c.map_or("?".to_string(), |c| c.to_string())
-                ),
+                Msg::new("rec.ended.unexpected")
+                    .text("code", c.map_or("?".to_string(), |c| c.to_string())),
                 false,
             ),
         };
@@ -1053,7 +1043,8 @@ impl Recorder {
         let mut open = true;
         let mut action: Option<Action> = None;
         let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 640.0);
-        egui::Window::new("Nagrywanie")
+        // the id does not come from the (translated) title: a language switch keeps the window, its position and size
+        egui::Window::new(t("rec.title"))
             .id(egui::Id::unique("mf.rec.window"))
             .open(&mut open)
             .collapsible(false)
@@ -1096,34 +1087,28 @@ impl Recorder {
         }
     }
 
-    fn status_text(&self) -> String {
-        let target = self.session.as_ref().map(|s| s.target.label());
+    fn status_text(&self) -> Msg {
+        let target = || match self.session.as_ref() {
+            Some(s) => s.target.label(),
+            None => Msg::new("common.verbatim").text("text", "?"),
+        };
+        let grace = i64::try_from(GRACE_MS / 1000).unwrap_or(i64::MAX);
         match &self.state {
-            RecState::Idle => "Stan nagrywania: Gotowe".into(),
-            RecState::Starting => format!(
-                "Stan nagrywania: Uruchamianie… (oczekiwanie na pierwszy obraz: {})",
-                target.unwrap_or_default()
-            ),
-            RecState::Recording => format!(
-                "Stan nagrywania: Nagrywanie — {}",
-                target.unwrap_or_default()
-            ),
+            RecState::Idle => Msg::new("rec.status.idle"),
+            RecState::Starting => Msg::new("rec.status.starting").sub("target", target()),
+            RecState::Recording => Msg::new("rec.status.recording").sub("target", target()),
             RecState::SourceLost { rejected_return } => {
                 if *rejected_return {
-                    format!(
-                        "Stan nagrywania: Źródło utracone — okno wróciło jako INNE okno i nie jest nagrywane (koniec po {} s)",
-                        GRACE_MS / 1000
-                    )
+                    Msg::new("rec.status.lost-rejected").num("secs", grace)
                 } else {
-                    format!(
-                        "Stan nagrywania: Źródło utracone — oczekiwanie na powrót tego samego okna (do {} s); nic innego nie jest nagrywane",
-                        GRACE_MS / 1000
-                    )
+                    Msg::new("rec.status.lost").num("secs", grace)
                 }
             }
-            RecState::Stopping => "Stan nagrywania: Zatrzymywanie…".into(),
-            RecState::Refused { why, .. } => format!("Stan nagrywania: Odmowa — {why}"),
-            RecState::Ended { summary, .. } => format!("Stan nagrywania: Zakończono — {summary}"),
+            RecState::Stopping => Msg::new("rec.status.stopping"),
+            RecState::Refused { why, .. } => Msg::new("rec.status.refused").sub("why", why.clone()),
+            RecState::Ended { summary, .. } => {
+                Msg::new("rec.status.ended").sub("summary", summary.clone())
+            }
         }
     }
 
@@ -1132,21 +1117,27 @@ impl Recorder {
         if let Err(e) = &self.cfg.scope {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                format!("Błędny zakres listy okien: {e}"),
+                Msg::new("rec.scope-error")
+                    .text("error", e.clone())
+                    .render(),
             );
         }
         if matches!(self.cfg.scope, Ok(ListScope::OwnProcesses(_))) {
-            ui.small("Tryb testowy: lista obejmuje wyłącznie okna wskazanych własnych procesów testowych.");
+            ui.small(t("rec.test-mode"));
         }
         // the source mode (Task 036): switching starts nothing and is not possible while a recording runs
         ui.horizontal(|ui| {
-            ui.label("Źródło:");
+            ui.label(t("rec.source"));
             let idle = self.session.is_none();
-            for (m, text, id) in [
-                (SourceMode::Window, "Okno", "mf.rec.mode.window"),
-                (SourceMode::Monitor, "Monitor", "mf.rec.mode.monitor"),
+            for (m, key, id) in [
+                (SourceMode::Window, "rec.mode.window", "mf.rec.mode.window"),
+                (
+                    SourceMode::Monitor,
+                    "rec.mode.monitor",
+                    "mf.rec.mode.monitor",
+                ),
             ] {
-                let r = ui.add_enabled(idle, egui::Button::selectable(self.mode == m, text));
+                let r = ui.add_enabled(idle, egui::Button::selectable(self.mode == m, t(key)));
                 a11y_id(ui, &r, id);
                 if r.clicked() {
                     action = Some(Action::Mode(m));
@@ -1154,7 +1145,7 @@ impl Recorder {
             }
         });
         // what is being recorded: unmistakable while a session runs
-        let status = self.status_text();
+        let status = self.status_text().render();
         let color = match self.state {
             RecState::Recording => egui::Color32::from_rgb(230, 70, 70),
             RecState::SourceLost { .. } | RecState::Refused { .. } => {
@@ -1165,51 +1156,46 @@ impl Recorder {
         let r = ui.label(egui::RichText::new(status).color(color).strong());
         a11y_id(ui, &r, "mf.rec.status");
         if let Some(s) = &self.session {
-            ui.small(s.target.distinguisher());
+            ui.small(s.target.distinguisher().render());
         }
         if let RecState::Refused { detail, .. } = &self.state
             && !detail.is_empty()
         {
-            ui.small(format!("Szczegóły: {detail}"));
+            ui.small(
+                Msg::new("rec.detail")
+                    .text("detail", detail.clone())
+                    .render(),
+            );
         }
         if let Some(n) = &self.notice {
-            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), n);
+            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), n.render());
         }
         ui.separator();
         ui.horizontal(|ui| {
             let (refresh_text, refresh_hint) = match self.mode {
-                SourceMode::Window => (
-                    "Odśwież listę okien",
-                    "Ponownie wyszukuje okna. Nie rozpoczyna nagrywania.",
-                ),
-                SourceMode::Monitor => (
-                    "Odśwież listę monitorów",
-                    "Ponownie odczytuje konfigurację ekranów (bez odczytu obrazu). Nie rozpoczyna nagrywania.",
-                ),
+                SourceMode::Window => ("rec.refresh.windows", "rec.refresh.windows-hint"),
+                SourceMode::Monitor => ("rec.refresh.monitors", "rec.refresh.monitors-hint"),
             };
-            let r = ui.button(refresh_text).on_hover_text(refresh_hint);
+            let r = ui.button(t(refresh_text)).on_hover_text(t(refresh_hint));
             a11y_id(ui, &r, "mf.rec.refresh");
             if r.clicked() {
                 action = Some(Action::Refresh);
             }
             let blocker = self.start_blocker();
-            let start = ui.add_enabled(
-                blocker.is_none(),
-                egui::Button::new("Rozpocznij nagrywanie"),
-            );
+            let start = ui.add_enabled(blocker.is_none(), egui::Button::new(t("rec.start")));
             let start = match &blocker {
-                Some(b) => start.on_disabled_hover_text(b),
-                None => start.on_hover_text(match self.mode {
-                    SourceMode::Window => "Nagrywa wyłącznie wybrane okno (obraz, bez dźwięku).",
-                    SourceMode::Monitor => "Nagrywa wyłącznie wybrany monitor (obraz, bez dźwięku).",
-                }),
+                Some(b) => start.on_disabled_hover_text(b.render()),
+                None => start.on_hover_text(t(match self.mode {
+                    SourceMode::Window => "rec.start.hint-window",
+                    SourceMode::Monitor => "rec.start.hint-monitor",
+                })),
             };
             a11y_id(ui, &start, "mf.rec.start");
             if start.clicked() {
                 action = Some(Action::Start);
             }
             let can_stop = self.session.as_ref().is_some_and(|s| s.stdin.is_some());
-            let stop = ui.add_enabled(can_stop, egui::Button::new("Zatrzymaj nagrywanie"));
+            let stop = ui.add_enabled(can_stop, egui::Button::new(t("rec.stop")));
             a11y_id(ui, &stop, "mf.rec.stop");
             if stop.clicked() {
                 action = Some(Action::Stop);
@@ -1218,39 +1204,39 @@ impl Recorder {
         if let Some(b) = self.start_blocker()
             && self.session.is_none()
         {
-            ui.small(b);
+            ui.small(b.render());
         }
         if self.mode == SourceMode::Monitor {
             let sel_text = match self.selected_monitor() {
-                Some(e) => format!(
-                    "Wybrany monitor: {} — {} ({})",
-                    e.name,
-                    e.mode_text(),
-                    e.distinguisher()
-                ),
-                None => "Wybrany monitor: brak".into(),
+                Some(e) => Msg::new("rec.selected.monitor")
+                    .sub("name", ui_text::monitor_name(e))
+                    .sub("mode", ui_text::monitor_mode(e))
+                    .sub("detail", ui_text::monitor_distinguisher(e)),
+                None => Msg::new("rec.selected.monitor-none"),
             };
-            let r = ui.label(sel_text);
+            let r = ui.label(sel_text.render());
             a11y_id(ui, &r, "mf.rec.selected");
-            ui.small("Nagrywany byłby tylko obraz wybranego monitora — bez dźwięku, mikrofonu i dźwięku systemu. Wybór monitora nie jest zgodą na nagrywanie dźwięku. Lista nie pokazuje podglądu zawartości ekranów.");
+            ui.small(t("rec.audio.monitor"));
             ui.separator();
             self.monitor_rows(ui, &mut action);
             return action;
         }
         let sel_text = match self.selected_entry() {
-            Some(e) => format!("Wybrane: {} — {} ({})", e.title, e.app, e.distinguisher()),
-            None => "Wybrane: brak".into(),
+            Some(e) => Msg::new("rec.selected.window")
+                .text("title", e.title.clone())
+                .text("app", e.app.clone())
+                .sub("detail", ui_text::window_distinguisher(e)),
+            None => Msg::new("rec.selected.window-none"),
         };
-        let r = ui.label(sel_text);
+        let r = ui.label(sel_text.render());
         a11y_id(ui, &r, "mf.rec.selected");
-        ui.small(
-            "Nagrywany jest tylko obraz wybranego okna — bez dźwięku, mikrofonu i dźwięku systemu.",
-        );
+        ui.small(t("rec.audio.window"));
         ui.separator();
         if self.listing.is_some() {
-            ui.label("Wyszukiwanie okien…");
+            ui.label(t("rec.windows.searching"));
         } else {
-            ui.label(format!("Okna ({}):", self.entries.len()));
+            let n = i64::try_from(self.entries.len()).unwrap_or(i64::MAX);
+            ui.label(Msg::new("rec.windows.count").num("n", n).render());
         }
         egui::ScrollArea::vertical()
             .max_height(320.0)
@@ -1259,10 +1245,16 @@ impl Recorder {
                 for (i, e) in self.entries.iter().enumerate() {
                     let selected = self.selected.as_ref() == Some(&e.identity);
                     let avail = match &e.availability {
-                        Availability::Available => "dostępne".to_string(),
-                        Availability::Hidden(w) => format!("niedostępne: {w}"),
-                        Availability::Unsupported(w) => format!("nieobsługiwane: {w}"),
-                        Availability::Gone(w) => format!("zamknięte: {w}"),
+                        Availability::Available => Msg::new("rec.window.available"),
+                        Availability::Hidden(w) => {
+                            Msg::new("rec.window.hidden").sub("why", ui_text::reason(w))
+                        }
+                        Availability::Unsupported(w) => {
+                            Msg::new("rec.window.unsupported").sub("why", ui_text::reason(w))
+                        }
+                        Availability::Gone(w) => {
+                            Msg::new("rec.window.gone").sub("why", ui_text::reason(w))
+                        }
                     };
                     ui.horizontal(|ui| {
                         match self.textures.get(i).and_then(Option::as_ref) {
@@ -1276,9 +1268,12 @@ impl Recorder {
                             }
                         }
                         // one line: the title, the application and what tells this window apart from others with the same title
-                        let text =
-                            format!("{} — {} · {} · {avail}", e.title, e.app, e.distinguisher());
-                        let r = ui.selectable_label(selected, text);
+                        let text = Msg::new("rec.window.row")
+                            .text("title", e.title.clone())
+                            .text("app", e.app.clone())
+                            .sub("detail", ui_text::window_distinguisher(e))
+                            .sub("avail", avail);
+                        let r = ui.selectable_label(selected, text.render());
                         a11y_id(ui, &r, &format!("mf.rec.window-item.{i}"));
                         if r.clicked() {
                             action = Some(Action::Select(i));
@@ -1286,15 +1281,18 @@ impl Recorder {
                     });
                 }
                 if self.entries.is_empty() {
-                    ui.small("Brak okien do wyboru.");
+                    ui.small(t("rec.windows.empty"));
                 }
             });
         if !self.worker_lines.is_empty() {
-            ui.collapsing("Komunikaty procesu nagrywania", |ui| {
-                for l in &self.worker_lines {
-                    ui.small(l);
-                }
-            });
+            // an explicit id: the open/closed state does not depend on the (translated) heading
+            egui::CollapsingHeader::new(t("rec.worker-lines"))
+                .id_salt("mf.rec.worker-lines")
+                .show(ui, |ui| {
+                    for l in &self.worker_lines {
+                        ui.small(l);
+                    }
+                });
         }
         action
     }
@@ -1305,12 +1303,18 @@ impl Recorder {
     /// Text only: no preview of what a monitor shows.
     fn monitor_rows(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         if self.monitor_listing.is_some() {
-            ui.label("Odczytywanie konfiguracji ekranów…");
+            ui.label(t("mon.reading"));
         } else {
-            ui.label(format!("Monitory ({}):", self.monitors.len()));
+            let n = i64::try_from(self.monitors.len()).unwrap_or(i64::MAX);
+            ui.label(Msg::new("mon.count").num("n", n).render());
         }
         if let Some(p) = &self.monitor_problem {
-            ui.colored_label(egui::Color32::from_rgb(240, 170, 60), format!("Uwaga: {p}"));
+            ui.colored_label(
+                egui::Color32::from_rgb(240, 170, 60),
+                Msg::new("mon.problem")
+                    .sub("problem", ui_text::reason(p))
+                    .render(),
+            );
         }
         egui::ScrollArea::vertical()
             .id_salt("mf.rec.monitors")
@@ -1319,35 +1323,26 @@ impl Recorder {
             .show(ui, |ui| {
                 for (i, e) in self.monitors.iter().enumerate() {
                     let selected = self.monitor_selected.as_ref() == Some(&e.identity);
-                    let avail = match &e.availability {
-                        Availability::Available => "dostępny".to_string(),
-                        Availability::Hidden(w) => format!("niedostępny: {w}"),
-                        Availability::Unsupported(w) => format!("nie do wyboru: {w}"),
-                        Availability::Gone(w) => format!("odłączony: {w}"),
-                    };
-                    let primary = if e.primary { " (główny)" } else { "" };
-                    let text = format!(
-                        "{}{primary} — {} · {} · {avail}",
-                        e.name,
-                        e.mode_text(),
-                        e.distinguisher()
-                    );
-                    let r = ui.selectable_label(selected, text);
+                    let text = monitor_row(e);
+                    let r = ui.selectable_label(selected, text.render());
                     a11y_id(ui, &r, &format!("mf.rec.monitor-item.{i}"));
                     if r.clicked() {
                         *action = Some(Action::SelectMonitor(i));
                     }
                 }
                 if self.monitors.is_empty() && self.monitor_listing.is_none() {
-                    ui.small("Brak monitorów do wyboru.");
+                    ui.small(t("mon.empty"));
                 }
             });
         if !self.worker_lines.is_empty() {
-            ui.collapsing("Komunikaty procesu nagrywania", |ui| {
-                for l in &self.worker_lines {
-                    ui.small(l);
-                }
-            });
+            // an explicit id: the open/closed state does not depend on the (translated) heading
+            egui::CollapsingHeader::new(t("rec.worker-lines"))
+                .id_salt("mf.rec.worker-lines")
+                .show(ui, |ui| {
+                    for l in &self.worker_lines {
+                        ui.small(l);
+                    }
+                });
         }
     }
 }
@@ -1367,6 +1362,25 @@ impl Drop for Recorder {
             }
         }
     }
+}
+
+/// One line of the monitor list: name, primary flag, mode, what tells it apart, availability.
+fn monitor_row(e: &MonitorEntry) -> Msg {
+    let avail = match &e.availability {
+        Availability::Available => Msg::new("mon.available"),
+        Availability::Hidden(w) => Msg::new("mon.hidden").sub("why", ui_text::reason(w)),
+        Availability::Unsupported(w) => Msg::new("mon.unsupported").sub("why", ui_text::reason(w)),
+        Availability::Gone(w) => Msg::new("mon.gone").sub("why", ui_text::reason(w)),
+    };
+    Msg::new(if e.primary {
+        "mon.row-primary"
+    } else {
+        "mon.row"
+    })
+    .sub("name", ui_text::monitor_name(e))
+    .sub("mode", ui_text::monitor_mode(e))
+    .sub("detail", ui_text::monitor_distinguisher(e))
+    .sub("avail", avail)
 }
 
 enum Action {
@@ -1473,15 +1487,29 @@ mod tests {
         r.state = RecState::Starting;
         r.on_line("REFUSED authorize: this is not the window the user chose");
         assert!(
-            matches!(r.state, RecState::Refused { ref why, ref detail } if why.contains("autoryzacja") && detail.contains("not the window"))
+            matches!(r.state, RecState::Refused { ref why, ref detail } if why.key == "rec.refused.worker"
+                && why.args.iter().any(|(n, a)| *n == "stage" && matches!(a, localization::Arg::Msg(m) if m.key == "rec.stage.authorize"))
+                && detail.contains("not the window"))
         );
-        assert!(r.status_text().contains("Odmowa"));
+        assert_eq!(r.status_text().key, "rec.status.refused");
+        // the same state in both languages: the stage is translated, the worker's detail is not
+        let RecState::Refused { why, .. } = &r.state else {
+            unreachable!()
+        };
+        let (pl, en) = (
+            why.render_in(localization::Lang::PL),
+            why.render_in(localization::Lang::EN),
+        );
+        assert!(
+            pl.contains("autoryzacja") && en.contains("authori"),
+            "{pl} / {en}"
+        );
     }
 
     #[test]
     fn start_needs_a_selection_of_an_available_window() {
         let r = Recorder::new(cfg());
-        assert!(r.start_blocker().unwrap().contains("wybierz okno"));
+        assert_eq!(r.start_blocker().unwrap().key, "rec.blocker.choose-window");
     }
 
     #[test]
@@ -1491,11 +1519,11 @@ mod tests {
         // no window chosen: refused with the reason, the window opens, nothing is chosen or started
         let o = r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx);
         assert!(
-            matches!(o, CommandOutcome::Refused(ref w) if w.contains("wybierz okno")),
+            matches!(o, CommandOutcome::Refused(ref w) if w.key == "rec.blocker.choose-window"),
             "{o:?}"
         );
         assert!(
-            matches!(r.state, RecState::Refused { ref why, .. } if why.starts_with("Skrót klawiszowy"))
+            matches!(r.state, RecState::Refused { ref why, .. } if why.key == "rec.refused.hotkey")
         );
         assert!(r.open && r.selected.is_none() && r.session.is_none());
         // a second press right after it is one burst
@@ -1598,18 +1626,18 @@ mod tests {
     fn a_monitor_choice_starts_nothing_and_the_blocked_backend_refuses_button_and_hotkey_alike() {
         let ctx = egui::Context::default();
         let (mut r, _sys) = monitor_recorder();
-        assert!(r.start_blocker().unwrap().contains("wybierz monitor"));
+        assert_eq!(r.start_blocker().unwrap().key, "rec.blocker.choose-monitor");
         r.monitor_selected = Some(r.monitors[1].identity.clone());
         assert!(
             r.session.is_none() && r.state == RecState::Idle,
             "choosing starts nothing"
         );
         let why = r.start_blocker().unwrap();
-        assert!(why.contains("zablokowane"), "{why}");
+        assert_eq!(why.key, "rec.blocker.monitor-blocked", "{why:?}");
         // the hotkey: the same contract, a visible refusal; the mode and the choice stay as they were (no switch to a window or another monitor)
         let o = r.command(RecCommand::Toggle, CommandOrigin::Hotkey, &ctx);
         assert!(
-            matches!(o, CommandOutcome::Refused(ref w) if w.contains("zablokowane")),
+            matches!(o, CommandOutcome::Refused(ref w) if w.key == "rec.blocker.monitor-blocked"),
             "{o:?}"
         );
         assert!(r.open && r.session.is_none());
@@ -1644,11 +1672,7 @@ mod tests {
         t.sources[0].targets[0].available = false;
         reread(&mut r, t);
         assert_eq!(r.monitor_selected.as_ref(), Some(&chosen));
-        assert!(
-            r.start_blocker()
-                .unwrap()
-                .contains("nie można teraz nagrać")
-        );
+        assert!(r.start_blocker().unwrap().key == "rec.blocker.monitor-unavailable");
         // the topology changed (the other monitor moved, the chosen one got another mode, or it is gone): the choice is dropped, never moved to
         // the other monitor with the identical name
         for change in [
@@ -1667,10 +1691,10 @@ mod tests {
             assert!(r.monitor_selected.is_none());
             assert!(
                 r.notice
-                    .as_deref()
-                    .is_some_and(|n| n.contains("wybierz monitor ponownie"))
+                    .as_ref()
+                    .is_some_and(|n| n.key == "rec.notice.monitor-dropped")
             );
-            assert!(r.start_blocker().unwrap().contains("wybierz monitor"));
+            assert_eq!(r.start_blocker().unwrap().key, "rec.blocker.choose-monitor");
         }
         reread(&mut r, two_monitors());
         r.monitor_selected = Some(chosen.clone());
@@ -1678,7 +1702,7 @@ mod tests {
         let ctx = egui::Context::default();
         r.set_mode(SourceMode::Window, &ctx);
         assert_eq!(r.mode, SourceMode::Window);
-        assert!(r.start_blocker().unwrap().contains("wybierz okno"));
+        assert_eq!(r.start_blocker().unwrap().key, "rec.blocker.choose-window");
         assert!(r.monitor_selected.is_some() && r.session.is_none());
     }
 
@@ -1732,15 +1756,44 @@ mod tests {
         }
         let (r, _sys) = monitor_recorder();
         let e = &r.monitors[1];
-        assert_eq!(e.mode_text(), "2560×1440 · 144.00 Hz · poziomo");
+        use localization::Lang;
+        assert_eq!(
+            ui_text::monitor_mode(e).render_in(Lang::EN),
+            "2560×1440 · 144.00 Hz · landscape"
+        );
+        let d = ui_text::monitor_distinguisher(e);
+        for l in [Lang::PL, Lang::EN] {
+            let d = d.render_in(l);
+            assert!(
+                d.contains(r"\\.\DISPLAY2") && d.contains("DisplayPort"),
+                "{d}"
+            );
+        }
+        // the Polish line keeps the meaning (and the decimal comma); the device name and the connector name are never translated
+        localization::set_current(Lang::PL);
+        assert_eq!(
+            ui_text::monitor_mode(e).render(),
+            "2560×1440 · 144,00 Hz · poziomo"
+        );
+        let row = monitor_row(&r.monitors[0]).render();
         assert!(
-            e.distinguisher().contains(r"\\.\DISPLAY2")
-                && e.distinguisher().contains("DisplayPort")
+            row.contains("Same Name (główny)") && row.contains("dostępny"),
+            "{row}"
+        );
+        localization::set_current(Lang::EN);
+        let row = monitor_row(&r.monitors[0]).render();
+        assert!(
+            row.contains("Same Name (primary)") && row.contains("available"),
+            "{row}"
         );
         assert!(!r.monitors[0].primary || r.monitors[0].x == 0);
         // the target label used in the state line names the monitor; event fields carry only the handle
         let t = RecTarget::Monitor(e.clone());
-        assert!(t.label().contains("Same Name"));
+        assert!(
+            t.label()
+                .render_in(localization::Lang::PL)
+                .contains("Same Name")
+        );
     }
 
     #[test]

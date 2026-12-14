@@ -67,14 +67,14 @@ impl HotkeyAction {
         }
     }
 
-    /// Name shown in the panel.
-    pub fn label(self) -> &'static str {
-        match self {
-            HotkeyAction::ToggleRecording => "Rozpocznij / zatrzymaj nagrywanie okna",
-            HotkeyAction::SaveReplay => "Zapisz Instant Replay",
-            HotkeyAction::ToggleReplay => "Włącz / wyłącz Instant Replay",
-            HotkeyAction::ToggleMicMute => "Wycisz / przywróć mikrofon",
-        }
+    /// Name shown in the panel (a message of the interface language; LOC-1).
+    pub fn label(self) -> localization::Msg {
+        localization::Msg::new(match self {
+            HotkeyAction::ToggleRecording => "hk.action.toggle-recording",
+            HotkeyAction::SaveReplay => "hk.action.save-replay",
+            HotkeyAction::ToggleReplay => "hk.action.toggle-replay",
+            HotkeyAction::ToggleMicMute => "hk.action.toggle-mic",
+        })
     }
 
     /// Whether the function exists in the product. Only an implemented action can be enabled, edited or registered.
@@ -163,24 +163,31 @@ pub enum BindingProblem {
     NoModifier,
     WindowsKey,
     F12,
+    /// The message key of what the system reserves the combination for.
     SystemReserved(&'static str),
     AltGr,
     TooCommon,
+    /// The message key of the local shortcut of MomentForge.
     LocalShortcut(&'static str),
 }
 
 impl BindingProblem {
-    /// The reason in Polish.
-    pub fn text(&self) -> String {
+    /// The reason (a message of the interface language; the validation itself does not depend on the language - LOC-1).
+    pub fn msg(&self) -> localization::Msg {
+        use localization::Msg;
         match self {
-            BindingProblem::UnknownKey => "Ten klawisz nie może być użyty w skrócie globalnym (dozwolone: litery, cyfry, F1–F24, Insert, Delete, Home, End, PageUp, PageDown, Pause).".into(),
-            BindingProblem::NoModifier => "Skrót globalny musi zawierać Ctrl lub Alt (sam klawisz przechwytywałby zwykłe pisanie).".into(),
-            BindingProblem::WindowsKey => "Kombinacje z klawiszem Windows są zarezerwowane dla systemu.".into(),
-            BindingProblem::F12 => "Klawisz F12 jest zarezerwowany przez system dla debugera.".into(),
-            BindingProblem::SystemReserved(what) => format!("Ta kombinacja jest zarezerwowana przez system ({what})."),
-            BindingProblem::AltGr => "Ctrl+Alt z literą lub cyfrą to na polskim układzie klawisz AltGr (np. ą, ę, ł, ó) — wybierz inną kombinację.".into(),
-            BindingProblem::TooCommon => "Ctrl lub Alt z samą literą lub cyfrą to skróty edycji i menu innych programów — dodaj Shift albo użyj klawisza funkcyjnego.".into(),
-            BindingProblem::LocalShortcut(what) => format!("Ta kombinacja jest skrótem MomentForge ({what})."),
+            BindingProblem::UnknownKey => Msg::new("hk.problem.unknown-key"),
+            BindingProblem::NoModifier => Msg::new("hk.problem.no-modifier"),
+            BindingProblem::WindowsKey => Msg::new("hk.problem.windows-key"),
+            BindingProblem::F12 => Msg::new("hk.problem.f12"),
+            BindingProblem::SystemReserved(what) => {
+                Msg::new("hk.problem.system-reserved").sub("what", Msg::new(what))
+            }
+            BindingProblem::AltGr => Msg::new("hk.problem.altgr"),
+            BindingProblem::TooCommon => Msg::new("hk.problem.too-common"),
+            BindingProblem::LocalShortcut(what) => {
+                Msg::new("hk.problem.local-shortcut").sub("what", Msg::new(what))
+            }
         }
     }
 }
@@ -188,14 +195,10 @@ impl BindingProblem {
 /// Local shortcuts of MomentForge that have a modifier (shortcuts without Ctrl/Alt cannot collide: a global hotkey always has Ctrl or Alt).
 /// A registered global hotkey would take these keys away from MomentForge itself.
 const LOCAL_SHORTCUTS: &[(u32, u16, &str)] = &[
-    (MOD_CONTROL, 0x5A, "Ctrl+Z — cofnij w edytorze"),
-    (MOD_CONTROL, 0x59, "Ctrl+Y — ponów w edytorze"),
-    (
-        MOD_CONTROL | MOD_SHIFT,
-        0x5A,
-        "Ctrl+Shift+Z — ponów w edytorze",
-    ),
-    (MOD_CONTROL, 0x41, "Ctrl+A — zaznacz wczytane klipy"),
+    (MOD_CONTROL, 0x5A, "hk.local.undo"),
+    (MOD_CONTROL, 0x59, "hk.local.redo-y"),
+    (MOD_CONTROL | MOD_SHIFT, 0x5A, "hk.local.redo-shift-z"),
+    (MOD_CONTROL, 0x41, "hk.local.select-all"),
 ];
 
 impl Binding {
@@ -220,10 +223,12 @@ impl Binding {
             return Some(BindingProblem::F12);
         }
         if alt && !ctrl && !shift && self.vk == 0x73 {
-            return Some(BindingProblem::SystemReserved("Alt+F4 zamyka okno"));
+            return Some(BindingProblem::SystemReserved("hk.reserved.alt-f4"));
         }
         if ctrl && alt && self.vk == 0x2E {
-            return Some(BindingProblem::SystemReserved("Ctrl+Alt+Delete"));
+            return Some(BindingProblem::SystemReserved(
+                "hk.reserved.ctrl-alt-delete",
+            ));
         }
         if let Some((_, _, what)) = LOCAL_SHORTCUTS
             .iter()
@@ -389,7 +394,7 @@ impl HotkeyConfig {
 
     /// The text of the settings file.
     pub fn encode(&self) -> String {
-        let mut s = String::from("# MomentForge — globalne skróty klawiszowe\n");
+        let mut s = String::from("# MomentForge — global hotkeys\n");
         s.push_str(&format!("format={FORMAT}\n"));
         s.push_str(&format!("master={}\n", on_off(self.master)));
         for c in &self.actions {
@@ -418,41 +423,40 @@ impl HotkeyConfig {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let bad = |why: &str| LoadProblem::Damaged(format!("wiersz {}: {why}", no + 1));
+            let bad = |why: &str| LoadProblem::Damaged(format!("line {}: {why}", no + 1));
             let Some((k, v)) = line.split_once('=') else {
-                return Err(bad("brak znaku ="));
+                return Err(bad("missing-equals"));
             };
             let (k, v) = (k.trim(), v.trim());
             if seen.iter().any(|s| s == k) {
-                return Err(bad("powtórzony klucz"));
+                return Err(bad("repeated-key"));
             }
             seen.push(k.to_string());
             match k {
                 "format" => {
-                    let n: u32 = v.parse().map_err(|_| bad("błędny numer formatu"))?;
+                    let n: u32 = v.parse().map_err(|_| bad("bad-format-number"))?;
                     if n != FORMAT {
                         return Err(LoadProblem::Unsupported(n));
                     }
                     format = Some(n);
                 }
-                "master" => master = Some(parse_on_off(v).ok_or_else(|| bad("oczekiwano on/off"))?),
+                "master" => master = Some(parse_on_off(v).ok_or_else(|| bad("expected-on-off"))?),
                 _ => {
                     let Some((a, field)) = k.split_once('.') else {
-                        return Err(bad("nieznany klucz"));
+                        return Err(bad("unknown-key"));
                     };
-                    let action = HotkeyAction::from_key(a).ok_or_else(|| bad("nieznana akcja"))?;
+                    let action = HotkeyAction::from_key(a).ok_or_else(|| bad("unknown-action"))?;
                     let Some(i) = cfg.actions.iter().position(|c| c.action == action) else {
-                        return Err(bad("akcja niedostępna w tej wersji"));
+                        return Err(bad("action-not-available"));
                     };
                     match field {
                         "binding" => {
                             cfg.actions[i].binding = if v.is_empty() {
                                 None
                             } else {
-                                let b =
-                                    Binding::parse(v).ok_or_else(|| bad("błędna kombinacja"))?;
+                                let b = Binding::parse(v).ok_or_else(|| bad("bad-combination"))?;
                                 if b.problem().is_some() {
-                                    return Err(bad("kombinacja niedozwolona"));
+                                    return Err(bad("combination-not-allowed"));
                                 }
                                 Some(b)
                             };
@@ -460,22 +464,22 @@ impl HotkeyConfig {
                         }
                         "enabled" => {
                             cfg.actions[i].enabled =
-                                parse_on_off(v).ok_or_else(|| bad("oczekiwano on/off"))?;
+                                parse_on_off(v).ok_or_else(|| bad("expected-on-off"))?;
                             set_enabled[i] = true;
                         }
-                        _ => return Err(bad("nieznane pole")),
+                        _ => return Err(bad("unknown-field")),
                     }
                 }
             }
         }
         if format.is_none() {
-            return Err(LoadProblem::Damaged("brak wiersza format".into()));
+            return Err(LoadProblem::Damaged("missing-format-line".into()));
         }
         let Some(master) = master else {
-            return Err(LoadProblem::Damaged("brak wiersza master".into()));
+            return Err(LoadProblem::Damaged("missing-master-line".into()));
         };
         if set_binding.iter().chain(&set_enabled).any(|s| !s) {
-            return Err(LoadProblem::Damaged("brak ustawień akcji".into()));
+            return Err(LoadProblem::Damaged("missing-action-settings".into()));
         }
         cfg.master = master;
         Ok(cfg)
@@ -526,7 +530,7 @@ pub fn load(path: &Path) -> (HotkeyConfig, LoadStatus) {
         Ok(m) if m.len() > MAX_FILE_BYTES => {
             return (
                 HotkeyConfig::default(),
-                LoadStatus::Problem(LoadProblem::Damaged("plik jest zbyt duży".into())),
+                LoadStatus::Problem(LoadProblem::Damaged("file-too-large".into())),
             );
         }
         Ok(_) => {}
@@ -536,7 +540,7 @@ pub fn load(path: &Path) -> (HotkeyConfig, LoadStatus) {
         Ok(Err(_)) => {
             return (
                 HotkeyConfig::default(),
-                LoadStatus::Problem(LoadProblem::Damaged("plik nie jest tekstem UTF-8".into())),
+                LoadStatus::Problem(LoadProblem::Damaged("not-utf8".into())),
             );
         }
         Err(e) => {
