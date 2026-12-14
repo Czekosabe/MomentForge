@@ -98,3 +98,107 @@ pub fn unix_ms(t: std::io::Result<SystemTime>) -> Option<i64> {
 pub fn now_ms() -> i64 {
     unix_ms(Ok(SystemTime::now())).unwrap_or(0)
 }
+
+/// Width of the zone in which a modification time in the FUTURE still counts as "just written" (clock skew between the writer and this machine, for
+/// instance a network share). Beyond it the file is treated as settled, so a wrong timestamp can never keep a file unprobed for ever.
+pub const CLOCK_SKEW_TOLERANCE_MS: i64 = 60_000;
+
+/// The settle rule of the library (Task 038, L-271): is a file modified at `modified_ms` still "being written" at `now_ms`?
+///
+/// True when its age `now - modified` is below `settle_ms` (strict: an age of exactly `settle_ms` is settled) and the modification time is not
+/// further in the future than [`CLOCK_SKEW_TOLERANCE_MS`] (strict: exactly that far ahead is settled). One pure function shared by the scanner
+/// (`scanner.rs`) and the watcher (`watch.rs`), which used to carry the same expression twice; no clock is read here. The subtraction saturates
+/// (identical result for every value a file system time can take; an overflow is impossible there, so this only keeps the function total).
+#[must_use]
+pub fn is_unsettled(now_ms: i64, modified_ms: i64, settle_ms: i64) -> bool {
+    let age = now_ms.saturating_sub(modified_ms);
+    age < settle_ms && age > -CLOCK_SKEW_TOLERANCE_MS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLOCK_SKEW_TOLERANCE_MS, is_unsettled};
+
+    const NOW: i64 = 1_800_000_000_000; // a realistic Unix time in milliseconds
+
+    /// `is_unsettled` for a file of the given age (milliseconds before `NOW`; negative = modified in the future).
+    fn age(age_ms: i64, settle_ms: i64) -> bool {
+        is_unsettled(NOW, NOW - age_ms, settle_ms)
+    }
+
+    #[test]
+    fn default_window_is_strict_at_2000_ms() {
+        assert!(age(0, 2000), "just written");
+        assert!(age(1, 2000));
+        assert!(age(1999, 2000), "1999 ms: still being written");
+        assert!(
+            !age(2000, 2000),
+            "exactly 2000 ms: settled (strict comparison)"
+        );
+        assert!(!age(2001, 2000));
+        assert!(!age(3_600_000, 2000), "an hour old");
+    }
+
+    #[test]
+    fn other_windows_move_the_boundary_with_them() {
+        for settle in [0_i64, 1, 2, 50, 1999, 2001, 10_000, 600_000] {
+            assert!(
+                settle == 0 || age(settle - 1, settle),
+                "settle {settle}: age {}",
+                settle - 1
+            );
+            assert!(!age(settle, settle), "settle {settle}: age {settle}");
+            assert!(
+                !age(settle + 1, settle),
+                "settle {settle}: age {}",
+                settle + 1
+            );
+        }
+        // a zero window never reports a file of age 0 or more as unsettled; only the future zone can
+        assert!(!age(0, 0));
+        assert!(
+            age(-1, 0),
+            "1 ms in the future is inside the tolerance zone"
+        );
+    }
+
+    #[test]
+    fn future_times_are_unsettled_only_inside_the_skew_tolerance() {
+        assert_eq!(CLOCK_SKEW_TOLERANCE_MS, 60_000, "documented tolerance");
+        assert!(age(-1, 2000));
+        assert!(age(-50_000, 2000));
+        assert!(age(-59_999, 2000), "1 ms inside the tolerance");
+        assert!(!age(-60_000, 2000), "exactly the tolerance ahead: settled");
+        assert!(!age(-60_001, 2000));
+        assert!(
+            !age(-3_600_000, 2000),
+            "an hour ahead: a wrong clock must not hold a file back"
+        );
+    }
+
+    #[test]
+    fn matches_an_independent_formulation_for_every_age_around_the_edges() {
+        // the rule as an interval: unsettled <=> age in [-59_999, settle - 1]
+        for settle in [0_i64, 1, 1999, 2000, 2001, 5000] {
+            for a in -60_010..=6_000 {
+                let expected = (-59_999..settle).contains(&a);
+                assert_eq!(age(a, settle), expected, "age {a}, settle {settle}");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_values_neither_panic_nor_report_unsettled() {
+        for (now, modified) in [
+            (i64::MAX, i64::MIN),
+            (i64::MIN, i64::MAX),
+            (0, i64::MIN),
+            (i64::MAX, 0),
+            (i64::MIN, 0),
+            (0, i64::MAX),
+        ] {
+            assert!(!is_unsettled(now, modified, 2000), "{now} {modified}");
+        }
+        assert!(!is_unsettled(0, 0, i64::MIN), "an absurd negative window");
+    }
+}

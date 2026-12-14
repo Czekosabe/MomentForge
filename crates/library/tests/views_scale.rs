@@ -95,8 +95,19 @@ fn p95(mut v: Vec<f64>) -> f64 {
 }
 
 fn run_scale(n: i64, limit_ms: f64) {
+    let mut tlog = common::TimingLog::new(&format!("views_scale-{n}"));
+    let (w0, t0) = (common::TimingLog::wall_ms(), Instant::now());
     let (_t, db, members) = build(n);
+    tlog.record("setup: build data", 0, w0, t0.elapsed().as_secs_f64() * 1e3);
+    let (w0, t0) = (common::TimingLog::wall_ms(), Instant::now());
     let r = Reader::open(&db).expect("reader");
+    tlog.record(
+        "setup: open reader",
+        0,
+        w0,
+        t0.elapsed().as_secs_f64() * 1e3,
+    );
+    tlog.flush();
     let sub1 = library::paths::path_key(r"D:\nonexistent\F1\Sub1");
     let mut variants: Vec<(String, ClipQuery)> = vec![
         ("all".into(), ClipQuery::default()),
@@ -166,14 +177,17 @@ fn run_scale(n: i64, limit_ms: f64) {
     for (name, q) in &variants {
         let mut ms = Vec::new();
         let mut rows = 0;
-        for _ in 0..REPEATS {
+        for rep in 0..REPEATS {
+            let wall = common::TimingLog::wall_ms();
             let t = Instant::now();
             let total = r.count(q).expect("count");
             let page = r.page(q, 0, 100).expect("page");
             ms.push(t.elapsed().as_secs_f64() * 1e3);
+            tlog.record(name, rep, wall, *ms.last().expect("just pushed"));
             rows = total;
             assert!(page.len() <= 100);
         }
+        tlog.flush(); // after the repetitions of this variant, before any assertion
         let p = p95(ms);
         worst = worst.max(p);
         report.push_str(&format!(

@@ -236,3 +236,58 @@ pub fn seed_v1_database(
     }
     paths
 }
+
+/// Task 038 (L-204, L-228, L-268): optional observability of the timing tests; it changes neither their limits, scenarios, data sizes nor what is measured.
+/// When the environment variable `MF_TIMING_LOG` names a file, one TAB-separated line per measured repetition and per setup phase is appended:
+/// `wall_start_unix_ms  test  label  index  duration_ms`. Lines are buffered in memory while a variant is measured and written ONCE after its repetitions
+/// (no file I/O between two repetitions; `record` only formats a line and pushes it into the buffer, outside the `Instant::now()..elapsed()` section), so the
+/// measured sections are unchanged; nothing is written when the variable is unset.
+/// The wall-clock start lets an external sampler timeline (CPU, disk, memory, background processes) be correlated with a slow repetition.
+pub struct TimingLog {
+    path: Option<PathBuf>,
+    test: String,
+    lines: Vec<String>,
+}
+
+impl TimingLog {
+    pub fn new(test: &str) -> Self {
+        Self {
+            path: std::env::var_os("MF_TIMING_LOG").map(PathBuf::from),
+            test: test.to_string(),
+            lines: Vec::new(),
+        }
+    }
+
+    /// Unix milliseconds now (read BEFORE `Instant::now()` of a measured section, so it is outside it).
+    pub fn wall_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
+    }
+
+    pub fn record(&mut self, label: &str, index: usize, wall_start_ms: i64, ms: f64) {
+        if self.path.is_some() {
+            self.lines.push(format!(
+                "{wall_start_ms}\t{}\t{label}\t{index}\t{ms:.3}",
+                self.test
+            ));
+        }
+    }
+
+    /// Appends the buffered lines (best effort: a failure to write never changes a test result).
+    pub fn flush(&mut self) {
+        use std::io::Write;
+        let Some(p) = &self.path else { return };
+        if self.lines.is_empty() {
+            return;
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+        {
+            let _ = f.write_all((self.lines.join("\n") + "\n").as_bytes());
+        }
+        self.lines.clear();
+    }
+}

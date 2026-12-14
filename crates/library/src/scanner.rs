@@ -414,7 +414,7 @@ impl Library {
                     .optional()?;
                 let unsettled = c
                     .modified_ms
-                    .is_some_and(|m| now - m < opts.settle_ms && now - m > -60_000);
+                    .is_some_and(|m| paths::is_unsettled(now, m, opts.settle_ms));
                 decisions.push(match row {
                     Some((id, size, mtime, state, ident))
                         if size == c.size

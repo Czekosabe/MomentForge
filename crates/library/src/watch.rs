@@ -268,7 +268,7 @@ pub fn check_ready(path: &Path, prev: Option<(u64, i64)>, now_ms: i64, settle_ms
     if md.len() == 0 {
         return Check::NotYet("empty", obs);
     }
-    if now_ms - modified < settle_ms && now_ms - modified > -60_000 {
+    if paths::is_unsettled(now_ms, modified, settle_ms) {
         return Check::NotYet("modified moments ago", obs);
     }
     if prev != Some(obs) {
@@ -427,6 +427,45 @@ mod tests {
         );
         drop(w);
         assert_eq!(check_ready(&f, Some(obs2), now, 50), Check::Ready);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_production_settle_window_is_2000_ms() {
+        // the edge tests below use explicit windows; this pins the production default they stand for
+        assert_eq!(WatchConfig::default().settle_ms, 2000);
+    }
+
+    #[test]
+    fn modified_moments_ago_is_decided_by_the_shared_rule_at_its_exact_edges() {
+        let d = tmpdir("settle-edges");
+        let f = d.join("clip.mp4");
+        std::fs::write(&f, b"x").unwrap();
+        let modified = paths::unix_ms(std::fs::metadata(&f).unwrap().modified()).unwrap();
+        let moments_ago = |now: i64, settle: i64| {
+            matches!(
+                check_ready(&f, None, now, settle),
+                Check::NotYet("modified moments ago", _)
+            )
+        };
+        // the clock is injected, so the edges are exact and independent of how long the test took
+        assert!(moments_ago(modified + 1999, 2000), "1999 ms old");
+        assert!(
+            !moments_ago(modified + 2000, 2000),
+            "exactly 2000 ms: settled"
+        );
+        assert!(!moments_ago(modified + 2001, 2000));
+        assert!(moments_ago(modified, 2000), "age 0");
+        assert!(
+            moments_ago(modified - 59_999, 2000),
+            "1 ms inside the clock-skew tolerance"
+        );
+        assert!(
+            !moments_ago(modified - 60_000, 2000),
+            "exactly the tolerance: settled"
+        );
+        assert!(moments_ago(modified + 599_999, 600_000));
+        assert!(!moments_ago(modified + 600_000, 600_000));
         let _ = std::fs::remove_dir_all(d);
     }
 

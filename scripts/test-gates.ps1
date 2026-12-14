@@ -73,6 +73,11 @@ function Invoke-Quality([string]$copy, [string[]]$qargs, [string]$Tag = '') {
     $out = & pwsh -NoProfile -File (Join-Path $copy 'scripts/quality.ps1') -Root $copy @qargs 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Out = $out }
 }
+# Task 038 (L-241): informational split of the positive control P0 (cold compile + quick gate) into the seconds of its inner checks, read from the quality report
+# lines "[Q-07] PASS  312.4s  name". Never part of a verdict; "" when the report has no such lines.
+function Get-MfInnerSeconds([string]$Out) {
+    (([regex]::Matches($Out, '(?m)^\[(Q-\d+|DOC-\d+)\]\s+\S+(?: RUN)?\s+([\d.,]+)s') | ForEach-Object { $sec = $_.Groups[2].Value -replace ',', '.'; if ([double]::Parse($sec, [Globalization.CultureInfo]::InvariantCulture) -ge 1) { "$($_.Groups[1].Value)=$sec" } }) -join ';')
+}
 function Get-Status([string]$out, [string]$id) {
     $m = [regex]::Match($out, "\[$([regex]::Escape($id))\]\s+(\S+(?: RUN)?)\s")
     if ($m.Success) { $m.Groups[1].Value } else { '?' }
@@ -112,7 +117,9 @@ $copy = New-Copy 'P0'
 try {
     $r = Invoke-Quality $copy @('-Mode', 'quick', '-CommitDelta', "$CommitDelta") 'P0'
     $ok = $r.Code -eq 0
-    Add-MfGateRow ([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }) })
+    $p0Inner = Get-MfInnerSeconds $r.Out
+    Add-MfGateRow ([pscustomobject]@{ id = 'P0'; defect = 'none (positive control)'; check = 'all quick checks'; expected = 'exit 0'; observed = "exit $($r.Code)"; result = $(if ($ok) { 'PASS' } else { 'FAIL' }); innerSeconds = $p0Inner })
+    if ($p0Inner) { Write-Host "[P0] inner checks of at least 1 s (informational): $p0Inner" }
     Write-Host ('[P0] {0,-4} positive control (pristine copy, quick gate) -> exit {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $r.Code)
     if (-not $ok) { Write-Host ($r.Out -split "`r?`n" | Select-Object -Last 20 | Out-String) }
 } finally { Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue }
@@ -291,6 +298,143 @@ Test-Fn 'TIM-8' 'timing completeness: an expected test that was skipped (ignored
 Test-Fn 'TIM-9' 'timing completeness: a test nobody expected ran (filter changed) -> reported' { $p = @(Get-MfTimingCompleteness -Text ((& $tOut $allTim) + "`ntest something_else ... ok")); ($p.Count -eq 1) -and ($p[0] -match "unexpected test 'something_else'") }
 Test-Fn 'TIM-10' 'timing completeness: a test that FAILED in the output is reported (not only through the exit code)' { $p = @(Get-MfTimingCompleteness -Text ((& $tOut $allTim[1..3]) + "`n" + (& $tOut @($allTim[0]) 'FAILED'))); ($p.Count -eq 1) -and ($p[0] -match "ended 'FAILED'") }
 Test-Fn 'TIM-11' 'timing verdict: cargo exit 0 and 4 tests run, but a completeness problem -> FAIL (never PASS, never BLOCKED even on a busy machine)' { ((Get-MfTimingVerdict -Passed $true -TestsRun 4 -MeanCpuPct 5 -Problems @('x')) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $true -TestsRun 4 -MeanCpuPct 99 -Problems @('x')) -eq 'FAIL') -and ((Get-MfTimingVerdict -Passed $false -TestsRun 4 -MeanCpuPct 99 -Problems @('x')) -eq 'FAIL') }
+# Task 038 (L-204, L-228, L-268, L-278): observability of the timing step and the supervision library. Informational code must be unable to change a verdict, a
+# stall must be reportable from the repetition log, and the supervisor must turn a blocked command into a bounded, named, never-passing result.
+$stT0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$stReps = @(0..9 | ForEach-Object { "$($stT0 + $_ * 100)`tviews_scale-1000`tall`t$_`t$(if ($_ -eq 6) { 1500 } else { 30 })" }) + @("$stT0`tviews_scale-1000`tsetup: build data`t0`t9999")
+$stSamples = @(0..40 | ForEach-Object { [pscustomobject]@{ Unix = $stT0 + $_ * 100; Cpu = 8; DiskBusy = 50; DiskQ = 3; DiskBytes = 20MB; Pages = 100; AvailMb = 17000; TestCpuS = 0.01 * $_; BgCpu = 1 } })
+Test-Fn 'OBS-1' 'timing observability: a repetition 50x its median is reported with its correlated sampler window (CPU time vs wall, disk, memory); a setup line is never a stall' { $o = @(Get-MfStallSummary -RepLines $stReps -Samples $stSamples); ($o.Count -eq 1) -and ($o[0] -match "repetition 6: 1500 ms") -and ($o[0] -match 'test-process CPU') -and ($o[0] -match 'disk queue max 3') -and ($o[0] -notmatch 'setup') } 'timing-observability'
+Test-Fn 'OBS-2' 'timing observability: a flat distribution, no data and a stall without sampler rows are all handled without error (the summary cannot break the gate)' { $flat = @(1..10 | ForEach-Object { "$stT0`tt`tv`t$_`t30" }); (@(Get-MfStallSummary -RepLines $flat -Samples @()).Count -eq 0) -and (@(Get-MfStallSummary -RepLines @() -Samples @()).Count -eq 0) -and ((@(Get-MfStallSummary -RepLines $stReps -Samples @())[0]) -match 'no sampler rows') } 'timing-observability'
+Test-Fn 'OBS-3' 'timing observability: a sampler CSV row has exactly 9 columns for any value (no thousands separator, NaN allowed)' { $x = [pscustomobject]@{ Unix = 1797250881371; Cpu = 11.04; DiskBusy = 0.2; DiskQ = 0; DiskBytes = 135410.7; Pages = 1234567; AvailMb = [double]::NaN; TestCpuS = 12.84; BgCpu = 0 }; $r = Format-MfSampleRow $x; (($r -split ',').Count -eq 9) -and ($r -match ',NaN,') } 'timing-observability'
+# Q-22 consumes only the verdict lines: the informational TIMING-DETAIL stall lines must not look like a second report of a profile (review finding of Task 038).
+$qAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'scripts/quality.ps1'), [ref]$null, [ref]$null)
+$qFn = { param($name) $qAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true) }
+Test-Fn 'TQ-1' 'Q-22 report parsing: a TIMING-DETAIL stall line is not a verdict line (a passing profile with a reported stall is still reported exactly once)' { $null = Invoke-Expression (& $qFn 'Get-MfTimingReportLines').Extent.Text; $rl = Get-Command -Name 'Get-MfTimingReportLines' -CommandType Function; $o = "noise`nTIMING debug   PASS    4 tests in 33 s`nTIMING-DETAIL debug STALL x 'y'`nTIMING-DETAIL debug STALL z"; $l = @(& $rl $o); ($l.Count -eq 1) -and ($l[0] -like 'TIMING debug*') -and (@(& $rl "TIMING-DETAIL debug STALL only").Count -eq 0) } 'quality-evidence'
+. (Join-Path $PSScriptRoot 'mf-supervise-lib.ps1')
+$supDir = Join-Path $gtDir 'sup'; New-Item -ItemType Directory -Force -Path $supDir | Out-Null
+$supPwsh = (Get-Command pwsh).Source
+$supMarker = "MfSupGate$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+$supMarked = { @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" | Where-Object { $_.CommandLine -like "*$supMarker*" }).Count }
+$supH = Start-MfSupervised -FilePath $supPwsh -ArgumentList "-NoProfile -Command `"Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 600 # $supMarker'; [Console]::Out.WriteLine('early-output'); [Console]::Out.Flush(); Start-Sleep 600`"" -OutFile (Join-Path $supDir 'a.out') -ErrFile (Join-Path $supDir 'a.err')
+# a slow cold start of the nested pwsh must not decide the case: wait (bounded, 20 s) until the orphan exists (outer + orphan carry the marker) and the early output is on disk
+$supSw = [Diagnostics.Stopwatch]::StartNew()
+while ($supSw.Elapsed.TotalSeconds -lt 20 -and -not (((& $supMarked) -ge 2) -and (Test-Path -LiteralPath (Join-Path $supDir 'a.out')) -and ((Get-Content -LiteralPath (Join-Path $supDir 'a.out') -Raw) -match 'early-output'))) { Start-Sleep -Milliseconds 200 }
+$supBefore = & $supMarked
+$supR = Wait-MfSupervised -Handle $supH -DeadlineSec 3
+Start-Sleep -Milliseconds 800
+Test-Fn 'SUP-1' 'supervision (artificial blocker + orphan): the orphan existed, the deadline ends the WHOLE job, the result is TIMEOUT-KILLED / 124 within a bound, and nothing of the job is left running' { ($supBefore -ge 2) -and ($supR.Class -eq 'TIMEOUT-KILLED') -and ($supR.Code -eq 124) -and ($supR.Seconds -ge 3) -and ($supR.Seconds -lt 10) -and ((& $supMarked) -eq 0) } 'supervise'
+Test-Fn 'SUP-2' 'supervision: the output written before the kill is kept, and the survivors (supervised command AND its orphan) are named in the result (partial evidence)' { ((Get-Content -LiteralPath (Join-Path $supDir 'a.out') -Raw) -match 'early-output') -and (([regex]::Matches($supR.Survivors, 'pwsh#\d+')).Count -ge 2) } 'supervise'
+$supH2 = Start-MfSupervised -FilePath $supPwsh -ArgumentList '-NoProfile -Command "exit 7"' -OutFile (Join-Path $supDir 'b.out') -ErrFile (Join-Path $supDir 'b.err')
+$supR2 = Wait-MfSupervised -Handle $supH2 -DeadlineSec 30
+Test-Fn 'SUP-3' 'supervision: a command that ends in time keeps its OWN exit code (7) and class EXITED; 124/125/126 are reserved for supervision failures' { ($supR2.Code -eq 7) -and ($supR2.Class -eq 'EXITED') } 'supervise'
+$supH3 = Start-MfSupervised -FilePath $supPwsh -ArgumentList "-NoProfile -Command `"Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 600 # $supMarker'; exit 0`"" -OutFile (Join-Path $supDir 'c.out') -ErrFile (Join-Path $supDir 'c.err')
+$supR3 = Wait-MfSupervised -Handle $supH3 -DeadlineSec 30
+Start-Sleep -Milliseconds 800
+Test-Fn 'SUP-4' 'supervision: a command that exits 0 but leaves an orphan is ended by the supervisor (class EXITED-ORPHANS-KILLED, orphan named, none left)' { ($supR3.Class -like 'EXITED-ORPHANS-KILLED*') -and ($supR3.Survivors -match 'pwsh#\d+') -and ((& $supMarked) -eq 0) } 'supervise'
+Test-Fn 'SUP-6' 'supervision: a command that has already exited before it can be assigned to the job (usage error) reports its REAL exit code, not a supervision failure' { $h = Start-MfSupervised -FilePath $supPwsh -ArgumentList '-NoProfile -Command "exit 3"' -OutFile (Join-Path $supDir 'e.out') -ErrFile (Join-Path $supDir 'e.err'); $r = Wait-MfSupervised -Handle $h -DeadlineSec 30; ($r.Code -eq 3) -and ($r.Class -ne 'NO-JOB') } 'supervise'
+# --- L-281 (Task 038 continuation): the sampler is a separate supervised process; a process can never run outside supervision. Own artificial processes only; a process is
+# --- ended only through its own job or its own Process object, never by name.
+$smpDir = Join-Path $gtDir 'smp'; New-Item -ItemType Directory -Force -Path $smpDir | Out-Null
+$smpMarker = "MfSmpGate$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+$smpMarked = { @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" | Where-Object { $_.CommandLine -like "*$smpMarker*" }).Count }
+# a sampler that hangs BEFORE its first row, and one that writes 3 rows and then hangs (the file names carry the marker so a leftover is detectable)
+$smpSilent = Join-Path $smpDir "sampler-silent-$smpMarker.ps1"
+Set-Content -LiteralPath $smpSilent -Value 'param([string]$OutFile, [int]$IntervalMs, [int]$MaxSeconds); Start-Sleep -Seconds 600'
+$smpPartial = Join-Path $smpDir "sampler-partial-$smpMarker.ps1"
+Set-Content -LiteralPath $smpPartial -Value @('param([string]$OutFile, [int]$IntervalMs, [int]$MaxSeconds)', "Set-Content -LiteralPath `$OutFile -Value 'unix_ms,cpu_pct,disk_busy_pct,disk_queue,disk_bytes_s,pages_s,avail_mb,test_cpu_s,bg_cpu_pct'", 'foreach ($i in 1..3) { Add-Content -LiteralPath $OutFile -Value ("{0},10.0,1.0,0.0,1000,100,17000,0.50,0.0" -f [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); Start-Sleep -Milliseconds 300 }', 'Start-Sleep -Seconds 600')
+$smpPwsh = (Get-Command pwsh).Source
+# SMP-1: the sampler hangs before producing anything; the measured command still ends on its own schedule with ITS exit code, the sampler is ended and reported
+$smpH1 = Start-MfSampler -ScriptFile $smpSilent -CsvFile (Join-Path $smpDir 'a.csv') -IntervalMs 500 -MaxSeconds 600
+$smpC1 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList '-NoProfile -Command "Start-Sleep 2; exit 7"' -OutFile (Join-Path $smpDir 'c1.out') -ErrFile (Join-Path $smpDir 'c1.err')
+$smpR1 = Wait-MfSupervised -Handle $smpC1 -DeadlineSec 30
+$smpS1 = Stop-MfSampler -Handle $smpH1
+Start-Sleep -Milliseconds 800
+Test-Fn 'SMP-1' 'sampler isolation: a sampler that hangs before its first row does not delay the measured command (own exit code 7 within a bound), is ended by the supervisor, reported NO-DATA, and nothing is left running' { ($smpR1.Code -eq 7) -and ($smpR1.Seconds -lt 10) -and ($smpS1.State -eq 'NO-DATA') -and ($smpS1.StopClass -eq 'STOPPED') -and ((& $smpMarked) -eq 0) } 'sampler'
+# SMP-2: the sampler writes 3 rows and then hangs while the measured command runs into its deadline: the timeout is reported as a timeout (124), the partial data is kept, the stall is reported
+$smpH2 = Start-MfSampler -ScriptFile $smpPartial -CsvFile (Join-Path $smpDir 'b.csv') -IntervalMs 500 -MaxSeconds 600
+$smpSw0 = [Diagnostics.Stopwatch]::StartNew(); while ($smpSw0.Elapsed.TotalSeconds -lt 30 -and (@(Get-Content -LiteralPath (Join-Path $smpDir 'b.csv') -ErrorAction SilentlyContinue).Count -lt 4)) { Start-Sleep -Milliseconds 200 }   # header + 3 rows exist before the deadline starts
+$smpC2 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList '-NoProfile -Command "Start-Sleep 600"' -OutFile (Join-Path $smpDir 'c2.out') -ErrFile (Join-Path $smpDir 'c2.err')
+$smpR2 = Wait-MfSupervised -Handle $smpC2 -DeadlineSec 8
+$smpS2 = Stop-MfSampler -Handle $smpH2
+Start-Sleep -Milliseconds 800
+Test-Fn 'SMP-2' 'sampler isolation: a sampler that hangs after 3 rows while the command hits its deadline -> the command is TIMEOUT-KILLED / 124 (never PASS), the 3 rows are kept, the sampler is reported STALLED with its detail, and nothing is left running' { ($smpR2.Code -eq 124) -and ($smpR2.Seconds -ge 8) -and ($smpR2.Seconds -lt 16) -and ($smpS2.State -eq 'STALLED') -and ($smpS2.Rows -eq 3) -and ($smpS2.Detail -match 'stopped producing data') -and ((& $smpMarked) -eq 0) } 'sampler'
+# SUP-7: a process that creates its own children immediately; SUP-8: a multi-level tree; both end completely at the deadline (the markers sit in the command lines of every level)
+$supH7 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList "-NoProfile -Command `"1..3 | ForEach-Object { Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 600 # $smpMarker' }; Start-Sleep 600 # $smpMarker`"" -OutFile (Join-Path $smpDir 'd.out') -ErrFile (Join-Path $smpDir 'd.err')
+$smpSw = [Diagnostics.Stopwatch]::StartNew(); while ($smpSw.Elapsed.TotalSeconds -lt 20 -and (& $smpMarked) -lt 4) { Start-Sleep -Milliseconds 200 }
+$sup7Before = & $smpMarked
+$supR7 = Wait-MfSupervised -Handle $supH7 -DeadlineSec 2
+Start-Sleep -Milliseconds 800
+Test-Fn 'SUP-7' 'supervision: a process that immediately creates its own children (outer + 3 existed) ends completely at the deadline: 124 and no process of the tree left' { ($sup7Before -ge 4) -and ($supR7.Code -eq 124) -and ((& $smpMarked) -eq 0) } 'supervise'
+$smpTree = Join-Path $smpDir "tree-$smpMarker.ps1"
+Set-Content -LiteralPath $smpTree -Value @('param([int]$Depth, [string]$Marker)', 'if ($Depth -gt 0) { Start-Process pwsh -WindowStyle Hidden -ArgumentList ''-NoProfile'', ''-File'', $PSCommandPath, ''-Depth'', ($Depth - 1), ''-Marker'', $Marker }', 'Start-Sleep -Seconds 600')
+$supH8 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList ('-NoProfile -File "{0}" -Depth 3 -Marker {1}' -f $smpTree, $smpMarker) -OutFile (Join-Path $smpDir 'e.out') -ErrFile (Join-Path $smpDir 'e.err')
+$smpSw.Restart(); while ($smpSw.Elapsed.TotalSeconds -lt 25 -and (& $smpMarked) -lt 4) { Start-Sleep -Milliseconds 250 }
+$sup8Before = & $smpMarked
+$supR8 = Wait-MfSupervised -Handle $supH8 -DeadlineSec 2
+Start-Sleep -Milliseconds 800
+Test-Fn 'SUP-8' 'supervision: a four-level tree of own processes (command, child, grandchild, great-grandchild) ends completely at the deadline: 124 and nothing left' { ($sup8Before -ge 4) -and ($supR8.Code -eq 124) -and ((& $smpMarked) -eq 0) } 'supervise'
+# SUP-9: refusal of the assignment to the job: the command must NOT run at all (it would write a marker file as its first action); the control run without the refusal does write it
+$ranFile = Join-Path $smpDir "ran-$smpMarker.txt"; $ranCtl = Join-Path $smpDir "ran-control-$smpMarker.txt"   # unique names: a stale file of an interrupted run cannot influence the case
+$supH9 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList "-NoProfile -Command `"Set-Content -LiteralPath '$ranFile' -Value ran; Start-Sleep 600 # $smpMarker`"" -OutFile (Join-Path $smpDir 'f.out') -ErrFile (Join-Path $smpDir 'f.err') -TestForceAssignFailure
+$supR9 = Wait-MfSupervised -Handle $supH9 -DeadlineSec 5
+Start-Sleep -Seconds 4
+$supH9c = Start-MfSupervised -FilePath $smpPwsh -ArgumentList "-NoProfile -Command `"Set-Content -LiteralPath '$ranCtl' -Value ran`"" -OutFile (Join-Path $smpDir 'g.out') -ErrFile (Join-Path $smpDir 'g.err')
+$supR9c = Wait-MfSupervised -Handle $supH9c -DeadlineSec 30
+Test-Fn 'SUP-9' 'supervision: when the assignment to the job is refused the command is NOT run (NO-JOB / 126, its first action never happens, no process left); the same command without the refusal does run (positive control)' { ($supR9.Class -eq 'NO-JOB') -and ($supR9.Code -eq 126) -and ($supR9.Detail -match "step 'assign'") -and (-not (Test-Path -LiteralPath $ranFile)) -and ((& $smpMarked) -eq 0) -and ($supR9c.Code -eq 0) -and (Test-Path -LiteralPath $ranCtl) } 'supervise'
+# SUP-10: an unrelated process of our own (identity = id + start time) is untouched by a timeout kill of another job, and is ended afterwards through its own Process object
+$bystander = Start-Process -FilePath $smpPwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 600' -WindowStyle Hidden -PassThru
+$bystanderStart = $bystander.StartTime
+$supH10 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList '-NoProfile -Command "Start-Sleep 600"' -OutFile (Join-Path $smpDir 'h.out') -ErrFile (Join-Path $smpDir 'h.err')
+$supR10 = Wait-MfSupervised -Handle $supH10 -DeadlineSec 2
+$byAlive = $false; try { $byNow = Get-Process -Id $bystander.Id -ErrorAction Stop; $byAlive = (-not $byNow.HasExited) -and ($byNow.StartTime -eq $bystanderStart) } catch { }
+try { $bystander.Kill() } catch { }
+Test-Fn 'SUP-10' 'supervision: a timeout kill ends only its own job - an unrelated own process (same program, verified by id and start time) keeps running' { ($supR10.Code -eq 124) -and $byAlive } 'supervise'
+# SUP-11: the command's OWN exit code 124 is not a supervisor timeout (class EXITED); a handle that was already waited on cannot be waited on or stopped again (stale handle values are never reused)
+$supH11 = Start-MfSupervised -FilePath $smpPwsh -ArgumentList '-NoProfile -Command "exit 124"' -OutFile (Join-Path $smpDir 'i.out') -ErrFile (Join-Path $smpDir 'i.err')
+$supR11 = Wait-MfSupervised -Handle $supH11 -DeadlineSec 30
+$supR11b = Wait-MfSupervised -Handle $supH11 -DeadlineSec 1
+$supR11c = Stop-MfSupervised -Handle $supH11
+Test-Fn 'SUP-11' 'supervision: the command own exit 124 is class EXITED (not a timeout class); a second Wait/Stop on the same handle is refused as CLOSED / 126 without touching any handle' { ($supR11.Class -eq 'EXITED') -and ($supR11.Code -eq 124) -and ($supR11b.Class -eq 'CLOSED') -and ($supR11c.Class -eq 'CLOSED') } 'supervise'
+# SMP-3: one malformed row (cut by a kill) is skipped and never discards the other rows
+$smpBad = Join-Path $smpDir "sampler-badrow-$smpMarker.ps1"
+Set-Content -LiteralPath $smpBad -Value @('param([string]$OutFile, [int]$IntervalMs, [int]$MaxSeconds)', "Set-Content -LiteralPath `$OutFile -Value 'unix_ms,cpu_pct,disk_busy_pct,disk_queue,disk_bytes_s,pages_s,avail_mb,test_cpu_s,bg_cpu_pct'", '$n = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()', 'Add-Content -LiteralPath $OutFile -Value "$n,10.0,1.0,0.0,1000,100,17000,0.50,0.0"', 'Add-Content -LiteralPath $OutFile -Value "$n,abc"', 'Add-Content -LiteralPath $OutFile -Value "$n,20.0,1.0,0.0,1000,100,17000,0.50,0.0"', 'Start-Sleep -Seconds 600')
+$smpH3 = Start-MfSampler -ScriptFile $smpBad -CsvFile (Join-Path $smpDir 'c.csv') -IntervalMs 500 -MaxSeconds 600
+$smpSw0.Restart(); while ($smpSw0.Elapsed.TotalSeconds -lt 30 -and (@(Get-Content -LiteralPath (Join-Path $smpDir 'c.csv') -ErrorAction SilentlyContinue).Count -lt 4)) { Start-Sleep -Milliseconds 200 }
+$smpS3 = Stop-MfSampler -Handle $smpH3
+Start-Sleep -Milliseconds 500
+Test-Fn 'SMP-3' 'sampler data: a malformed row is skipped, the two valid rows are kept (not discarded as NO-DATA), and the sampler is ended' { ($smpS3.Rows -eq 2) -and ($smpS3.State -eq 'OK') -and ($smpS3.Samples[1].Cpu -eq 20.0) -and ((& $smpMarked) -eq 0) } 'sampler'
+# The wiring of timing-gate.ps1 itself, against a STUB command in place of cargo (-CargoPath / -EvidenceDir are test hooks): a failing build, a hanging run and a run that
+# printed passing results and then hung must all be FAIL (exit 1, never PASS, never BLOCKED); the positive control proves the stub path can pass.
+$tgDir = Join-Path $gtDir 'tg'; New-Item -ItemType Directory -Force -Path $tgDir | Out-Null
+$tgPass = @($script:MfExpectedTimingTests | ForEach-Object { "echo test $($_.name) ... ok" }) + @('echo test result: ok. 4 passed; 0 failed; 0 ignored')
+function New-MfStubCargo([string]$Name, [string[]]$BuildLines, [string[]]$RunLines) {
+    $p = Join-Path $tgDir "$Name.cmd"
+    Set-Content -LiteralPath $p -Encoding ascii -Value (@('@echo off', 'echo %* | findstr /C:"--no-run" >nul', 'if %errorlevel%==0 goto build', 'goto run', ':build') + $BuildLines + @(':run') + $RunLines)
+    $p
+}
+function Invoke-MfTimingStub([string]$Stub, [string]$Tag, [string]$Sampler = '') {
+    $ed = Join-Path $tgDir "ev-$Tag"
+    $sargs = if ($Sampler) { @('-SamplerScript', $Sampler) } else { @() }
+    $o = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'timing-gate.ps1') -Root $Root -CargoPath $Stub -EvidenceDir $ed -BuildDeadlineSec 30 -RunDeadlineSec 4 @sargs 2>&1 | Out-String
+    @{ Code = $LASTEXITCODE; Out = $o; Dir = $ed }
+}
+$tg1 = Invoke-MfTimingStub (New-MfStubCargo 'pass' @('exit /b 0') ($tgPass + @('exit /b 0'))) 'pass'
+Test-Fn 'TG-1' 'timing-gate wiring (stub command, positive control): build ok + all four tests passed -> exit 0 and a PASS line' { ($tg1.Code -eq 0) -and ($tg1.Out -match 'TIMING debug\s+PASS') } 'timing-gate'
+$tg2 = Invoke-MfTimingStub (New-MfStubCargo 'buildfail' @('echo error: stub build failure 1>&2', 'exit /b 1') ($tgPass + @('exit /b 0'))) 'buildfail'
+Test-Fn 'TG-2' 'timing-gate wiring: a failing build -> exit 1, FAIL, the build error is in the report and its output is KEPT as evidence (even though the stub would have printed passing tests)' { ($tg2.Code -eq 1) -and ($tg2.Out -match 'TIMING debug\s+FAIL') -and ($tg2.Out -notmatch 'TIMING debug\s+PASS') -and ($tg2.Out -match 'stub build failure') -and (@(Get-ChildItem -LiteralPath $tg2.Dir -Filter 'timing-debug-*build.err' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }).Count -eq 1) } 'timing-gate'
+$tg3 = Invoke-MfTimingStub (New-MfStubCargo 'hang' @('exit /b 0') @('ping -n 60 127.0.0.1 >nul', 'exit /b 0')) 'hang'
+Test-Fn 'TG-3' 'timing-gate wiring: a run that hangs past its deadline -> bounded (killed), exit 1, FAIL naming the timeout, never PASS or BLOCKED' { ($tg3.Code -eq 1) -and ($tg3.Out -match 'TIMING debug\s+FAIL') -and ($tg3.Out -match 'TIMEOUT-KILLED') } 'timing-gate'
+$tg4 = Invoke-MfTimingStub (New-MfStubCargo 'passhang' @('exit /b 0') ($tgPass + @('ping -n 60 127.0.0.1 >nul', 'exit /b 0'))) 'passhang'
+Test-Fn 'TG-4' 'timing-gate wiring: all four tests printed as passed but the command then hung past its deadline -> still FAIL (a timeout is never a pass, whatever the output claims)' { ($tg4.Code -eq 1) -and ($tg4.Out -match 'TIMING debug\s+FAIL') -and ($tg4.Out -notmatch 'TIMING debug\s+PASS') -and ($tg4.Out -match 'TIMEOUT-KILLED') } 'timing-gate'
+$tg5sw = [Diagnostics.Stopwatch]::StartNew()
+$tg5 = Invoke-MfTimingStub (New-MfStubCargo 'pass2' @('exit /b 0') ($tgPass + @('exit /b 0'))) 'smpsilent' $smpSilent
+Test-Fn 'TG-5' 'timing-gate wiring (L-281): a sampler that hangs does not block or change the gate - tests passed -> still PASS in bounded time, the stalled sampler is reported in the line, nothing left' { ($tg5sw.Elapsed.TotalSeconds -lt 90) -and ($tg5.Code -eq 0) -and ($tg5.Out -match 'TIMING debug\s+PASS') -and ($tg5.Out -match 'sampler NO-DATA') -and ((& $smpMarked) -eq 0) } 'timing-gate'
+$tg6 = Invoke-MfTimingStub (New-MfStubCargo 'hang2' @('exit /b 0') @('ping -n 60 127.0.0.1 >nul', 'exit /b 0')) 'smpsilent2' $smpSilent
+Test-Fn 'TG-6' 'timing-gate wiring (L-281): a hanging run AND a hanging sampler -> still bounded by the run deadline, exit 1, FAIL naming the timeout, never PASS, nothing left' { ($tg6.Code -eq 1) -and ($tg6.Out -match 'TIMING debug\s+FAIL') -and ($tg6.Out -notmatch 'TIMING debug\s+PASS') -and ($tg6.Out -match 'TIMEOUT-KILLED') -and ((& $smpMarked) -eq 0) } 'timing-gate'
+$tg7 = Invoke-MfTimingStub (New-MfStubCargo 'own124' @('exit /b 0') ($tgPass + @('exit /b 124'))) 'own124'
+Test-Fn 'TG-7' 'timing-gate wiring (L-281 review): a run that ends ITSELF with exit code 124 is a FAIL (tests did not all pass) but is NOT described as a supervisor timeout' { ($tg7.Code -eq 1) -and ($tg7.Out -match 'TIMING debug\s+FAIL') -and ($tg7.Out -notmatch 'a timeout is a failure') } 'timing-gate'
+# Task 038 (L-204): the failure digest of quality.ps1 (full output kept in a log, failing tests and panic lines named); informational, it cannot change a status.
+Test-Fn 'QF-1' 'failure evidence (L-204): a failed test run keeps its FULL output in a log and the detail names the failing tests and the panic line with the message after it' { $null = Invoke-Expression (& $qFn 'Get-FailureDigest').Extent.Text; $env:MF_GATE_EVIDENCE_DIR = Join-Path $gtDir 'ev'; try { $o = "test a::ok ... ok`ntest scanner::bad_one ... FAILED`ntest userdata::bad_two ... FAILED`nthread 'scanner::bad_one' (1) panicked at crates/x.rs:1:1:`nboom`n"; $d = Get-FailureDigest 'Q-07' @{ Code = 101; Out = $o } } finally { Remove-Item Env:MF_GATE_EVIDENCE_DIR -ErrorAction SilentlyContinue }; $log = @(Get-ChildItem -LiteralPath (Join-Path $gtDir 'ev') -Filter 'Q-07-*-exit101.log'); ($d -match 'failing tests \(2\): scanner::bad_one, userdata::bad_two') -and ($d -match 'panicked at.*// boom') -and ($log.Count -eq 1) -and ((Get-Content -LiteralPath $log[0].FullName -Raw) -match 'boom') } 'quality-evidence'
 $timRoot = Join-Path $work '_timing-limits'
 foreach ($rel in @('crates/library/tests/views_scale.rs', 'crates/library/tests/org_scale.rs')) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent (Join-Path $timRoot $rel)) | Out-Null; Copy-Item -LiteralPath (Join-Path $Root $rel) -Destination (Join-Path $timRoot $rel) -Force }
 Test-Fn 'TIM-12' 'timing limits: the real test sources carry exactly the registered limits (150 ms / 400 ms) and #[ignore] -> no problem (positive control)' { @(Get-MfTimingLimitProblems -Root $timRoot).Count -eq 0 }

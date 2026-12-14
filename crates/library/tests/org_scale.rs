@@ -168,8 +168,19 @@ fn rule_q(r: &Rule) -> ClipQuery {
 }
 
 fn run_scale(n: i64, limit_ms: f64) {
+    let mut tlog = common::TimingLog::new(&format!("org_scale-{n}"));
+    let (w0, t0) = (common::TimingLog::wall_ms(), Instant::now());
     let (_t, db) = build(n);
+    tlog.record("setup: build data", 0, w0, t0.elapsed().as_secs_f64() * 1e3);
+    let (w0, t0) = (common::TimingLog::wall_ms(), Instant::now());
     let r = Reader::open(&db).expect("reader");
+    tlog.record(
+        "setup: open reader",
+        0,
+        w0,
+        t0.elapsed().as_secs_f64() * 1e3,
+    );
+    tlog.flush();
     let count = |f: &dyn Fn(i64) -> bool| (1..=n).filter(|i| f(*i)).count() as i64;
     let ids = |t: i64| Rule::Cond(Cond::Tags(TagMode::Any, vec![t]));
     let threshold = size(n / 2);
@@ -272,16 +283,19 @@ fn run_scale(n: i64, limit_ms: f64) {
         let mut ms = Vec::new();
         let mut rows = 0;
         let mut group_sum = 0;
-        for _ in 0..REPEATS {
+        for rep in 0..REPEATS {
+            let wall = common::TimingLog::wall_ms();
             let t = Instant::now();
             let total = r.count(q).expect("count");
             let page = r.page(q, 0, 100).expect("page");
             let groups = r.group_counts(q).expect("groups");
             ms.push(t.elapsed().as_secs_f64() * 1e3);
+            tlog.record(name, rep, wall, *ms.last().expect("just pushed"));
             rows = total;
             group_sum = groups.iter().map(|g| g.clips).sum::<i64>();
             assert!(page.len() <= 100);
         }
+        tlog.flush(); // after the repetitions of this variant, before any assertion
         assert_eq!(rows, *expected, "{n} records, '{name}': count");
         if q.group_by.is_some() {
             assert_eq!(

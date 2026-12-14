@@ -412,15 +412,32 @@ fn long_paths_work() {
     assert!(rows[0].path.len() > 400);
 }
 
+/// Task 038 (L-271): the settle rule is decided by `paths::is_unsettled` (pure function, boundaries tested in its unit tests). This is the REAL scan with the
+/// real state transition. The age of the file is set EXPLICITLY after the folder is added and the window is configured through the existing public
+/// `ScanOptions::settle_ms` (production default 2000 ms unchanged), so the result no longer depends on how fast SQLite opens or the folder is added:
+/// 10 s old inside a 600 s window = still being written (about 590 s of margin); later 3600 s old = settled.
+fn scan_with_settle(lib: &mut Library, id: i64, settle_ms: i64) -> library::ScanReport {
+    let opts = ScanOptions {
+        settle_ms,
+        ..ScanOptions::default()
+    };
+    lib.scan_folder(id, &opts, &CancelToken::new(), &mut |_| {})
+        .expect("scan")
+}
+
 #[test]
 fn files_modified_moments_ago_are_recorded_but_probed_later() {
+    const WINDOW_MS: i64 = 600_000;
     let t = TestDir::new("scan-unsettled");
     let root = t.join("media");
     std::fs::create_dir_all(&root).expect("mkdir");
-    std::fs::write(root.join("fresh.mp4"), good_mp4(60)).expect("write"); // modified just now, as if still being recorded
+    let file = root.join("fresh.mp4");
+    std::fs::write(&file, good_mp4(60)).expect("write");
     let (mut lib, db) = open(&t);
     let f = lib.add_folder(&root, true, None).expect("add");
-    let r = scan(&mut lib, f.id);
+    // the age is set AFTER the setup: modified 10 s ago, as if still being recorded
+    set_age(&file, 10);
+    let r = scan_with_settle(&mut lib, f.id, WINDOW_MS);
     assert_eq!(
         (r.progress.unsettled, r.progress.new),
         (1, 1),
@@ -428,9 +445,34 @@ fn files_modified_moments_ago_are_recorded_but_probed_later() {
         r.progress
     );
     assert_eq!(all(&db)[0].meta_state, MetaState::Pending);
-    set_age(&root.join("fresh.mp4"), 3600);
+    // still inside the window: recorded again, not probed
+    let r = scan_with_settle(&mut lib, f.id, WINDOW_MS);
+    assert_eq!(r.progress.unsettled, 1, "{:?}", r.progress);
+    assert_eq!(all(&db)[0].meta_state, MetaState::Pending);
+    // 3600 s old: settled in the same window, probed now
+    set_age(&file, 3600);
+    let r = scan_with_settle(&mut lib, f.id, WINDOW_MS);
+    assert_eq!(r.progress.changed, 1, "{:?}", r.progress);
+    assert_eq!(all(&db)[0].meta_state, MetaState::Complete);
+}
+
+#[test]
+fn a_file_aged_beyond_the_default_window_is_probed_by_the_default_scan() {
+    // the production default the tests above replace by an explicit window
+    assert_eq!(ScanOptions::default().settle_ms, 2000);
+    // production defaults (settle 2000 ms): a file written long ago is never held back
+    let t = TestDir::new("scan-settled-default");
+    let root = t.join("media");
+    write_aged(&root.join("old.mp4"), &good_mp4(60), 3600);
+    let (mut lib, db) = open(&t);
+    let f = lib.add_folder(&root, true, None).expect("add");
     let r = scan(&mut lib, f.id);
-    assert_eq!(r.progress.changed, 1);
+    assert_eq!(
+        (r.progress.unsettled, r.progress.new),
+        (0, 1),
+        "{:?}",
+        r.progress
+    );
     assert_eq!(all(&db)[0].meta_state, MetaState::Complete);
 }
 

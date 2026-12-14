@@ -93,6 +93,27 @@ function Invoke-Cargo([string[]]$CargoArgs) {
     $out = & cargo @CargoArgs 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Out = $out }
 }
+# Task 038 (L-204): evidence of a FAILED test run. The old detail kept only the last lines of the output, so which tests failed and why was lost (the L-204
+# failure of Task 026 is unexplained for that reason). The FULL output of a failed run goes to a log (perf-results/ is git-ignored; MF_GATE_EVIDENCE_DIR overrides)
+# and the detail names the failing tests and the first panic lines. Informational only: it never changes a status or an exit code.
+function Get-FailureDigest([string]$Name, [hashtable]$Result) {
+    try {
+        $failed = @([regex]::Matches($Result.Out, '(?m)^test (\S+) \.\.\. FAILED') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        $panics = @([regex]::Matches($Result.Out, "(?m)^thread '[^']*' .*panicked at .*(?:\r?\n.*)?") | Select-Object -First 3 | ForEach-Object { ($_.Value.Trim() -replace '\s*\r?\n\s*', ' // ') })
+        $dir = if ($env:MF_GATE_EVIDENCE_DIR) { $env:MF_GATE_EVIDENCE_DIR } else { Join-Path (Get-Location) 'perf-results/gate-evidence' }
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $log = Join-Path $dir ("$Name-$(Get-Date -Format 'yyyyMMdd-HHmmss')-exit$($Result.Code).log")
+        Set-Content -LiteralPath $log -Value $Result.Out -Encoding utf8
+        $parts = @()
+        if ($failed.Count) { $parts += "failing tests ($($failed.Count)): $(($failed | Select-Object -First 12) -join ', ')$(if ($failed.Count -gt 12) { ', ...' })" }
+        if ($panics.Count) { $parts += "panics: $($panics -join ' || ')" }
+        $parts += "full output: $(Split-Path -Leaf $log)"
+        return ($parts -join ' ; ')
+    } catch { return "(failure digest unavailable: $($_.Exception.Message))" }
+}
+# Task 038: the verdict lines of timing-gate.ps1 ("TIMING <profile> <verdict> ..."). The informational "TIMING-DETAIL ..." stall lines are NOT verdict lines: counting
+# them made a passing run with a reported stall look like a duplicated profile (review finding of Task 038).
+function Get-MfTimingReportLines([string]$Out) { @($Out -split "`r?`n" | Where-Object { $_ -match '^TIMING\s' }) }
 function Tail([string]$s, [int]$n = 6) { (($s -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last $n) -join ' | ' }
 function Blocked-NoCargo { @{ Status = 'BLOCKED'; Detail = 'cargo not found (Rust toolchain missing; install requires the owner consent, docs/ENVIRONMENT.md)' } }
 
@@ -171,6 +192,7 @@ Add-Check 'Q-07' 'tests (workspace, debug: unit + integration + harness end-to-e
     if (-not $cargoOk) { return Blocked-NoCargo }
     $r = Invoke-Cargo @('test', '--workspace', '--locked')
     $passed = ([regex]::Matches($r.Out, 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+    if ($r.Code -ne 0) { return @{ Status = 'FAIL'; Detail = "$(Get-FailureDigest 'Q-07' $r) ; tail: $(Tail $r.Out 6)" } }
     if ($r.Code -eq 0 -and $passed -gt 0) { @{ Status = 'PASS'; Detail = "$passed tests passed" } } elseif ($r.Code -eq 0) { @{ Status = 'FAIL'; Detail = 'cargo test succeeded but ran 0 tests (a gate with no tests is not a pass)' } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 8) } }
 } 'cargo test --workspace --locked'
 
@@ -191,6 +213,7 @@ Add-Check 'Q-10' 'tests (workspace, release)' $full $true {
     if (-not $cargoOk) { return Blocked-NoCargo }
     $r = Invoke-Cargo @('test', '--workspace', '--release', '--locked')
     $passed = ([regex]::Matches($r.Out, 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+    if ($r.Code -ne 0) { return @{ Status = 'FAIL'; Detail = "$(Get-FailureDigest 'Q-10' $r) ; tail: $(Tail $r.Out 6)" } }
     if ($r.Code -eq 0 -and $passed -gt 0) { @{ Status = 'PASS'; Detail = "$passed tests passed" } } else { @{ Status = 'FAIL'; Detail = (Tail $r.Out 8) } }
 } 'cargo test --workspace --release --locked'
 
@@ -333,7 +356,7 @@ Add-Check 'Q-22' 'controlled timing tests: sequential, machine load measured (sc
     $targs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'timing-gate.ps1'), '-Root', $Root)
     if ($full) { $targs += '-Release' }
     $o = & pwsh @targs 2>&1 | Out-String; $c = $LASTEXITCODE
-    $lines = @($o -split "`r?`n" | Where-Object { $_ -match '^TIMING' })
+    $lines = @(Get-MfTimingReportLines $o)
     $d = ($lines -join ' | ')
     if (-not $d) { $d = Tail $o 3 }
     # completeness (review R-16): every expected profile reported exactly once, whatever the exit code says
