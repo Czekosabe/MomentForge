@@ -80,3 +80,7 @@ Zakres do decyzji koordynatora: diagnostyka utraty i powtarzania klatek na trasi
 ## 11. Retrospektywa
 
 1. Największa wartość: wykrycie, że reguła L-271 jest identyczna, co pozwoliło na wydzielenie bez zmiany zachowania. 2. Pierwszy przebieg instrumentowany ujawnił dwie wady własnego próbnika — dlatego walidacja narzędzia przed wnioskami. 3. Przegląd niezależny znalazł fałszywy FAIL Q-22 wywołany informacyjnym wyjściem — informacyjne dane nie mogą dzielić formatu z werdyktem. 4. Wrapper ledgera nie przekazuje wyjścia ani kodu skryptu wewnętrznego — kroki zapisują własne `.exit`. 5. Escape'y w skryptach generujących pliki (`\t`, `\r`) łatwo ulegają zniekształceniu — kontrola znaków sterujących po edycji.
+
+## 12. Akceptacja i publikacja (2026-12-14, D-272)
+
+Koordynator zaakceptował Task 038 i opublikował zakres jako commit 36 `23902fa` (`test: harden quality gates and diagnostic supervision`; HEAD = `origin/main` = zdalne `main`). Zaakceptowano D-270, rozwiązanie L-271, poprawę obserwowalności bramek i rozliczenie dwóch głównych luk L-281 (D-271). **Otwarte pozostają L-204, L-228, L-268 i L-279.** Wcześniejsze FAIL, ograniczenia i zamrożone dowody zachowane. Wznowienie Task 039 zweryfikowało: ContentHash `0CA63F78…CCE7`, migawka `chk-task038-final2-20261214` (skrót zawartości `703408b5fb92`), integralność zamrożonych generacji (390 artefaktów, 87 generacji) — `perf-results/task039/resume/resume-check.log`. Dalszy zakres: [Task 039](CAPTURE_STABILIZATION_TASK039.md).
