@@ -16,10 +16,11 @@ use crate::audio::{self, AudioFeed, AudioTrackReport, TrackControl};
 use crate::encode::{EncoderConfig, MuxSpec, VideoEncoder, VideoEncoderKind, mux_segment};
 use crate::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use crate::queue::{BoundedQueue, OverflowPolicy, PopResult, PushResult, QueueStats};
-use crate::segments::{LedgerLimits, SegmentLedger};
+use crate::segments::{LedgerLimits, Phase, SegmentLedger};
 use crate::session::{
     Event, Session, SessionPolicy, SourceBinding, SourceStats, State, StopReason,
 };
+use crate::startup::{self, Mark, StartupClock, StartupPhase, StartupReport};
 use crate::synthetic::{self, ToneTrack};
 use crate::time::Fps;
 use crate::trace::{self, Stage};
@@ -78,6 +79,9 @@ pub struct SyntheticConfig {
     pub helper_dies_after_frames: Option<u64>,
     /// How long one frame write may block before the stuck helper is terminated (0 = the default of the encoder module).
     pub encoder_stall_ms: u64,
+    /// How long the encoder's start-up may take (a valid file header after the priming picture; 0 = 20 s, [`DEFAULT_ENCODER_READY_MS`]); tests set a short
+    /// one (Task 041, ADR 0071).
+    pub encoder_ready_ms: u64,
     /// Fault injection (Task 026 final verification): every audio track file accepts this many bytes, then each write fails with "storage full".
     /// A controlled stand-in for a full volume: the real disk is never filled.
     pub audio_write_limit_bytes: Option<u64>,
@@ -307,6 +311,9 @@ pub struct SyntheticReport {
     pub audio_tracks: Vec<AudioTrackReport>,
     /// Live sources: the moment of output slot 0 (the origin of the timeline of the file), for measurements against an external clock.
     pub origin: Option<Instant>,
+    /// Live sources (Task 041, ADR 0071): the measured start-up, step by step. `arm_ms` stays as it was; here the sum is split and the moment of the
+    /// published time axis ("recording") is stamped.
+    pub startup: StartupReport,
 }
 
 impl SyntheticReport {
@@ -476,6 +483,7 @@ fn run_inner(
         }
     };
     let started = Instant::now();
+    let clock = Arc::new(StartupClock::new(started));
     let me = proc_job::ProcessIdentity::current();
     let live = feed.is_some();
     let source = match &feed {
@@ -509,6 +517,11 @@ fn run_inner(
         max_bytes: u64::MAX,
         max_duration_ms: u64::MAX,
     });
+    // Task 041 (L-291): a live session is "preparing" until the time axis exists; what it leaves before that is warm-up material, never a clip. The
+    // manifest says so on disk from the first moment (a crash in the preparation must not leave something a recovery would rebuild into a clip).
+    if live {
+        ledger.set_phase(Phase::Preparing);
+    }
     let started_ledger = ledger.open_segment("seg-000000.mp4").and_then(|seg| {
         ledger
             .save_manifest(&cfg.manifest_path(), &cfg.session)
@@ -535,7 +548,10 @@ fn run_inner(
         log: cfg.out_dir.join("encoder.log"),
     };
     let mut encoder = match VideoEncoder::start(&enc_cfg) {
-        Ok(e) => e,
+        Ok(e) => {
+            clock.mark(Mark::Spawn);
+            e
+        }
         Err(e) => {
             let _ = session.apply(Event::Fault(e.to_string()), 0);
             // nothing was recorded: remove what this call has just created (checked above not to exist before)
@@ -547,6 +563,7 @@ fn run_inner(
     if cfg.encoder_stall_ms != 0 {
         encoder.set_stall_ms(cfg.encoder_stall_ms);
     }
+    let stall_limit = encoder.stall_limit_handle();
     let _ = session.apply(Event::Started, 0);
 
     let policy = if cfg.paced {
@@ -624,12 +641,24 @@ fn run_inner(
         let cfg = cfg.clone();
         let (planned, pool) = (Arc::clone(&planned), Arc::clone(&pool));
         let origin = Arc::clone(&origin);
+        let clock = Arc::clone(&clock);
+        let stall_limit = Arc::clone(&stall_limit);
         std::thread::spawn(move || -> ProducerOut {
             // the writer must never wait for a producer that is gone, even when it panics
             let _close_on_exit = CloseOnDrop(Arc::clone(&queue));
             if let Some(feed) = feed {
                 return live_producer(
-                    feed, &cfg, &queue, &stop, &ready, &ctl_tx, &planned, pool, &origin,
+                    feed,
+                    &cfg,
+                    &queue,
+                    &stop,
+                    &ready,
+                    &ctl_tx,
+                    &planned,
+                    pool,
+                    &origin,
+                    &clock,
+                    &stall_limit,
                 );
             }
             let mut t0 = Instant::now();
@@ -817,6 +846,15 @@ fn run_inner(
                 }
                 if result.is_ok() {
                     result = write_one(&frame.data, &mut encoder, &mut written, &mut audio_pos);
+                    // start-up stamps (first-wins, one atomic each): the priming picture is in the helper's pipe; the first picture after it too
+                    if result.is_ok() {
+                        if written >= 1 {
+                            clock.mark(Mark::FirstWriteDone);
+                        }
+                        if written >= 2 {
+                            clock.mark(Mark::FirstSlotWritten);
+                        }
+                    }
                     // the picture before this one is no longer needed for gap filling: its buffer goes back to the source (live sources only)
                     if let Some(old) = last.replace(frame.data)
                         && live
@@ -863,12 +901,33 @@ fn run_inner(
         }
     }
 
+    let ready_limit = if cfg.encoder_ready_ms != 0 {
+        Duration::from_millis(cfg.encoder_ready_ms)
+    } else {
+        Duration::from_millis(DEFAULT_ENCODER_READY_MS)
+    };
     'outer: loop {
         if !encoder_ready.load(Ordering::Relaxed) {
-            if fs::metadata(cfg.part_path()).is_ok_and(|m| m.len() > 0) {
+            // ready = the helper's own output proves its encoder is open: a valid file header (ADR 0071); a started process, a first picture and an
+            // accepted pipe write prove nothing (the encoder opens only after the first picture, and a write only blocks until it did)
+            if startup::header_is_valid(&cfg.part_path()) && encoder.is_running() {
+                clock.mark(Mark::HelperReady);
                 encoder_ready.store(true, Ordering::Relaxed);
-            } else if started.elapsed() > Duration::from_secs(20) {
-                fault = Some("the encoder helper did not open its output within 20 s".into());
+            } else if clock.get(Mark::FirstWriteDone).is_some_and(|us| {
+                started.elapsed().saturating_sub(Duration::from_micros(us)) > ready_limit
+            }) {
+                // measured from the moment the priming picture was in the helper's pipe: the time the source needs for its first picture is its own
+                // (bounded) limit in the producer
+                fault = Some(format!(
+                    "the encoder helper did not write a valid file header (encoder start-up) within {} ms",
+                    ready_limit.as_millis()
+                ));
+                break 'outer;
+            } else if started.elapsed() > ready_limit + Duration::from_secs(35) {
+                // the last resort, whatever happened before the priming picture reached the pipe (first-picture limit 15 s + write stall 20 s + start-up
+                // limit): a start-up never waits for ever, even if a later change broke the order of the priming picture and the wait
+                fault =
+                    Some("the recording did not start (encoder start-up never completed)".into());
                 break 'outer;
             }
         }
@@ -1037,6 +1096,7 @@ fn run_inner(
         video_ns,
         audio_tracks: Vec::new(),
         origin: origin.get().copied(),
+        startup: clock.snapshot(),
     };
 
     if crashed {
@@ -1049,8 +1109,15 @@ fn run_inner(
 
     // ---------------- orderly stop
     let end_ms = timeline_ms(written);
-    // the helper is closed first: its log may say that it could not write because the volume is full
-    let out = encoder.finish(Duration::from_secs(60));
+    // the helper is closed first: its log may say that it could not write because the volume is full. A helper that never proved itself ready (no valid
+    // header) holds at most the priming picture: a stop or failure in the preparation does not wait for it as for an encoder that is flushing a recording
+    // (Task 041, L-285: a hung start-up would otherwise keep the cancelled start for the full minute); it is then ended through its Job Object.
+    let finish_wait = if encoder_ready.load(Ordering::Relaxed) {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_millis(CANCEL_FINISH_MS)
+    };
+    let out = encoder.finish(finish_wait);
     report.audio_tracks = join_audio(audio_worker, &mut fault);
     // a track written beyond the end of the video (its source was lost and the video timeline was not filled) is cut back to the video's length
     for (rep, path) in report.audio_tracks.iter().zip(cfg.pcm_paths()) {
@@ -1118,7 +1185,36 @@ fn run_inner(
         ));
     }
 
-    if report.encoder_exit == Some(0) && cfg.part_path().exists() {
+    // Task 041 (L-291): a live session that never reached the time axis recorded NOTHING. Its file holds the priming picture (and no more): it is not
+    // published under the name of a recording, so no library, scanner or restart can ever show it as a clip. The files removed are exactly the ones THIS
+    // call created (the folder was checked to hold none of them before; a foreign or earlier file is never in this list), decided by the proof that the
+    // session never recorded - not by a name, a duration or a number of pictures. The manifest is written first: a crash between the steps leaves
+    // material that is classified as preparation-only, never as a recoverable recording.
+    let never_recorded = live && !report.startup.reached_recording();
+    if !never_recorded {
+        // the session recorded (or is not a live one): its manifest must say so when the segment is closed below
+        ledger.set_phase(Phase::Recording);
+    }
+    if never_recorded {
+        ledger.set_phase(Phase::NeverRecorded);
+        match ledger.save_manifest(&cfg.manifest_path(), &cfg.session) {
+            Ok(()) => {
+                let _ = fs::remove_file(cfg.part_path());
+                for p in cfg.pcm_paths() {
+                    let _ = fs::remove_file(p);
+                }
+                if captured {
+                    let _ = fs::remove_file(&fmt_path);
+                }
+            }
+            Err(e) => {
+                // the manifest could not say it: nothing is removed (the safe direction), and the fault is told
+                report.fault.get_or_insert_with(|| {
+                    format!("the manifest could not record that the session never recorded: {e}")
+                });
+            }
+        }
+    } else if report.encoder_exit == Some(0) && cfg.part_path().exists() {
         // an error here (the remux could not even run, or the manifest could not be written) is NOT returned early: the report, the state machine
         // and the intermediates stay consistent, and nothing is called finished
         let mux = mux_segment(&MuxSpec {
@@ -1194,7 +1290,7 @@ fn run_inner(
         }
     }
     let _ = session.apply(
-        if report.finalized {
+        if report.finalized || (never_recorded && report.fault.is_none()) {
             Event::Finalized
         } else {
             Event::Fault(
@@ -1249,6 +1345,17 @@ fn send_important(ctl_tx: &mpsc::SyncSender<Ctl>, stop: &AtomicBool, msg: Ctl) {
     }
 }
 
+/// Rewrites the manifest of a live session once the time axis exists: the phase line disappears (a manifest without it means "recording").
+fn mark_recording(cfg: &SyntheticConfig) -> Result<(), RecError> {
+    let limits = LedgerLimits {
+        max_bytes: u64::MAX,
+        max_duration_ms: u64::MAX,
+    };
+    let (mut ledger, session) = SegmentLedger::load_manifest(&cfg.manifest_path(), limits)?;
+    ledger.set_phase(Phase::Recording);
+    ledger.save_manifest(&cfg.manifest_path(), &session)
+}
+
 /// The producer of a live source: it acts as the CFR clock. The first picture is slot 0 and is handed to the encoder at once (the helper opens when it
 /// receives it); the clock starts when the helper is ready. From then on, at every slot boundary the NEWEST picture received since the previous boundary
 /// is queued as that slot (older ones of the same slot are counted as superseded); a slot without a new picture queues nothing and the writer fills it
@@ -1264,6 +1371,8 @@ fn live_producer(
     planned: &AtomicU64,
     pool: Arc<BufferPool>,
     origin: &OnceLock<Instant>,
+    clock: &StartupClock,
+    stall_limit: &AtomicU64,
 ) -> ProducerOut {
     let mut out = ProducerOut::default();
     let ms = |f: u64| cfg.fps.frame_start_ns(f) / 1_000_000;
@@ -1278,6 +1387,7 @@ fn live_producer(
         planned.store(0, Ordering::Relaxed);
         return finish(out, feed.as_ref());
     }
+    clock.mark(Mark::Begin);
     // What the source reports before the clock runs (while the first picture is awaited, the encoder opens and the phase is found) is NOT dropped: it is
     // forwarded to the session as soon as the timeline exists (None = source lost, Some(b) = a source with binding b is visible). Bounded: only the last 32 count.
     let mut early: Vec<Option<crate::session::SourceBinding>> = Vec::new();
@@ -1293,7 +1403,10 @@ fn live_producer(
             return finish(out, feed.as_ref());
         }
         match feed.next(Duration::from_millis(20)) {
-            FeedEvent::Picture { data, .. } => break data,
+            FeedEvent::Picture { data, .. } => {
+                clock.mark(Mark::FirstPicture);
+                break data;
+            }
             FeedEvent::End => {
                 planned.store(0, Ordering::Relaxed);
                 return finish(out, feed.as_ref());
@@ -1331,16 +1444,44 @@ fn live_producer(
             return finish(out, feed.as_ref());
         }
     }
-    // the clock starts when the helper has opened its output; what the source delivered meanwhile is not part of the recording (counted)
+    // Start-up phase 2 (ADR 0071): the priming picture is in the encoder's pipe, the encoder opens. It needs that picture to open, so the picture goes
+    // BEFORE the wait below; waiting for readiness first would wait for a helper that waits for us.
+    feed.phase(StartupPhase::EncoderInitializing, clock.elapsed_us());
+    // the clock starts when the helper has proven itself ready (valid file header); what the source delivers meanwhile is not part of the recording
+    // (counted as warm-up). The source is polled while waiting, so that a stop, a loss or the end of the source during the preparation is seen at once
+    // (before Task 041 the wait did not look at the source at all: a stop during the encoder's start-up was only noticed after it, up to the 20 s limit).
+    let mut ended = false;
+    // the newest warm-up picture is held back (L-223, see `WarmUp`); all others are returned and counted
+    let mut warm = WarmUp::default();
     while !ready.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(1));
+        match feed.next(Duration::from_millis(5)) {
+            FeedEvent::Picture { data, at } => warm.discard(data, at, &pool),
+            FeedEvent::End => {
+                ended = true;
+                break;
+            }
+            FeedEvent::Lost => note(&mut early, None),
+            FeedEvent::Returned(b) => note(&mut early, Some(b)),
+            FeedEvent::Idle => {}
+        }
+    }
+    if (ended || stop.load(Ordering::Relaxed)) && !ready.load(Ordering::Relaxed) {
+        // the preparation is cancelled while the helper has not proved itself ready: the writer may be blocked in the write of the priming picture to a helper
+        // that does not read its input; its stall limit (15 s) must not decide how long the cancel takes - the same bound as the finish of a helper that never
+        // became ready (L-289, independent review L2)
+        stall_limit.fetch_min(CANCEL_FINISH_MS, Ordering::Relaxed);
     }
     if stop.load(Ordering::Relaxed) {
+        // what was read during the wait is accounted (every delivery is in exactly one counter) and its buffers go back
+        warm.release(&pool);
+        out.warmup_discarded = warm.discarded;
         return finish(out, feed.as_ref());
+    }
+    if ready.load(Ordering::Relaxed) {
+        feed.phase(StartupPhase::EncoderReady, clock.elapsed_us());
     }
     let mut t0 = Instant::now();
     out.arm_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut ended = false;
     let mut slots = Slots {
         width: cfg.width,
         ..Slots::default()
@@ -1356,9 +1497,8 @@ fn live_producer(
     // once a stamped (stale) picture was seen, an empty read does not end the drain: more of them may still be in the source's own stages (a copy takes
     // milliseconds); only a fresh picture, the end of the source or the time/iteration bound does
     let mut stale_seen = false;
-    // the newest warm-up picture is held back (L-223, see `WarmUp`); all others are returned and counted
-    let mut warm = WarmUp::default();
-    for _ in 0..4096 {
+    // (a source that ended during the wait is not read again: its behaviour after the end is unspecified)
+    for _ in 0..(if ended { 0 } else { 4096 }) {
         if Instant::now() >= drain_until {
             break;
         }
@@ -1472,8 +1612,25 @@ fn live_producer(
             }
         }
     }
-    // slot 0 of the output is at t0: the origin of the captured audio tracks (Task 029)
-    let _ = origin.set(t0);
+    // slot 0 of the output is at t0: the origin of the captured audio tracks (Task 029). Published only when the helper proved itself ready: a source that
+    // ENDS during the preparation never got a common time axis (independent review of Task 041, M1)
+    if ready.load(Ordering::Relaxed) {
+        let _ = origin.set(t0);
+    }
+    // Start-up phase 4 (ADR 0071): the common time axis exists - the audio origin is published and content is kept against it from here. This (and not the
+    // first picture of the source, not the start of the helper process, not the wait for the pipe) is the moment the session may be called "recording".
+    // Not announced when the source ended or a stop came during the preparation: that session never recorded.
+    if !ended && !stop.load(Ordering::Relaxed) {
+        // the manifest says "recording" BEFORE anyone is told so (L-291): a crash from here on leaves material a recovery may rebuild. A manifest that
+        // cannot be written ends the start (nothing is announced; the session stays "preparing" and removes only its warm-up material).
+        if let Err(e) = mark_recording(cfg) {
+            out.error = Some(format!("the manifest could not record the start: {e}"));
+            planned.store(0, Ordering::Relaxed);
+            return finish(out, feed.as_ref());
+        }
+        clock.mark(Mark::T0Published);
+        feed.phase(StartupPhase::Recording, clock.elapsed_us());
+    }
     let total = cfg.total_frames;
     let mut k = 1u64;
     let mut ever_lost = false;
@@ -1641,6 +1798,14 @@ fn live_producer(
 
 /// How many pictures the phase alignment looks at.
 const ALIGN_PICTURES: usize = 8;
+
+/// How long a helper that never became ready is given to finish after its input was closed, when the preparation ends (a stop, the end or the loss of the
+/// source, a fault): its start-up is cancelled, not flushed (ADR 0071). A helper that is ready is waited for as before (60 s).
+pub const CANCEL_FINISH_MS: u64 = 5_000;
+
+/// How long the encoder helper may take to write a valid file header after the priming picture was delivered (ADR 0071): measured start-ups take 0.2-1.6 s
+/// (E1 and 30 recordings of Task 040); beyond this the start-up is a fault ("encoder start-up timed out"), never an endless wait.
+pub const DEFAULT_ENCODER_READY_MS: u64 = 20_000;
 
 /// Where the slot grid lies relative to the first arrival: the boundary grid is `theta + m * dt` (all in nanoseconds after the first arrival), shifted by whole
 /// slots so that the slot that is open "now" (`elapsed` after the first arrival) contains `elapsed`: `off <= elapsed < off + dt`, `off = theta (mod dt)`.
@@ -1991,6 +2156,20 @@ pub fn recover_dir(
 ) -> Result<(PathBuf, Option<i32>), RecError> {
     let out = dir.join("recovered.mp4");
     let part = dir.join("seg-000000.mp4.part");
+    // a session whose manifest says it never reached "recording" holds warm-up material only: it is never rebuilt into a clip (L-291). A folder without a
+    // manifest, with a damaged one or with one that says "recording" is recovered as before (the safe direction is to keep).
+    if let Ok((l, _)) = SegmentLedger::load_manifest(
+        &dir.join("manifest.txt"),
+        LedgerLimits {
+            max_bytes: u64::MAX,
+            max_duration_ms: u64::MAX,
+        },
+    ) && l.phase() != Phase::Recording
+    {
+        return Err(RecError(
+            "the session never reached the recording state: its files are warm-up material, not a recording".into(),
+        ));
+    }
     let pcm = pcm_paths(dir, audio_tracks);
     // a captured recording (Task 029) wrote the format of its raw tracks next to them; without that file the tracks are the synthetic mono ones
     let (sample_rate, channels) = match fs::read_to_string(dir.join(AUDIO_FORMAT_FILE)) {
@@ -2069,6 +2248,7 @@ mod tests {
             crash_after_frames: None,
             helper_dies_after_frames: None,
             encoder_stall_ms: 0,
+            encoder_ready_ms: 0,
             audio_write_limit_bytes: None,
             hold_writer_until_source_done: false,
             audio_drift_correction: true,

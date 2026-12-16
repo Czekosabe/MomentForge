@@ -474,6 +474,7 @@ fn run(a: &Args) -> Result<(bool, String), String> {
         crash_after_frames: None,
         helper_dies_after_frames: None,
         encoder_stall_ms: 0,
+        encoder_ready_ms: 0,
         audio_write_limit_bytes: None,
         hold_writer_until_source_done: false,
         audio_drift_correction: true,

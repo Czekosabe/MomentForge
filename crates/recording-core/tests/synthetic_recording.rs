@@ -5,7 +5,7 @@
 use recording_core::encode::VideoEncoderKind;
 use recording_core::pipeline::{SyntheticConfig, SyntheticReport, recover_segment, run_synthetic};
 use recording_core::recovery::{self, Action, FileClass};
-use recording_core::segments::{LedgerLimits, SegmentLedger};
+use recording_core::segments::{LedgerLimits, Phase, SegmentLedger};
 use recording_core::session::State;
 use recording_core::size::{StreamPlan, projected_bytes};
 use recording_core::time::Fps;
@@ -82,6 +82,7 @@ fn cfg(
         crash_after_frames: None,
         helper_dies_after_frames: None,
         encoder_stall_ms: 0,
+        encoder_ready_ms: 0,
         audio_write_limit_bytes: None,
         hold_writer_until_source_done: false,
         audio_drift_correction: true,
@@ -1117,6 +1118,7 @@ mod live_feed {
     use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
     use recording_core::pipeline::run_live;
     use recording_core::session::SourceBinding;
+    use recording_core::startup::StartupPhase;
     use recording_core::synthetic::fill_bgra;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -1603,8 +1605,10 @@ mod live_feed {
 
     /// Task 028 round 4 (L-223): a window that changes only while the encoder opens and is still otherwise (a capture delivers on change only). Picture 0 at
     /// once (slot 0); the pictures `during` are produced 1, 2, ... ms after it - while the encoder opens, so they are warm-up by their stamps - and come out
-    /// one per read when the recorder reads again; optionally ONE later change `after` = (milliseconds after the last of them came out, picture number),
-    /// stamped when it is delivered. Nothing else is ever delivered. A number equal to 0 in `during` is a compositor repeat of slot 0.
+    /// one per read when the recorder reads again; optionally ONE later change `after` = (milliseconds after the time axis was published, picture number),
+    /// stamped when it is delivered. The base is the `Recording` phase the recorder reports, NOT the moment the warm-up picture came out: since Task 041
+    /// (ADR 0071) the recorder polls the source while the encoder opens, so that moment is the START of the wait and a slow (cold) encoder start would
+    /// put the "later" change into the warm-up, where it is - correctly - carried as the newest warm-up picture. Nothing else is ever delivered. A number equal to 0 in `during` is a compositor repeat of slot 0.
     pub struct ArmingFeed {
         binding: SourceBinding,
         during: Vec<u32>,
@@ -1615,7 +1619,8 @@ mod live_feed {
         end_after_during: bool,
         step: usize,
         first_at: Option<Instant>,
-        read_at: Option<Instant>,
+        /// the moment the recorder reported the `Recording` phase (the common time axis is published)
+        recording_at: Option<Instant>,
         pool: Option<Arc<BufferPool>>,
         stats: FeedStats,
     }
@@ -1630,7 +1635,7 @@ mod live_feed {
                 end_after_during: false,
                 step: 0,
                 first_at: None,
-                read_at: None,
+                recording_at: None,
                 pool: None,
                 stats: FeedStats::default(),
             }
@@ -1668,9 +1673,6 @@ mod live_feed {
             let (n, at) = if self.step == 0 {
                 (0, now)
             } else if self.step <= self.during.len() {
-                if self.step == self.during.len() {
-                    self.read_at = Some(now);
-                }
                 (
                     self.during[self.step - 1],
                     first + Duration::from_millis(self.step as u64),
@@ -1678,7 +1680,12 @@ mod live_feed {
             } else if let Some((ms, n)) = self.after
                 && self.step == self.during.len() + 1
             {
-                let due = self.read_at.unwrap_or(first) + Duration::from_millis(ms);
+                // nothing later is delivered before the time axis exists: a deterministic base, whatever the speed of the encoder's start
+                let Some(axis) = self.recording_at else {
+                    std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                    return FeedEvent::Idle;
+                };
+                let due = axis + Duration::from_millis(ms);
                 if now < due {
                     std::thread::sleep((due - now).min(timeout));
                     if Instant::now() < due {
@@ -1708,6 +1715,11 @@ mod live_feed {
         }
         fn stats(&self) -> FeedStats {
             self.stats
+        }
+        fn phase(&mut self, phase: StartupPhase, _since_start_us: u64) {
+            if phase == StartupPhase::Recording {
+                self.recording_at = Some(Instant::now());
+            }
         }
     }
 }
@@ -1892,6 +1904,12 @@ fn a_stop_during_arming_or_alignment_gives_a_defined_and_accounted_result() {
                     .unwrap_or_else(|e| panic!("end at {end_ms} ms: {e}"));
                 assert_eq!(v.indices.len() as u64, r.frames_written);
             }
+        } else if !r.startup.reached_recording() && r.fault.is_none() {
+            // Task 041 (L-291): ended before the time axis - nothing is published under the name of a recording
+            assert!(
+                !c.final_path().exists() && !c.part_path().exists(),
+                "end at {end_ms} ms: warm-up material was published or left: {r:?}"
+            );
         } else {
             assert!(r.fault.is_some() || r.frames_written == 0, "{r:?}");
         }
@@ -1954,6 +1972,51 @@ fn a_live_source_is_recorded_by_the_same_recorder_and_every_stage_is_accounted_f
     );
 }
 
+/// Task 041, L-291: a live session that ended before the time axis existed recorded NOTHING: no file of the session is left under the name of a recording
+/// (and none for a recovery to rebuild), the manifest says so, nothing was refused or lost, and every delivery is accounted for.
+fn assert_never_recorded(r: &SyntheticReport, c: &SyntheticConfig) {
+    assert!(r.fault.is_none(), "fault: {:?} | {}", r.fault, r.log_tail);
+    assert_eq!(r.stop_reason, Some(StopReason::UserRequest), "{r:?}");
+    assert!(!r.startup.reached_recording(), "{r:?}");
+    assert!(!r.finalized && !r.complete(), "not a recording: {r:?}");
+    assert_eq!(r.frames_refused, 0, "{r:?}");
+    assert_eq!(
+        r.feed.delivered,
+        r.frames_offered
+            + r.frames_superseded
+            + r.frames_identical_merged
+            + r.warmup_discarded
+            + r.frames_pending_at_end
+            + r.frames_refused,
+        "every delivery is accounted for: {r:?}"
+    );
+    assert!(
+        !c.final_path().exists(),
+        "a file under the name of a recording was published: {r:?}"
+    );
+    assert!(
+        !c.part_path().exists(),
+        "the warm-up material was left behind: {r:?}"
+    );
+    assert!(
+        c.pcm_paths().iter().all(|p| !p.exists()),
+        "audio files of a session that never recorded were left behind"
+    );
+    let (l, _) = SegmentLedger::load_manifest(
+        &c.manifest_path(),
+        LedgerLimits {
+            max_bytes: u64::MAX,
+            max_duration_ms: u64::MAX,
+        },
+    )
+    .unwrap_or_else(|e| panic!("the manifest of the session is unreadable: {e}"));
+    assert_eq!(l.phase(), Phase::NeverRecorded, "the manifest must say it");
+    assert!(
+        l.segments().all(|g| !g.closed),
+        "no segment of a session that never recorded may be closed"
+    );
+}
+
 /// Task 028, L-226: the checks every early end of a live source shares - a clean, finalised recording whose file holds exactly the planned frames, in order,
 /// with every delivery accounted for and nothing of the recording left unfinished. Returns the decoded picture numbers.
 fn assert_early_end(
@@ -1978,6 +2041,8 @@ fn assert_early_end(
     assert_eq!(r.frames_refused, 0, "{r:?}");
     // the recording is finished and nothing of it is left half-done
     assert!(c.final_path().exists(), "no final file: {r:?}");
+    // Task 041 (L-291): the finished segment is closed in a manifest that says "recording" (a finished recording is never marked as warm-up)
+    assert_eq!(manifest_phase(c), Phase::Recording, "{r:?}");
     assert!(
         !c.part_path().exists(),
         "the unfinished segment was not finalised away: {r:?}"
@@ -2061,7 +2126,7 @@ fn a_live_source_can_end_the_recording_early_and_the_file_has_exactly_that_lengt
 /// Task 028, L-226: the source ends while the encoder is still starting (a controlled slow start of 1.2 s; the source ends 0.3 s after `begin`): the recording
 /// is the one picture it had (slot 0), finished cleanly - never a frozen picture stretched over a timeline the source did not live through.
 #[test]
-fn a_live_source_that_ends_before_the_encoder_is_ready_gives_a_finished_one_frame_recording() {
+fn a_live_source_that_ends_before_the_encoder_is_ready_gives_no_recording_and_no_file() {
     let Some((ffmpeg, ffprobe)) = tools() else {
         println!(
             "SYNTH|live-end-before-ready|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl"
@@ -2083,22 +2148,42 @@ fn a_live_source_that_ends_before_the_encoder_is_ready_gives_a_finished_one_fram
         "SYNTH|live-end-before-ready|arm {} ms|end {:?}|written {}|warm {}|pending {}",
         r.arm_ms, k.end_after_begin, r.frames_written, r.warmup_discarded, r.frames_pending_at_end
     );
-    // the slow start really happened and the source had ended (on its own clock) before the encoder was ready
-    // (the double's 1.2 s wait starts with the helper process, slightly before the recorder's `begun`: 1.1 s is the safe lower bound)
+    // the slow start really happened (the finalisation had to wait for the slow helper: the double's 1.2 s wait starts with the helper process, so
+    // 1.1 s is the safe lower bound of the wall time) and the source had ended (on its own clock) before the encoder was ready
     assert!(
-        r.arm_ms >= 1100,
+        r.wall_ms >= 1100,
         "the controlled slow start did not happen: {r:?}"
     );
-    let seq = assert_early_end(&r, &c, &ffmpeg, &ffprobe);
+    // Task 041 (ADR 0071): the end of the source during the encoder's start-up is SEEN AT ONCE (the wait polls the source; before, it was noticed only
+    // when the encoder was ready, up to the 20 s limit): the wait ended near the 300 ms of the script, long before the 1.2 s slow start was over,
+    // the session never published a time axis and never said "recording"
+    assert!(
+        r.arm_ms < 1000,
+        "the end of the source was not noticed during the start-up: {r:?}"
+    );
+    assert!(
+        !r.startup.reached_recording()
+            && r.startup.recording_after_ready()
+            && r.startup.is_ordered(),
+        "a session that ended in the preparation must never have been 'recording': {:?}",
+        r.startup
+    );
+    // ... and must never have published the time axis (the origin of the audio tracks): the helper was not ready (independent review of Task 041, M1)
+    assert!(
+        r.origin.is_none(),
+        "a time axis was published for a session that never became ready: {r:?}"
+    );
+    // Task 041 (L-291): the one picture it had is the encoder's priming picture: not a recording, not published, not left on disk
+    let _ = (&ffmpeg, &ffprobe);
+    assert_never_recorded(&r, &c);
     assert_eq!(r.frames_written, 1, "only slot 0 existed: {r:?}");
-    assert_eq!(seq, vec![0]);
     assert_eq!(r.frames_pending_at_end, 0, "{r:?}");
 }
 
 /// Task 028, L-226: the source ends while the recorder arms its clock (60 ms after readiness: the warm-up drain and the phase alignment take longer than that
 /// at 30 Hz - eight pictures). Defined result: slot 0 only, finished; the pictures seen while arming are accounted for (warm-up or waiting), none is recorded.
 #[test]
-fn a_live_source_that_ends_while_the_clock_is_armed_gives_a_finished_one_frame_recording() {
+fn a_live_source_that_ends_while_the_clock_is_armed_gives_no_recording_and_no_file() {
     let Some((ffmpeg, ffprobe)) = tools() else {
         println!("SYNTH|live-end-arming|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
         return;
@@ -2124,9 +2209,9 @@ fn a_live_source_that_ends_while_the_clock_is_armed_gives_a_finished_one_frame_r
         r.frames_pending_at_end,
         r.feed.delivered
     );
-    let seq = assert_early_end(&r, &c, &ffmpeg, &ffprobe);
+    let _ = (&ffmpeg, &ffprobe);
+    assert_never_recorded(&r, &c);
     assert_eq!(r.frames_written, 1, "the clock never ran: {r:?}");
-    assert_eq!(seq, vec![0]);
     assert!(
         r.feed.delivered >= 2 && r.warmup_discarded + r.frames_pending_at_end >= 1,
         "pictures were delivered while arming and are accounted for: {r:?}"
@@ -2454,8 +2539,10 @@ fn a_source_that_ends_while_a_warm_up_picture_is_held_counts_it_once() {
     }
 }
 
-/// L-223: a change while the encoder opened and a later change (1 s after the recorder read again) are both recorded, in order: slot 0, then the warm-up
-/// picture until the later change, then the later picture. Only the newest warm-up picture is used, and only once.
+/// L-223: a change while the encoder opened and a later change (1 s after the time axis was published, whatever the speed of the encoder's start) are both
+/// recorded, in order: slot 0, then the warm-up picture until the later change, then the later picture. Only the newest warm-up picture is used, and only
+/// once. (Task 041, session 8: the later change used to be timed from the recorder's re-read, which since ADR 0071 happens at the START of the encoder wait;
+/// a cold start longer than 1 s then made the later picture a warm-up picture, carried as the newest one - correct behaviour, wrong fixture.)
 #[test]
 fn a_change_while_arming_and_a_later_change_are_both_recorded_in_order() {
     let Some((r, seq)) = run_arming(
@@ -2712,5 +2799,878 @@ fn a_local_pattern_recording_survives_a_stall_and_the_end_of_the_source_with_eve
         distinct.len() as u64 + r.frames_duplicated + 2 >= r.frames_written,
         "repeats in the file are the counted ones: {} distinct, {r:?}",
         distinct.len()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Task 041 (ADR 0071): recording start-up and readiness. "Recording" means the common time axis is published AFTER the encoder proved itself ready;
+// stop, loss and failure in every phase of the preparation end cleanly. The controlled slow start (`helper-slowstart`, 1.2 s) makes the encoder's
+// start-up long enough to tell "first picture", "encoder ready" and "recording" apart on the clock.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+mod startup_contract {
+    use super::*;
+    use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
+    use recording_core::pipeline::run_live;
+    use recording_core::session::SourceBinding;
+    use recording_core::startup::StartupPhase;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    /// What the supervisor would see: the phases told to the source, with the time since `begin`, and the time of the first picture.
+    #[derive(Default, Clone, Debug)]
+    pub struct PhaseLog {
+        pub first_picture: Option<Duration>,
+        pub phases: Vec<(StartupPhase, Duration)>,
+    }
+
+    /// Wraps a test source and records the phases the recorder reports (the role of the worker's `LiveReport`).
+    pub struct PhaseFeed {
+        inner: live_feed::TestFeed,
+        log: Arc<Mutex<PhaseLog>>,
+        began: Option<Instant>,
+        /// Set when the feed is dropped: the real feeds (WGC) release the captured source on `Drop`, so this is the moment the source is let go.
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for PhaseFeed {
+        fn drop(&mut self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl PhaseFeed {
+        pub fn new(inner: live_feed::TestFeed) -> (Self, Arc<Mutex<PhaseLog>>) {
+            let log = Arc::new(Mutex::new(PhaseLog::default()));
+            (
+                PhaseFeed {
+                    inner,
+                    log: Arc::clone(&log),
+                    began: None,
+                    released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+                log,
+            )
+        }
+        /// The flag that tells, after the recording, whether the source was released.
+        pub fn released_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+            Arc::clone(&self.released)
+        }
+    }
+
+    impl FrameFeed for PhaseFeed {
+        fn binding(&self) -> SourceBinding {
+            self.inner.binding()
+        }
+        fn begin(&mut self, pool: Arc<BufferPool>) -> Result<(), recording_core::RecError> {
+            self.began = Some(Instant::now());
+            self.inner.begin(pool)
+        }
+        fn next(&mut self, timeout: Duration) -> FeedEvent {
+            let ev = self.inner.next(timeout);
+            if matches!(ev, FeedEvent::Picture { .. })
+                && let (Some(b), Ok(mut l)) = (self.began, self.log.lock())
+                && l.first_picture.is_none()
+            {
+                l.first_picture = Some(b.elapsed());
+            }
+            ev
+        }
+        fn stats(&self) -> FeedStats {
+            self.inner.stats()
+        }
+        fn phase(&mut self, phase: StartupPhase, _since_start_us: u64) {
+            if let (Some(b), Ok(mut l)) = (self.began, self.log.lock()) {
+                l.phases.push((phase, b.elapsed()));
+            }
+        }
+    }
+
+    pub fn run(c: &SyntheticConfig, feed: PhaseFeed) -> SyntheticReport {
+        run_live(c, Box::new(feed)).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub fn words(l: &PhaseLog) -> Vec<StartupPhase> {
+        l.phases.iter().map(|(p, _)| *p).collect()
+    }
+}
+
+use recording_core::startup::StartupPhase;
+
+/// K1/K4, M1/M2: with a start-up that takes 1.2 s, "recording" is announced only after the helper wrote its header and the time axis was published - not at
+/// the first picture, not at the start of the process, not at the accepted pipe write. Also proves there is no circular wait (the priming picture goes to the
+/// encoder BEFORE the wait: the real encoder cannot open without it) and that the start-up is stamped and ordered.
+#[test]
+fn recording_is_announced_only_after_the_encoder_is_ready_and_the_time_axis_exists() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|startup-order|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let slow = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new("helper-slowstart-startup-order");
+    let c = live_feed::live_cfg(&slow, &s.0, 600);
+    let inner = live_feed::TestFeed::new(
+        live_feed::binding(),
+        30.0,
+        vec![(1500, live_feed::Script::End)],
+    )
+    .scripted_from_readiness(c.part_path());
+    let (feed, log) = startup_contract::PhaseFeed::new(inner);
+    let r = startup_contract::run(&c, feed);
+    let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+    let st = r.startup;
+    println!(
+        "SYNTH|startup-order|first picture {:?}|phases {:?}|startup {:?}|arm {} ms|wall {} ms|written {}",
+        l.first_picture, l.phases, st, r.arm_ms, r.wall_ms, r.frames_written
+    );
+    assert_clean(&r);
+    // the order of the contract, each phase exactly once
+    assert_eq!(
+        startup_contract::words(&l),
+        vec![
+            StartupPhase::EncoderInitializing,
+            StartupPhase::EncoderReady,
+            StartupPhase::Recording
+        ],
+        "{l:?}"
+    );
+    let at = |p: StartupPhase| {
+        l.phases
+            .iter()
+            .find(|(q, _)| *q == p)
+            .map(|(_, t)| *t)
+            .expect("phase missing")
+    };
+    let first = l.first_picture.expect("the source delivered no picture");
+    let (init, ready, rec) = (
+        at(StartupPhase::EncoderInitializing),
+        at(StartupPhase::EncoderReady),
+        at(StartupPhase::Recording),
+    );
+    assert!(first <= init && init <= ready && ready <= rec, "{l:?}");
+    // M1: "recording" is NOT the first picture: the controlled slow start (1.2 s from the process start) separates them by (almost) all of it
+    assert!(
+        rec >= first + Duration::from_millis(1000),
+        "'recording' was announced before the slow encoder could have been ready: first {first:?}, recording {rec:?}"
+    );
+    // M2: readiness is the helper's header, not the start of the process or the first accepted write: the stamp lies after the 1.2 s of the slow start
+    let ready_us = st.helper_ready_us.expect("readiness never stamped");
+    assert!(ready_us >= 1_100_000, "readiness stamped too early: {st:?}");
+    assert!(
+        st.init_us().is_some_and(|u| u >= 900_000),
+        "the encoder start-up (priming picture to header) was not measured: {st:?}"
+    );
+    // the report: every step stamped, ordered, recording after readiness, time axis published (and the first picture after the priming one written)
+    assert!(
+        st.is_ordered() && st.recording_after_ready() && st.reached_recording(),
+        "{st:?}"
+    );
+    for (name, v) in [
+        ("spawn", st.spawn_us),
+        ("begin", st.begin_us),
+        ("first_picture", st.first_picture_us),
+        ("first_write_done", st.first_write_done_us),
+        ("helper_ready", st.helper_ready_us),
+        ("t0_published", st.t0_published_us),
+        ("first_slot_written", st.first_slot_written_us),
+    ] {
+        assert!(v.is_some(), "step {name} was not stamped: {st:?}");
+    }
+    assert!(
+        st.t0_published_us >= st.helper_ready_us,
+        "the axis is published after readiness: {st:?}"
+    );
+    // no circular wait: the whole recording took about the slow start plus the 1.5 s of the script, nowhere near the start-up limit
+    assert!(r.wall_ms < 10_000, "{r:?}");
+    // the file: slot 0 is the declared priming picture (far older than slot 1: the preparation is NOT presented as recorded material); from slot 1 on the
+    // pictures follow each other without a gap (nothing after the axis was discarded because the encoder had been slow)
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    let seq: Vec<u32> = v
+        .indices
+        .iter()
+        .map(|i| i.expect("a picture without an index"))
+        .collect();
+    assert!(seq.len() >= 20, "{seq:?}");
+    assert!(
+        seq[1] >= seq[0] + 25,
+        "slot 0 must be the old priming picture, slot 1 content after the preparation: {:?}",
+        &seq[..4]
+    );
+    // the test source numbers its pictures from the wall clock, so a scheduler stall of the loaded machine skips a number in the SOURCE (never counted by the
+    // recorder): a few are tolerated, a start-up that threw content away after the axis (mutant M3: 5 consecutive pictures) is not
+    let missing: u32 = seq[1..]
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0] + 1))
+        .sum();
+    assert!(
+        missing <= 3,
+        "{missing} pictures were missing after the time axis (the start-up must not lose content after it): {seq:?}"
+    );
+}
+
+/// K6: the source ends (the user stops) while the encoder starts: seen at once, the phases never reach "recording", the file is the one priming picture,
+/// finished cleanly (the existing contract), and the helper is gone.
+#[test]
+fn a_stop_during_the_encoder_start_up_never_reaches_recording() {
+    let Some((_ffmpeg, _ffprobe)) = tools() else {
+        println!("SYNTH|startup-stop|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let slow = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new("helper-slowstart-startup-stop");
+    let c = live_feed::live_cfg(&slow, &s.0, 600);
+    let inner = live_feed::TestFeed::new(
+        live_feed::binding(),
+        30.0,
+        vec![(300, live_feed::Script::End)],
+    );
+    let (feed, log) = startup_contract::PhaseFeed::new(inner);
+    let r = startup_contract::run(&c, feed);
+    let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+    println!(
+        "SYNTH|startup-stop|phases {:?}|startup {:?}|arm {} ms|wall {} ms|written {}",
+        l.phases, r.startup, r.arm_ms, r.wall_ms, r.frames_written
+    );
+    assert_eq!(
+        startup_contract::words(&l),
+        vec![StartupPhase::EncoderInitializing],
+        "a stop during the start-up must not announce readiness or recording: {l:?}"
+    );
+    assert!(
+        !r.startup.reached_recording() && r.startup.is_ordered(),
+        "{:?}",
+        r.startup
+    );
+    assert_eq!(
+        r.frames_written, 1,
+        "only the priming picture exists: {r:?}"
+    );
+    assert!(
+        r.is_degenerate(),
+        "a one-picture file is flagged, never a recording: {r:?}"
+    );
+    // seen at once: the wait ended near the 300 ms of the script, not when the slow start (1.2 s) was over
+    assert!(r.arm_ms < 1000, "{r:?}");
+    // the helper was waited for (no orphan): it exited or was terminated, never left running
+    assert!(
+        r.encoder_exit.is_some() || r.encoder_terminated,
+        "the encoder helper was not reaped: {r:?}"
+    );
+}
+
+/// K6: a helper that never opens its output (it reads its input, writes nothing): the start-up fails with a clear fault after the start-up limit,
+/// "recording" is never announced, nothing waits for ever.
+#[test]
+fn an_encoder_that_never_becomes_ready_is_a_clear_fault_and_never_recording() {
+    let slow = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new("helper-noheader-startup-timeout");
+    let mut c = live_feed::live_cfg(&slow, &s.0, 600);
+    c.encoder_ready_ms = 1500; // the start-up limit in this test
+    let inner = live_feed::TestFeed::new(live_feed::binding(), 30.0, vec![]);
+    let (feed, log) = startup_contract::PhaseFeed::new(inner);
+    let t = std::time::Instant::now();
+    let r = startup_contract::run(&c, feed);
+    let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+    println!(
+        "SYNTH|startup-timeout|phases {:?}|fault {:?}|wall {} ms",
+        l.phases, r.fault, r.wall_ms
+    );
+    let why = r
+        .fault
+        .clone()
+        .expect("a start-up that never finishes must be a fault");
+    assert!(
+        why.contains("valid file header"),
+        "the fault must say what failed: {why}"
+    );
+    assert_eq!(
+        startup_contract::words(&l),
+        vec![StartupPhase::EncoderInitializing],
+        "no readiness and no recording without a header: {l:?}"
+    );
+    assert!(
+        !r.startup.reached_recording() && r.startup.helper_ready_us.is_none(),
+        "{:?}",
+        r.startup
+    );
+    assert!(
+        !r.complete(),
+        "a failed start-up is never a finished recording: {r:?}"
+    );
+    assert!(
+        t.elapsed() < Duration::from_secs(20),
+        "the start-up limit did not bound the wait: {:?}",
+        t.elapsed()
+    );
+    assert!(r.encoder_exit.is_some() || r.encoder_terminated, "{r:?}");
+}
+
+/// K6: the encoder dies in its start-up (cannot write: the double reports a full volume and exits): a fault, never "recording", never a finished recording.
+#[test]
+fn an_encoder_that_dies_in_its_start_up_is_a_fault_and_never_recording() {
+    let slow = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new("helper-nospace-startup-death");
+    let c = live_feed::live_cfg(&slow, &s.0, 600);
+    let inner = live_feed::TestFeed::new(live_feed::binding(), 30.0, vec![]);
+    let (feed, log) = startup_contract::PhaseFeed::new(inner);
+    let r = startup_contract::run(&c, feed);
+    let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+    println!(
+        "SYNTH|startup-death|phases {:?}|fault {:?}",
+        l.phases, r.fault
+    );
+    assert!(r.fault.is_some(), "{r:?}");
+    assert!(!r.startup.reached_recording(), "{:?}", r.startup);
+    assert!(
+        !l.phases.iter().any(|(p, _)| *p == StartupPhase::Recording),
+        "recording must never be announced for an encoder that died: {l:?}"
+    );
+    assert!(!r.complete(), "{r:?}");
+}
+
+/// K6: the source is lost during the preparation: the existing rule holds (the loss is forwarded once the axis exists and the grace period ends the
+/// recording; nothing is invented), and the start-up report stays ordered. Also repeated Start/Stop cycles leave nothing behind.
+#[test]
+fn repeated_start_stop_cycles_and_a_loss_in_the_preparation_leave_nothing_behind() {
+    let Some((ffmpeg, _ffprobe)) = tools() else {
+        println!("SYNTH|startup-cycles|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    for cycle in 0..5u32 {
+        let s = Scratch::new(&format!("startup-cycle-{cycle}"));
+        let c = live_feed::live_cfg(&ffmpeg, &s.0, 600);
+        // cycles 0-1: stop right after the first picture(s); 2-3: stop 400 ms after readiness; 4: the source is lost during the preparation and never returns
+        let script = match cycle {
+            0 | 1 => vec![(5 + u64::from(cycle) * 20, live_feed::Script::End)],
+            2 | 3 => vec![(400, live_feed::Script::End)],
+            _ => vec![(10, live_feed::Script::Lost)],
+        };
+        let mut inner = live_feed::TestFeed::new(live_feed::binding(), 30.0, script);
+        if matches!(cycle, 2 | 3) {
+            inner = inner.scripted_from_readiness(c.part_path());
+        }
+        let (feed, log) = startup_contract::PhaseFeed::new(inner);
+        let r = startup_contract::run(&c, feed);
+        let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+        println!(
+            "SYNTH|startup-cycle-{cycle}|phases {:?}|written {}|fault {:?}|stop {:?}|exit {:?}",
+            l.phases, r.frames_written, r.fault, r.stop_reason, r.encoder_exit
+        );
+        if cycle == 4 {
+            // a source lost in the preparation and never back: the axis exists (the existing loss rule: the loss is forwarded at once, the grace period runs),
+            // the session ends as "source gone" with the one priming picture, flagged degenerate (the file is finalised, the UI reports the loss, not a recording)
+            assert_eq!(r.stop_reason, Some(StopReason::SourceGone), "{r:?}");
+            assert!(r.is_degenerate() && r.startup.reached_recording(), "{r:?}");
+        }
+        // never a "recording" announcement before the readiness announcement, in any cycle
+        let w = startup_contract::words(&l);
+        if let Some(i) = w.iter().position(|p| *p == StartupPhase::Recording) {
+            assert!(
+                w[..i].contains(&StartupPhase::EncoderReady),
+                "cycle {cycle}: {w:?}"
+            );
+        }
+        assert!(
+            r.startup.is_ordered() && r.startup.recording_after_ready(),
+            "cycle {cycle}: {:?}",
+            r.startup
+        );
+        // the helper was reaped and every cycle ended (no hang: the loss in the preparation ends after the grace period)
+        assert!(
+            r.encoder_exit.is_some() || r.encoder_terminated,
+            "cycle {cycle}: {r:?}"
+        );
+        assert!(r.wall_ms < 20_000, "cycle {cycle}: {r:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Task 041, session 2 (L-285): "no leftover process" proved by looking at the REAL processes (id + creation time, captured while they were alive),
+// never by the recorder's own statement that it reaped them. `helper-tree` is a helper with a child process of its own that never opens its output and
+// does not end with its input: only the Job Object can end it. A control proves that the detector sees a process that is left behind.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+mod process_watch {
+    use super::*;
+    use proc_job::ProcessIdentity;
+
+    /// Polls `helper.pids` (written by the double) and captures the identity of every listed process while it is alive; returns when `want` identities
+    /// were captured or `within` passed.
+    pub fn capture(
+        dir: PathBuf,
+        want: usize,
+        within: Duration,
+    ) -> std::thread::JoinHandle<Vec<ProcessIdentity>> {
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + within;
+            let mut got: Vec<ProcessIdentity> = Vec::new();
+            while std::time::Instant::now() < until && got.len() < want {
+                if let Ok(t) = std::fs::read_to_string(dir.join("helper.pids")) {
+                    for pid in t.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+                        if got.iter().all(|g| g.pid != pid)
+                            && let Some(id) = ProcessIdentity::of(pid)
+                        {
+                            got.push(id);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        })
+    }
+
+    /// The processes among `ids` that are still alive with the SAME creation time (a reused process id is another process and does not count).
+    pub fn alive(ids: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+        ids.iter().copied().filter(|i| i.is_alive()).collect()
+    }
+
+    /// Ends processes by identity (only when the id still has the captured creation time): cleanup of the control and of a failed run, never by name.
+    pub fn end(ids: &[ProcessIdentity]) {
+        for i in alive(ids) {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/PID", &i.pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Runs a recording whose helper is the `helper-tree` double and returns what the test needs: the report, the phases, the released flag, the identities of the
+/// helper and of its child captured while alive, the leftovers after the recorder returned and the time the recorder needed after the source ended.
+struct TreeRun {
+    report: SyntheticReport,
+    phases: Vec<StartupPhase>,
+    released: bool,
+    captured: Vec<proc_job::ProcessIdentity>,
+    left: Vec<proc_job::ProcessIdentity>,
+    after_end: Duration,
+    final_exists: bool,
+    part_exists: bool,
+}
+
+fn run_tree_helper(
+    name: &str,
+    script_end_ms: Option<u64>,
+    encoder_ready_ms: u64,
+) -> Option<TreeRun> {
+    let tree = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new(name);
+    let mut c = live_feed::live_cfg(&tree, &s.0, 600);
+    c.encoder_ready_ms = encoder_ready_ms;
+    let script = script_end_ms
+        .map(|ms| vec![(ms, live_feed::Script::End)])
+        .unwrap_or_default();
+    let inner = live_feed::TestFeed::new(live_feed::binding(), 30.0, script);
+    let (feed, log) = startup_contract::PhaseFeed::new(inner);
+    let released = feed.released_flag();
+    let watched = if name.contains("nonreader") { 1 } else { 2 };
+    let watcher = process_watch::capture(s.0.clone(), watched, Duration::from_secs(30));
+    let began = std::time::Instant::now();
+    let report = startup_contract::run(&c, feed);
+    let returned = began.elapsed();
+    let captured = watcher.join().unwrap_or_default();
+    // a process the recorder left behind must not be mistaken for a late exit: look at once, then poll for a short grace (3 s) to name a slow exit. The
+    // end of a process tree by the Job object is asynchronous: in one of six full-suite runs of session 5 the child was still listed at the first look under
+    // load (test run t-final5); `left` is what STILL lives after the grace - a real leak stays - and the time to the end is printed (`gone_after`).
+    let left_at_once = process_watch::alive(&captured);
+    let grace_began = std::time::Instant::now();
+    let mut left = left_at_once.clone();
+    while !left.is_empty() && grace_began.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+        left = process_watch::alive(&captured);
+    }
+    let gone_after = if left_at_once.is_empty() {
+        Duration::ZERO
+    } else {
+        grace_began.elapsed()
+    };
+    println!(
+        "SYNTH|tree-leftovers|{name}|at_once {}|after_grace {}|gone_after {:?}",
+        left_at_once.len(),
+        left.len(),
+        gone_after
+    );
+    let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+    let run = TreeRun {
+        report,
+        phases: startup_contract::words(&l),
+        released: released.load(std::sync::atomic::Ordering::SeqCst),
+        captured,
+        left,
+        after_end: returned.saturating_sub(Duration::from_millis(script_end_ms.unwrap_or(0))),
+        final_exists: c.final_path().exists(),
+        part_exists: c.part_path().exists(),
+    };
+    process_watch::end(&run.captured); // a failed run must not leave the double behind (by identity only)
+    Some(run)
+}
+
+/// K6 / L-285: a Stop during the encoder's start-up (a helper with a child that never becomes ready) is seen, ends the preparation in bounded time, lets the
+/// source go, ends the helper AND its child (the real processes are gone, not "reaped" on paper), never announces readiness or recording and never offers
+/// a file as a successful recording.
+#[test]
+fn a_stop_during_the_encoder_start_up_ends_the_helper_and_its_child_and_releases_the_source() {
+    let r = run_tree_helper("helper-tree-stop-in-startup", Some(600), 0).expect("run");
+    println!(
+        "SYNTH|startup-stop-tree|phases {:?}|captured {:?}|left {:?}|released {}|after_end {:?}|fault {:?}|written {}|final {}|part {}",
+        r.phases,
+        r.captured,
+        r.left,
+        r.released,
+        r.after_end,
+        r.report.fault,
+        r.report.frames_written,
+        r.final_exists,
+        r.part_exists
+    );
+    // the test saw the real processes while they were alive (otherwise "nothing left" would be vacuous): the helper and its child
+    assert_eq!(
+        r.captured.len(),
+        2,
+        "the helper and its child were not both seen alive: {:?}",
+        r.captured
+    );
+    assert!(
+        r.left.is_empty(),
+        "processes of the recording survived it: {:?}",
+        r.left
+    );
+    assert!(
+        r.released,
+        "the source was not released when the preparation ended"
+    );
+    // the preparation was cancelled, never completed
+    assert_eq!(
+        r.phases,
+        vec![StartupPhase::EncoderInitializing],
+        "a stop in the start-up must not announce readiness or recording"
+    );
+    assert!(
+        !r.report.startup.reached_recording() && r.report.startup.helper_ready_us.is_none(),
+        "{:?}",
+        r.report.startup
+    );
+    // not a successful recording: no finished file, and no empty file presented as a result
+    assert!(
+        !r.report.complete(),
+        "an aborted start-up is not a finished recording: {:?}",
+        r.report
+    );
+    assert!(
+        !r.final_exists,
+        "an empty or partial file was presented as the recording"
+    );
+    // ended in bounded time AFTER the stop, not merely noticed at once: the cleanup (close input, wait, Job Object) is part of the bound
+    assert!(
+        r.after_end < Duration::from_secs(8),
+        "the preparation did not end promptly after the stop: {:?}",
+        r.after_end
+    );
+}
+
+/// L-289 / L2 (Task 041, session 5): a Stop (the source's end) during the start-up of a helper that NEVER READS its input. The recorder's write of the priming
+/// picture blocks; the end must still be bounded by the developer limit of 8 s from the stop to the end of the clean-up (not by the stall limit of 15 s plus the
+/// finish of 5 s), the helper is gone (identity), the source released, no file offered as a recording.
+#[test]
+fn a_stop_during_the_start_up_of_a_helper_that_never_reads_its_input_ends_in_bounded_time() {
+    let r = run_tree_helper("helper-nonreader-stop-in-startup", Some(600), 0).expect("run");
+    println!(
+        "SYNTH|startup-stop-nonreader|phases {:?}|captured {:?}|left {:?}|released {}|after_end {:?}|fault {:?}|written {}|final {}",
+        r.phases,
+        r.captured,
+        r.left,
+        r.released,
+        r.after_end,
+        r.report.fault,
+        r.report.frames_written,
+        r.final_exists
+    );
+    assert_eq!(
+        r.captured.len(),
+        1,
+        "the helper was not seen alive: {:?}",
+        r.captured
+    );
+    assert!(
+        r.left.is_empty(),
+        "the helper was left behind: {:?}",
+        r.left
+    );
+    assert!(r.released, "the source was not released");
+    assert!(
+        !r.report.startup.reached_recording(),
+        "{:?}",
+        r.report.startup
+    );
+    assert!(!r.final_exists, "a file was offered as a recording");
+    assert!(
+        r.after_end < Duration::from_secs(8),
+        "the stop took too long to end the start-up of a helper that does not read: {:?}",
+        r.after_end
+    );
+}
+
+/// K6 / L-285: the start-up that never finishes (the limit) ends the helper and its child, too, with a clear fault.
+#[test]
+fn an_encoder_start_up_that_times_out_ends_the_helper_and_its_child() {
+    let r = run_tree_helper("helper-tree-timeout-in-startup", None, 1500).expect("run");
+    println!(
+        "SYNTH|startup-timeout-tree|phases {:?}|captured {:?}|left {:?}|released {}|fault {:?}|final {}",
+        r.phases, r.captured, r.left, r.released, r.report.fault, r.final_exists
+    );
+    assert_eq!(r.captured.len(), 2, "{:?}", r.captured);
+    assert!(
+        r.left.is_empty(),
+        "processes of the recording survived it: {:?}",
+        r.left
+    );
+    assert!(r.released);
+    assert!(
+        r.report
+            .fault
+            .as_deref()
+            .is_some_and(|f| f.contains("valid file header")),
+        "{:?}",
+        r.report.fault
+    );
+    assert_eq!(r.phases, vec![StartupPhase::EncoderInitializing]);
+    assert!(!r.report.complete() && !r.final_exists);
+}
+
+/// Negative control (K9 / L-285): the detector does see a process of the own tree that is left behind. The helper-with-child double is started WITHOUT a Job
+/// Object; its parent is ended and the child (an orphan, exactly the class of leak the recorder must never produce) is found alive by identity, and
+/// only after it was ended by identity does the detector report nothing.
+#[test]
+fn the_leftover_detector_finds_an_orphaned_child_process() {
+    let tree = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new("helper-tree-control");
+    std::fs::create_dir_all(&s.0).expect("scratch");
+    let out = s.0.join("out.mp4.part");
+    let mut parent = std::process::Command::new(&tree)
+        .arg(&out)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start the double");
+    let ids = process_watch::capture(s.0.clone(), 2, Duration::from_secs(30))
+        .join()
+        .expect("watcher");
+    assert_eq!(ids.len(), 2, "both processes must be seen alive: {ids:?}");
+    // no Job Object: ending the parent leaves the child behind
+    parent.kill().expect("end the parent");
+    let _ = parent.wait();
+    let left = process_watch::alive(&ids);
+    println!("SYNTH|leftover-control|ids {ids:?}|left {left:?}");
+    let detected = left.len();
+    process_watch::end(&ids);
+    std::thread::sleep(Duration::from_millis(300));
+    let after = process_watch::alive(&ids);
+    assert_eq!(
+        detected, 1,
+        "the orphaned child was not detected as left behind: {left:?}"
+    );
+    assert!(
+        after.is_empty(),
+        "the control could not clean up after itself: {after:?}"
+    );
+}
+
+// ---- Task 041, L-291: a cancelled start is not a clip --------------------------------------------------------------------------------------------
+
+fn manifest_phase(c: &SyntheticConfig) -> Phase {
+    SegmentLedger::load_manifest(
+        &c.manifest_path(),
+        LedgerLimits {
+            max_bytes: u64::MAX,
+            max_duration_ms: u64::MAX,
+        },
+    )
+    .unwrap_or_else(|e| panic!("manifest: {e}"))
+    .0
+    .phase()
+}
+
+/// Cancelled before the time axis (slow encoder start, the source ends at 300 ms) in a folder that already holds foreign files: the session removes
+/// only what it created itself - the foreign media file, the notes and a file with the name of a recording's segment in ANOTHER folder stay byte for byte.
+#[test]
+fn a_cancelled_start_removes_only_its_own_files_and_never_a_foreign_one() {
+    let Some((_ffmpeg, _ffprobe)) = tools() else {
+        println!("SYNTH|l291-foreign|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let slow = PathBuf::from(env!("CARGO_BIN_EXE_mf-fake-encoder"));
+    let s = Scratch::new("helper-slowstart-l291-foreign");
+    std::fs::create_dir_all(&s.0).unwrap();
+    let foreign: Vec<(&str, Vec<u8>)> = vec![
+        ("foreign-clip.mp4", b"not ours: an earlier clip".to_vec()),
+        ("notes.txt", b"owner notes".to_vec()),
+        ("seg-000001.mp4", b"another segment name".to_vec()),
+        ("seg-000000.mp4.part.bak", b"a backup of someone".to_vec()),
+    ];
+    for (n, b) in &foreign {
+        std::fs::write(s.0.join(n), b).unwrap();
+    }
+    let c = live_feed::live_cfg(&slow, &s.0, 600);
+    let feed = live_feed::TestFeed::new(
+        live_feed::binding(),
+        30.0,
+        vec![(300, live_feed::Script::End)],
+    );
+    let r = live_feed::run(&c, feed);
+    assert_never_recorded(&r, &c);
+    for (n, b) in &foreign {
+        assert_eq!(
+            &std::fs::read(s.0.join(n)).unwrap_or_default(),
+            b,
+            "{n} was touched"
+        );
+    }
+    // a second session in a folder that already holds a recording's own file name is refused and touches nothing
+    std::fs::write(c.final_path(), b"an earlier recording").unwrap();
+    let again = recording_core::pipeline::run_live(
+        &c,
+        Box::new(live_feed::TestFeed::new(live_feed::binding(), 30.0, vec![])),
+    );
+    assert!(again.is_err(), "a folder holding a recording was reused");
+    assert_eq!(
+        std::fs::read(c.final_path()).unwrap(),
+        b"an earlier recording"
+    );
+}
+
+/// The material of a session that DID reach the time axis is never discarded: when the finalisation fails (the name of the finished file is taken by a
+/// folder, created while it records), the `.part` stays, the manifest says "recording" (no phase line), the recovery plans a rebuild and the rebuild
+/// produces a playable file with the recorded pictures.
+#[test]
+fn a_failure_after_the_recording_began_keeps_the_material_recoverable() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|l291-recover|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let s = Scratch::new("l291-recover");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 600);
+    let feed = live_feed::TestFeed::new(
+        live_feed::binding(),
+        30.0,
+        vec![(1500, live_feed::Script::End)],
+    )
+    .scripted_from_readiness(c.part_path());
+    let blocker = {
+        let (part, fin) = (c.part_path(), c.final_path());
+        std::thread::spawn(move || {
+            for _ in 0..400 {
+                if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = std::fs::create_dir(&fin);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })
+    };
+    let r = live_feed::run(&c, feed);
+    let _ = blocker.join();
+    assert!(r.startup.reached_recording(), "{r:?}");
+    assert!(
+        !r.finalized && r.fault.is_some(),
+        "the failure was not seen: {r:?}"
+    );
+    assert!(
+        c.part_path().exists(),
+        "the recorded material was removed: {r:?}"
+    );
+    assert_eq!(manifest_phase(&c), Phase::Recording);
+    let (l, _) = SegmentLedger::load_manifest(
+        &c.manifest_path(),
+        LedgerLimits {
+            max_bytes: u64::MAX,
+            max_duration_ms: u64::MAX,
+        },
+    )
+    .unwrap();
+    let items = recovery::scan(&s.0, Some(&l)).unwrap();
+    let part = items
+        .iter()
+        .find(|i| i.file == "seg-000000.mp4.part")
+        .expect("the part file is not listed");
+    assert_eq!(part.class, FileClass::Unfinished);
+    assert_eq!(recovery::action(part), Action::RemuxPart);
+    let (out, exit) = recover_segment(&c, &s.0).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(exit, Some(0));
+    let v = video_facts(&ffmpeg, &ffprobe, &out).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        v.indices.len() >= 20,
+        "the recorded pictures are not in the rebuilt file"
+    );
+}
+
+/// A manifest that says "never recorded" or "preparing" makes the leftovers preparation-only: reported, never rebuilt, never a clip; a manifest without
+/// a phase line (every older recording) keeps its material recoverable. The recovery refuses to rebuild warm-up material.
+#[test]
+fn leftovers_of_a_session_that_never_recorded_are_never_rebuilt_into_a_clip() {
+    let s = Scratch::new("l291-classify");
+    std::fs::create_dir_all(&s.0).unwrap();
+    let lim = LedgerLimits {
+        max_bytes: u64::MAX,
+        max_duration_ms: u64::MAX,
+    };
+    std::fs::write(s.0.join("seg-000000.mp4.part"), b"warm-up").unwrap();
+    for (phase, class, action) in [
+        (
+            Phase::Preparing,
+            FileClass::PreparationOnly,
+            Action::ReportOnly,
+        ),
+        (
+            Phase::NeverRecorded,
+            FileClass::PreparationOnly,
+            Action::ReportOnly,
+        ),
+        (Phase::Recording, FileClass::Unfinished, Action::RemuxPart),
+    ] {
+        let mut l = SegmentLedger::new(lim);
+        l.set_phase(phase);
+        l.open_segment("seg-000000.mp4").unwrap();
+        l.save_manifest(&s.0.join("manifest.txt"), "s").unwrap();
+        let (back, _) = SegmentLedger::load_manifest(&s.0.join("manifest.txt"), lim).unwrap();
+        assert_eq!(
+            back.phase(),
+            phase,
+            "the phase does not survive the manifest"
+        );
+        let it = recovery::scan(&s.0, Some(&back)).unwrap();
+        let p = it.iter().find(|i| i.file.ends_with(".part")).unwrap();
+        assert_eq!((p.class, recovery::action(p)), (class, action), "{phase:?}");
+        let rec = recover_segment(&live_feed::live_cfg(Path::new("ffmpeg.exe"), &s.0, 1), &s.0);
+        if phase == Phase::Recording {
+            // the phase check lets it through: whatever stops it here (the tool is missing) is NOT the "never recorded" refusal (review s6: no tautology)
+            if let Err(e) = rec {
+                assert!(
+                    !e.0.contains("never reached the recording state"),
+                    "a recording was refused as warm-up material: {e}"
+                );
+            }
+        } else {
+            let e = rec.expect_err("warm-up material was rebuilt");
+            assert!(e.0.contains("never reached the recording state"), "{e}");
+        }
+    }
+    assert!(!s.0.join("recovered.mp4").exists());
+    // an unknown phase word is a damaged manifest, never guessed into "recording"
+    assert!(
+        SegmentLedger::from_manifest(
+            "format=mf-recording-manifest/1\nsession=s\nphase=whatever\n",
+            lim
+        )
+        .is_err()
+    );
+    assert!(
+        SegmentLedger::from_manifest(
+            "format=mf-recording-manifest/1\nsession=s\nphase=preparing\nphase=preparing\n",
+            lim
+        )
+        .is_err()
     );
 }

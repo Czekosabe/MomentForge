@@ -3,7 +3,7 @@
 //!
 //! Files written while recording are `*.part` (fragmented MP4, playable up to the last fragment) and `*.pcm` (raw audio tracks, readable at any length).
 
-use crate::segments::{SegmentLedger, is_plain_file_name};
+use crate::segments::{Phase, SegmentLedger, is_plain_file_name};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -20,6 +20,9 @@ pub enum FileClass {
     Untracked,
     /// The manifest lists a closed segment but the file is gone.
     Missing,
+    /// An unfinished file of a session whose manifest says it never reached `Recording` (Task 041, L-291): warm-up material of the encoder (a priming
+    /// picture), not a recording. Never rebuilt into a clip, never deleted here.
+    PreparationOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +45,10 @@ pub enum Action {
 pub fn action(item: &Item) -> Action {
     match item.class {
         FileClass::Unfinished if item.bytes > 0 => Action::RemuxPart,
-        FileClass::Unfinished | FileClass::Untracked | FileClass::Missing => Action::ReportOnly,
+        FileClass::Unfinished
+        | FileClass::Untracked
+        | FileClass::Missing
+        | FileClass::PreparationOnly => Action::ReportOnly,
         FileClass::Finalized | FileClass::Sidecar => Action::None,
     }
 }
@@ -67,13 +73,20 @@ pub fn scan(dir: &Path, ledger: Option<&SegmentLedger>) -> io::Result<Vec<Item>>
             continue;
         }
         let lower = name.to_ascii_lowercase();
+        // the manifest says the session never recorded: what it left is preparation material (the segment of a manifest without a phase line is a recording)
+        let preparing = ledger.is_some_and(|l| l.phase() != Phase::Recording);
         let class = if lower.ends_with(".part") {
-            FileClass::Unfinished
+            if preparing {
+                FileClass::PreparationOnly
+            } else {
+                FileClass::Unfinished
+            }
         } else if lower.ends_with(".pcm") {
             FileClass::Sidecar
         } else if lower.ends_with(".mp4") || lower.ends_with(".mkv") {
             match ledger.and_then(|l| l.segments().find(|s| s.file == name)) {
                 Some(s) if s.closed => FileClass::Finalized,
+                Some(_) if preparing => FileClass::PreparationOnly,
                 Some(_) => FileClass::Unfinished,
                 None => FileClass::Untracked,
             }

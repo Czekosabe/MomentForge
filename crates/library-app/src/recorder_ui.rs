@@ -179,8 +179,12 @@ pub struct RecorderConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecState {
     Idle,
-    /// The worker runs, but no picture of the source arrived yet.
+    /// The source is being prepared: the worker starts, authorises and opens the source; no picture has arrived yet.
     Starting,
+    /// The source delivered and the priming picture went to the encoder, which is opening (it needs that picture to open). Nothing is recorded yet; there
+    /// is no user action between this and `Recording` ("ready" is an internal moment, ADR 0071).
+    EncoderInit,
+    /// The common time axis is published (the worker's `RECORDING` line): the engine keeps content against it. Never shown for the first picture alone.
     Recording,
     /// The source is lost; the worker waits up to the grace period and records nothing else.
     SourceLost {
@@ -204,6 +208,7 @@ impl RecState {
         match self {
             RecState::Idle => "idle",
             RecState::Starting => "starting",
+            RecState::EncoderInit => "encoder-init",
             RecState::Recording => "recording",
             RecState::SourceLost { .. } => "source-lost",
             RecState::Stopping => "stopping",
@@ -211,6 +216,83 @@ impl RecState {
             RecState::Ended { .. } => "ended",
         }
     }
+}
+
+/// What the hotkey (a toggle) does in a state: nothing, a stop, or a start of the source the user chose (never another one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleAction {
+    Ignore,
+    Stop,
+    Start,
+}
+
+/// What the hotkey (a toggle) does (Task 041, session 6, A4). Four things are told apart, all through the one command path of buttons and hotkeys:
+///  * a deliberate press during the preparation (source or encoder, until the time axis exists; also when the source is lost meanwhile)
+///    CANCELS it - the same Stop as the button, never a start of anything;
+///  * a repeat of the press that started the session (auto-repeat, contact bounce) is not told apart here but earlier, by [`HOTKEY_MIN_INTERVAL`]
+///    in `command_inner` (and the registration has no auto-repeat), so a cancelling press needs to come later than that;
+///  * a press while the session is already stopping, or a refusal whose worker has not exited, changes nothing (a toggle must not hide the reason);
+///  * a press right after a session ended (`just_ended`: a late event, e.g. after the loss of the source, or the second press of a cancel) is ignored:
+///    it must not start a capture by itself. Without a session a toggle STARTS the source the user chose (a stale or missing choice is refused by the
+///    start); it never picks another source.
+fn toggle_action(state: &RecState, has_session: bool, just_ended: bool) -> ToggleAction {
+    match (state, has_session) {
+        (RecState::Stopping, _) | (RecState::Refused { .. }, true) => ToggleAction::Ignore,
+        // a transition state without a session cannot be told what to stop or start: nothing (never a start from a half-known state)
+        (RecState::Starting | RecState::EncoderInit, false) => ToggleAction::Ignore,
+        (_, true) => ToggleAction::Stop,
+        (_, false) if just_ended => ToggleAction::Ignore,
+        (_, false) => ToggleAction::Start,
+    }
+}
+
+/// How a finished session is described (pure, so every outcome is testable): a stop before the common time axis existed (`!startup_done`) is a cancelled
+/// start, never "finished (stopped by the user)": the worker may have kept a file of the single priming picture, which is not a recording and is never
+/// presented as one (it is not deleted either: nothing valid is removed automatically).
+fn end_summary(
+    end_reason: Option<&str>,
+    code: Option<i32>,
+    startup_done: bool,
+    is_window: bool,
+    grace_s: i64,
+    file: String,
+) -> (Msg, bool) {
+    match (end_reason, code) {
+        // any exit code: a stop before the first picture ends the worker with 1 (nothing was written), after the priming picture with 0 - both are a cancelled start
+        (Some("UserRequest"), _) if !startup_done => (Msg::new("rec.ended.cancelled"), false),
+        (Some("UserRequest"), Some(0)) => (Msg::new("rec.ended.user").text("file", file), true),
+        (Some("SourceGone"), _) => (
+            if is_window {
+                Msg::new("rec.ended.window-gone")
+            } else {
+                Msg::new("rec.ended.monitor-gone")
+            }
+            .num("secs", grace_s)
+            .text("file", file),
+            false,
+        ),
+        // the time axis never existed (the encoder failed, hung or was ended while preparing): nothing was recorded - never "Recording finished" (review D1, session 5)
+        (Some(r), _) if !startup_done => {
+            (Msg::new("rec.ended.start-failed").text("reason", r), false)
+        }
+        (Some(r), _) => (
+            Msg::new("rec.ended.error")
+                .text("reason", r)
+                .text("file", file),
+            false,
+        ),
+        (None, c) => (
+            Msg::new("rec.ended.unexpected")
+                .text("code", c.map_or("?".to_string(), |c| c.to_string())),
+            false,
+        ),
+    }
+}
+
+/// True when the worker line is exactly the word, or the word followed by a space and its arguments (not a longer word that merely starts with it).
+fn line_is(l: &str, word: &str) -> bool {
+    l.strip_prefix(word)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 enum WorkerMsg {
@@ -227,7 +309,8 @@ struct Session {
     target: RecTarget,
     out_dir: PathBuf,
     started: Instant,
-    capturing_at: Option<Instant>,
+    /// When the worker's `RECORDING` line arrived (the time axis was published); `None` while the session has not recorded.
+    recording_at: Option<Instant>,
     end_reason: Option<String>,
     exited: bool,
     /// Lines of the worker dropped because the UI did not take them in time (the reader never blocks the worker; review A5).
@@ -247,6 +330,11 @@ pub struct Recorder {
     selected: Option<WindowIdentity>,
     notice: Option<Msg>,
     state: RecState,
+    /// The worker said `RECORDING` in this session (stays true when the source is lost afterwards): a stop before it is a cancelled start, not a recording.
+    startup_done: bool,
+    /// The worker reported the first picture / the encoder start (`CAPTURING`, `ENCODER-INIT`) in this session: a source that returns during the preparation goes
+    /// back to the state this implies (not to "encoder is opening" when no picture has arrived yet).
+    first_picture_seen: bool,
     session: Option<Session>,
     worker_lines: Vec<String>,
     log: Option<std::fs::File>,
@@ -255,6 +343,8 @@ pub struct Recorder {
     run_no: u32,
     /// The last accepted hotkey command (burst protection).
     last_hotkey: Option<Instant>,
+    /// When the last session ended (the worker exited): a toggle right after it is a late event, never a start (A4, Task 041).
+    ended_at: Option<Instant>,
     /// Task 036: the source mode, the monitor list of the last reading and the user's monitor choice.
     mode: SourceMode,
     monitors: Vec<MonitorEntry>,
@@ -286,6 +376,8 @@ impl Recorder {
             selected: None,
             notice: None,
             state: RecState::Idle,
+            startup_done: false,
+            first_picture_seen: false,
             session: None,
             worker_lines: Vec::new(),
             log,
@@ -293,6 +385,7 @@ impl Recorder {
             t0: Instant::now(),
             run_no: 0,
             last_hotkey: None,
+            ended_at: None,
             mode: SourceMode::Window,
             monitors: Vec::new(),
             monitor_problem: None,
@@ -423,14 +516,18 @@ impl Recorder {
             return CommandOutcome::Ignored("ignored-burst");
         }
         let resolved = match cmd {
-            RecCommand::Toggle => match (&self.state, self.session.is_some()) {
-                // a refusal whose worker has not exited yet is also a transition: a toggle must not turn it into a stop and hide the reason
-                (RecState::Starting | RecState::Stopping, _) | (RecState::Refused { .. }, true) => {
-                    return CommandOutcome::Ignored("ignored-transition");
+            RecCommand::Toggle => {
+                match toggle_action(
+                    &self.state,
+                    self.session.is_some(),
+                    self.ended_at
+                        .is_some_and(|t| t.elapsed() < HOTKEY_MIN_INTERVAL),
+                ) {
+                    ToggleAction::Ignore => return CommandOutcome::Ignored("ignored-transition"),
+                    ToggleAction::Stop => RecCommand::Stop,
+                    ToggleAction::Start => RecCommand::Start,
                 }
-                (_, true) => RecCommand::Stop,
-                (_, false) => RecCommand::Start,
-            },
+            }
             c => c,
         };
         if origin == CommandOrigin::Hotkey {
@@ -869,12 +966,14 @@ impl Recorder {
             target,
             out_dir,
             started: Instant::now(),
-            capturing_at: None,
+            recording_at: None,
             end_reason: None,
             exited: false,
             dropped,
         });
         self.notice = None;
+        self.startup_done = false;
+        self.first_picture_seen = false;
         self.set_state(RecState::Starting);
         self.event("worker-started", ev);
     }
@@ -924,11 +1023,22 @@ impl Recorder {
         }
         self.worker_lines.push(l.chars().take(300).collect());
         let stopping = self.state == RecState::Stopping;
-        if l.starts_with("CAPTURING") {
-            if let Some(s) = self.session.as_mut() {
-                s.capturing_at = Some(Instant::now());
+        if line_is(l, "CAPTURING") || line_is(l, "ENCODER-INIT") {
+            // The source delivered its first picture / the priming picture is in the encoder's pipe: the encoder is OPENING. This is not recording
+            // (before Task 041 this line set "recording": ADR 0071, L-261).
+            self.first_picture_seen = true;
+            if !stopping && self.state == RecState::Starting {
+                self.set_state(RecState::EncoderInit);
             }
-            if !stopping {
+        } else if line_is(l, "ENCODER-READY") {
+            // "ready" is internal and instantaneous (no user action, no state of its own): the recorder goes on to the time axis by itself
+        } else if line_is(l, "RECORDING") {
+            // The common time axis is published: content is kept against it from here. The only line that makes the state "recording".
+            if let Some(s) = self.session.as_mut() {
+                s.recording_at = Some(Instant::now());
+            }
+            self.startup_done = true;
+            if !stopping && matches!(self.state, RecState::Starting | RecState::EncoderInit) {
                 self.set_state(RecState::Recording);
             }
         } else if l == "STATE lost" {
@@ -938,8 +1048,16 @@ impl Recorder {
                 });
             }
         } else if l == "STATE active" {
+            // the source is back: to the state the session had reached (a source that returns during the preparation does not make it "recording")
             if !stopping {
-                self.set_state(RecState::Recording);
+                let next = if self.startup_done {
+                    RecState::Recording
+                } else if self.first_picture_seen {
+                    RecState::EncoderInit
+                } else {
+                    RecState::Starting
+                };
+                self.set_state(next);
             }
         } else if l == "STATE rejected-return" {
             if !stopping {
@@ -959,6 +1077,12 @@ impl Recorder {
                 why: Msg::new("rec.refused.worker").sub("stage", stage),
                 detail: why.trim().to_string(),
             });
+        } else if let Some(json) = l.strip_prefix("ENDED ") {
+            // the end report is the second proof of the time axis (the `RECORDING` line may have been dropped by the bounded reader, or an older worker does
+            // not print it)
+            if json.contains("\"reached_recording\":true") {
+                self.startup_done = true;
+            }
         } else if let Some(json) = l.strip_prefix("SOURCE ") {
             let reason = ["UserRequest", "SourceGone", "DiskExhausted", "Fault"]
                 .into_iter()
@@ -975,6 +1099,7 @@ impl Recorder {
             return;
         };
         s.exited = true;
+        self.ended_at = Some(Instant::now());
         self.event(
             "worker-exited",
             &format!(
@@ -988,34 +1113,19 @@ impl Recorder {
         }
         let file = s.out_dir.join("seg-000000.mp4");
         let secs = s
-            .capturing_at
+            .recording_at
             .map_or(0.0, |t| t.elapsed().as_secs_f64())
             .min(s.started.elapsed().as_secs_f64());
         let file = file.display().to_string();
         let grace = i64::try_from(GRACE_MS / 1000).unwrap_or(i64::MAX);
-        let (summary, ok) = match (s.end_reason.as_deref(), code) {
-            (Some("UserRequest"), Some(0)) => (Msg::new("rec.ended.user").text("file", file), true),
-            (Some("SourceGone"), _) => (
-                match s.target {
-                    RecTarget::Window(_) => Msg::new("rec.ended.window-gone"),
-                    RecTarget::Monitor(_) => Msg::new("rec.ended.monitor-gone"),
-                }
-                .num("secs", grace)
-                .text("file", file),
-                false,
-            ),
-            (Some(r), _) => (
-                Msg::new("rec.ended.error")
-                    .text("reason", r)
-                    .text("file", file),
-                false,
-            ),
-            (None, c) => (
-                Msg::new("rec.ended.unexpected")
-                    .text("code", c.map_or("?".to_string(), |c| c.to_string())),
-                false,
-            ),
-        };
+        let (summary, ok) = end_summary(
+            s.end_reason.as_deref(),
+            code,
+            self.startup_done,
+            matches!(s.target, RecTarget::Window(_)),
+            grace,
+            file,
+        );
         self.event(
             "ended",
             &format!(
@@ -1096,6 +1206,7 @@ impl Recorder {
         match &self.state {
             RecState::Idle => Msg::new("rec.status.idle"),
             RecState::Starting => Msg::new("rec.status.starting").sub("target", target()),
+            RecState::EncoderInit => Msg::new("rec.status.encoder-init").sub("target", target()),
             RecState::Recording => Msg::new("rec.status.recording").sub("target", target()),
             RecState::SourceLost { rejected_return } => {
                 if *rejected_return {
@@ -1454,14 +1565,30 @@ mod tests {
     }
 
     #[test]
-    fn recording_is_shown_only_after_the_first_picture() {
+    fn recording_is_shown_only_when_the_time_axis_is_published() {
         let mut r = Recorder::new(cfg());
         r.state = RecState::Starting;
         r.on_line("STARTED pid=1 size=640x360");
         assert_eq!(r.state, RecState::Starting, "STARTED is not a picture");
         r.on_line("AUTHORIZED policy=user-selected-window scope=\"x\"");
         assert_eq!(r.state, RecState::Starting);
+        // Task 041 (ADR 0071, L-261): the first picture of the source - and even the priming picture in the encoder's pipe - is NOT recording
         r.on_line("CAPTURING first-picture");
+        assert_eq!(
+            r.state,
+            RecState::EncoderInit,
+            "M1: the first picture is not recording"
+        );
+        r.on_line("ENCODER-INIT ms=210.4");
+        assert_eq!(r.state, RecState::EncoderInit);
+        // "ready" is internal: it neither shows "recording" nor leaves the preparation by itself
+        r.on_line("ENCODER-READY ms=1630.2");
+        assert_eq!(
+            r.state,
+            RecState::EncoderInit,
+            "a ready encoder is not yet a published time axis"
+        );
+        r.on_line("RECORDING ms=1760.9");
         assert_eq!(r.state, RecState::Recording);
         r.on_line("STATE lost");
         assert!(matches!(
@@ -1479,6 +1606,266 @@ mod tests {
         ));
         r.on_line("STATE active");
         assert_eq!(r.state, RecState::Recording);
+    }
+
+    #[test]
+    fn a_source_that_returns_during_the_preparation_does_not_make_the_session_recording() {
+        let mut r = Recorder::new(cfg());
+        r.state = RecState::Starting;
+        r.on_line("CAPTURING first-picture");
+        r.on_line("STATE lost");
+        assert!(matches!(r.state, RecState::SourceLost { .. }));
+        r.on_line("STATE active");
+        assert_eq!(
+            r.state,
+            RecState::EncoderInit,
+            "a source that is back is not a published time axis"
+        );
+        r.on_line("RECORDING ms=900.0");
+        assert_eq!(r.state, RecState::Recording);
+        // after the start a loss and a return go back to recording, as before
+        r.on_line("STATE lost");
+        r.on_line("STATE active");
+        assert_eq!(r.state, RecState::Recording);
+    }
+
+    #[test]
+    fn the_end_report_and_late_lines_decide_the_start_up_summary_not_the_loss_of_a_line() {
+        // the `RECORDING` line was dropped by the bounded reader: the end report still proves the time axis existed
+        let mut r = Recorder::new(cfg());
+        r.state = RecState::EncoderInit;
+        assert!(!r.startup_done);
+        r.on_line("ENDED {\"startup\":{\"reached_recording\":false}}");
+        assert!(
+            !r.startup_done,
+            "a report without a time axis proves nothing"
+        );
+        r.on_line("ENDED {\"startup\":{\"reached_recording\":true,\"prime_slots\":1}}");
+        assert!(r.startup_done);
+        // `RECORDING` arriving while the user's stop is already under way (the axis was published just before it) still counts: the stop is then a stop
+        // of a real recording
+        let mut s = Recorder::new(cfg());
+        s.state = RecState::Stopping;
+        s.on_line("RECORDING ms=9.0");
+        assert!(s.startup_done);
+        assert_eq!(s.state, RecState::Stopping);
+        // the exact words: a longer word that merely starts with one of them is not that line
+        assert!(line_is("RECORDING", "RECORDING") && line_is("RECORDING ms=1.0", "RECORDING"));
+        assert!(
+            !line_is("RECORDING-LATER", "RECORDING") && !line_is("ENCODER-READYX", "ENCODER-READY")
+        );
+        let mut t = Recorder::new(cfg());
+        t.state = RecState::Starting;
+        t.on_line("RECORDING-LATER ms=1.0");
+        assert_eq!(t.state, RecState::Starting);
+        assert!(!t.startup_done);
+    }
+
+    /// Task 041 (session 6, A4; replaces the session-5 rule "ignored in the whole preparation"): a deliberate press cancels the preparation in every
+    /// state that has a session (a lost source included), is ignored while stopping, never starts another source, and a late press right after a session
+    /// ended starts nothing. A deterministic table over the pure decision.
+    #[test]
+    fn a_deliberate_hotkey_press_cancels_the_preparation_and_a_late_one_starts_nothing() {
+        use RecState::*;
+        let lost = SourceLost {
+            rejected_return: false,
+        };
+        // preparing (the time axis does not exist yet): a press is a Stop, a lost source included - never a start
+        for st in [Starting, EncoderInit, lost.clone()] {
+            assert_eq!(
+                toggle_action(&st, true, false),
+                ToggleAction::Stop,
+                "{st:?}"
+            );
+        }
+        // already stopping: nothing changes (no second stop, no start)
+        assert_eq!(toggle_action(&Stopping, true, false), ToggleAction::Ignore);
+        // a recording (also with a lost source) is stopped
+        assert_eq!(toggle_action(&lost, true, false), ToggleAction::Stop);
+        assert_eq!(toggle_action(&Recording, true, false), ToggleAction::Stop);
+        // no session: a toggle starts the recording of the source the user chose, nothing else (the start refuses a missing or stale choice)
+        assert_eq!(toggle_action(&Idle, false, false), ToggleAction::Start);
+        assert_eq!(toggle_action(&lost, false, false), ToggleAction::Start);
+        // ... except right after a session ended: a late event (the second press of a cancel, an event after the loss of the source) starts nothing
+        for st in [Idle, lost.clone(), Recording] {
+            assert_eq!(
+                toggle_action(&st, false, true),
+                ToggleAction::Ignore,
+                "{st:?}"
+            );
+        }
+        // and never a stop without a session
+        for st in [Idle, lost.clone(), Recording] {
+            assert_ne!(toggle_action(&st, false, false), ToggleAction::Stop);
+        }
+    }
+
+    #[test]
+    fn a_source_that_returns_before_any_picture_goes_back_to_starting_not_to_the_encoder() {
+        let mut r = Recorder::new(cfg());
+        r.state = RecState::Starting;
+        r.on_line("STATE lost");
+        assert!(matches!(r.state, RecState::SourceLost { .. }));
+        r.on_line("STATE active");
+        assert_eq!(
+            r.state,
+            RecState::Starting,
+            "no picture has arrived, no encoder is opening"
+        );
+        r.on_line("CAPTURING first-picture");
+        assert_eq!(r.state, RecState::EncoderInit);
+        r.on_line("STATE lost");
+        r.on_line("STATE active");
+        assert_eq!(r.state, RecState::EncoderInit);
+        r.on_line("RECORDING ms=5.0");
+        r.on_line("STATE lost");
+        r.on_line("STATE active");
+        assert_eq!(r.state, RecState::Recording);
+    }
+
+    #[test]
+    fn startup_lines_never_revive_a_session_that_is_stopping() {
+        let mut r = Recorder::new(cfg());
+        r.state = RecState::Stopping;
+        for l in [
+            "CAPTURING first-picture",
+            "ENCODER-INIT ms=1.0",
+            "ENCODER-READY ms=2.0",
+            "RECORDING ms=3.0",
+        ] {
+            r.on_line(l);
+            assert_eq!(r.state, RecState::Stopping, "{l}");
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_time_axis_is_a_cancelled_start_not_a_finished_recording() {
+        // M4: a start cancelled during the preparation must not be reported as a successful recording
+        let (m, ok) = end_summary(Some("UserRequest"), Some(0), false, true, 2, "f.mp4".into());
+        assert_eq!(m.key, "rec.ended.cancelled");
+        assert!(!ok);
+        // a stop before the first picture: the worker exits with 1 (nothing was written) - still a cancelled start, never "finished with an error"
+        let (m, ok) = end_summary(Some("UserRequest"), Some(1), false, true, 2, "f.mp4".into());
+        assert_eq!((m.key, ok), ("rec.ended.cancelled", false));
+        let (m, ok) = end_summary(Some("UserRequest"), Some(0), true, true, 2, "f.mp4".into());
+        assert_eq!(m.key, "rec.ended.user");
+        assert!(ok);
+        // the other outcomes are unchanged by the start-up state, except that an error BEFORE the time axis existed is "not started", never "finished"
+        for started in [false, true] {
+            let (m, ok) = end_summary(Some("SourceGone"), Some(1), started, true, 2, "f".into());
+            assert_eq!((m.key, ok), ("rec.ended.window-gone", false));
+            let (m, ok) = end_summary(Some("Fault"), Some(1), started, true, 2, "f".into());
+            assert_eq!(
+                (m.key, ok),
+                (
+                    if started {
+                        "rec.ended.error"
+                    } else {
+                        "rec.ended.start-failed"
+                    },
+                    false
+                )
+            );
+            let (m, ok) = end_summary(None, Some(3), started, true, 2, "f".into());
+            assert_eq!((m.key, ok), ("rec.ended.unexpected", false));
+        }
+    }
+
+    #[test]
+    fn the_preparation_state_has_a_stable_name_and_a_text_in_both_languages() {
+        let mut r = Recorder::new(cfg());
+        r.state = RecState::EncoderInit;
+        assert_eq!(r.state.key(), "encoder-init");
+        let msg = r.status_text();
+        assert_eq!(msg.key, "rec.status.encoder-init");
+        let (pl, en) = (
+            msg.render_in(localization::Lang::PL),
+            msg.render_in(localization::Lang::EN),
+        );
+        assert!(pl.contains("Przygotowanie"), "{pl}");
+        assert!(en.contains("Preparing"), "{en}");
+        assert_ne!(pl, en);
+        // rendering in another language is a view: the engine state is untouched
+        assert_eq!(r.state, RecState::EncoderInit);
+    }
+
+    /// Task 041, session 2 (K8): the language is switched while the session goes through the preparation and the recording, with the real protocol lines. The
+    /// switch is a view: the session state, the key of the message and the stable state name never change; the text follows the language at once, in
+    /// every phase, in both directions.
+    #[test]
+    fn switching_the_language_during_the_preparation_and_the_recording_changes_only_the_text() {
+        use localization::Lang;
+        let (pl, en) = (Lang::PL, Lang::EN);
+        let mut r = Recorder::new(cfg());
+        r.state = RecState::Starting;
+        let phases: [(Option<&str>, RecState, &str, &str, &str); 4] = [
+            (
+                None,
+                RecState::Starting,
+                "rec.status.starting",
+                "Uruchamianie",
+                "Starting",
+            ),
+            (
+                Some("CAPTURING first-picture"),
+                RecState::EncoderInit,
+                "rec.status.encoder-init",
+                "Przygotowanie",
+                "Preparing",
+            ),
+            (
+                Some("ENCODER-READY ms=900.0"),
+                RecState::EncoderInit,
+                "rec.status.encoder-init",
+                "Przygotowanie",
+                "Preparing",
+            ),
+            (
+                Some("RECORDING ms=1100.0"),
+                RecState::Recording,
+                "rec.status.recording",
+                "Nagrywanie",
+                "Recording",
+            ),
+        ];
+        r.on_line("STARTED pid=1 size=640x360");
+        for (line, expect_state, key, word_pl, word_en) in phases {
+            if let Some(l) = line {
+                r.on_line(l);
+            }
+            // the language is switched in the middle of the phase, both ways, several times (the setting is per thread: restore at the end)
+            let before = (r.state.clone(), r.state.key());
+            let mut texts = Vec::new();
+            for lang in [pl, en, pl, en] {
+                localization::set_current(lang);
+                let m = r.status_text();
+                assert_eq!(
+                    m.key, key,
+                    "the message key must not depend on the language"
+                );
+                texts.push(m.render());
+                assert_eq!(
+                    (r.state.clone(), r.state.key()),
+                    before,
+                    "switching the language changed the session state"
+                );
+            }
+            localization::set_current(Lang::EN);
+            assert_eq!(r.state, expect_state);
+            assert!(
+                texts[0].contains(word_pl) && texts[2].contains(word_pl),
+                "{texts:?}"
+            );
+            assert!(
+                texts[1].contains(word_en) && texts[3].contains(word_en),
+                "{texts:?}"
+            );
+            assert_ne!(texts[0], texts[1], "the language did not change the text");
+        }
+        // the session goes on after the switches exactly as it would have without them: a stop is still a stop
+        r.on_line("STATE lost");
+        assert!(matches!(r.state, RecState::SourceLost { .. }));
+        localization::set_current(Lang::EN);
     }
 
     #[test]
@@ -1546,9 +1933,13 @@ mod tests {
             b.command(RecCommand::Stop, CommandOrigin::Button, &ctx),
             CommandOutcome::Ignored("ignored-no-recording")
         );
-        // while starting or stopping the hotkey toggles nothing
+        // a transition state without a session (inconsistent) or while stopping: the hotkey toggles nothing
         let mut s = Recorder::new(cfg());
-        for st in [RecState::Starting, RecState::Stopping] {
+        for st in [
+            RecState::Starting,
+            RecState::EncoderInit,
+            RecState::Stopping,
+        ] {
             s.state = st;
             s.last_hotkey = None;
             assert_eq!(

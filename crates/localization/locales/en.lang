@@ -109,6 +109,7 @@ rec.target.window-detail = Recorded window: {detail}
 rec.target.monitor-detail = Recorded monitor: {detail}
 rec.status.idle = Recording state: Ready
 rec.status.starting = Recording state: Starting… (waiting for the first picture: {target})
+rec.status.encoder-init = Recording state: Preparing — the encoder is opening, nothing is recorded yet ({target})
 rec.status.recording = Recording state: Recording — {target}
 rec.status.lost = Recording state: Source lost — waiting for the same window to return (up to {secs} s); nothing else is recorded
 rec.status.lost-rejected = Recording state: Source lost — the window came back as a DIFFERENT window and is not recorded (ends after {secs} s)
@@ -140,9 +141,11 @@ rec.stage.start = capture start
 rec.notice.window-dropped = The chosen window disappeared from the list or changed its identity — choose the window again.
 rec.notice.monitor-dropped = The chosen monitor disappeared or the display configuration changed — choose the monitor again.
 rec.ended.user = Recording finished (stopped by the user). File: {file}
+rec.ended.cancelled = Stopped before the recording began (the time axis did not exist yet): this is not a recording. Nothing was saved as a clip: the encoder's warm-up material is neither published nor shown in the library.
 rec.ended.window-gone = Recording finished: the window was lost (closed, hidden or replaced by another window) and did not return within {secs} s. Nothing else was recorded. File: {file}
 rec.ended.monitor-gone = Recording finished: the monitor was disconnected or the display configuration changed, and the same monitor did not return within {secs} s. Nothing else was recorded. File: {file}
 rec.ended.error = Recording finished with an error ({reason}). File: {file}
+rec.ended.start-failed = The recording did not start ({reason}): the encoder failed or did not answer before the time axis began. This is not a recording. Nothing was saved as a clip: the encoder's warm-up material is neither published nor shown in the library.
 rec.ended.unexpected = The recording process ended unexpectedly (code {code}).
 
 # --- monitors ---

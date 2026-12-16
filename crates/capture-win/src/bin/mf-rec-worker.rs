@@ -28,6 +28,10 @@
 //! comes back as another identity (re-created, recycled handle or process id) is never recorded. It records no audio (Phase 06-C).
 //! While recording (Task 034) it prints `CAPTURING first-picture` when the first picture of the source arrived through the source model, and
 //! `STATE lost` / `STATE active` / `STATE rejected-return` when the source is lost or comes back. Titles are never printed.
+//! Start-up (Task 041, ADR 0071): `ENCODER-INIT ms=..` (the priming picture is in the encoder's pipe; the encoder opens), `ENCODER-READY ms=..` (the encoder
+//! helper wrote a valid file header), `RECORDING ms=..` (the common time axis is published: only now does the session record); `ms` = time since the start of
+//! the recording call. `CAPTURING first-picture` says only that the source delivered; it is NOT "recording". The `ENDED` report carries the measured
+//! start-up (`startup`).
 
 use capture_win::identity::TargetSpec;
 use capture_win::monitor_list::{self, IdSalt, RealMonitors};
@@ -48,6 +52,7 @@ use recording_core::source::{
     Availability, Candidate, EndReason, GameIdentity, MonitorIdentity, SlotFeed, SlotState,
     SourceIdentity, SourceSlot,
 };
+use recording_core::startup::StartupPhase;
 use recording_core::time::Fps;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -297,6 +302,15 @@ impl FrameFeed for LiveReport {
         }
         ev
     }
+    fn phase(&mut self, phase: StartupPhase, since_start_us: u64) {
+        // Task 041, ADR 0071: the supervisor learns how far the start-up has got. `RECORDING` is printed only when the time axis is published.
+        println!(
+            "{} ms={:.1}",
+            phase.line_word(),
+            since_start_us as f64 / 1000.0
+        );
+        self.inner.phase(phase, since_start_us);
+    }
     fn stats(&self) -> FeedStats {
         self.inner.stats()
     }
@@ -518,6 +532,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         crash_after_frames: None,
         helper_dies_after_frames: None,
         encoder_stall_ms: 0,
+        encoder_ready_ms: 0,
         audio_write_limit_bytes: None,
         hold_writer_until_source_done: false,
         audio_drift_correction: true,
@@ -556,7 +571,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("SOURCE {}", slot_json(&s, Some(&r.source_stats)));
     }
     println!("ENDED {}", report_json(&r));
-    let ok = r.complete() && r.stop_reason == Some(StopReason::UserRequest);
+    // a start-up that was cancelled before the time axis existed (a stop in the preparation) is not a successful recording, whatever the file holds (review M2)
+    let ok = r.complete()
+        && r.startup.reached_recording()
+        && r.stop_reason == Some(StopReason::UserRequest);
     Ok(ExitCode::from(u8::from(!ok)))
 }
 

@@ -202,6 +202,12 @@ impl VideoEncoder {
         self.stall_ms.store(ms.max(1), Ordering::Relaxed);
     }
 
+    /// A handle on the stall limit (milliseconds), so that ANOTHER thread can shorten it: a stop during the start-up must not wait for the full limit of a
+    /// helper that does not read its input (Task 041, L-289).
+    pub fn stall_limit_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.stall_ms)
+    }
+
     /// True when the watchdog terminated the helper because a write did not complete in time.
     pub fn was_stalled(&self) -> bool {
         self.stalled.load(Ordering::Relaxed)

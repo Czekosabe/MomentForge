@@ -244,6 +244,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         crash_after_frames: None,
         helper_dies_after_frames: None,
         encoder_stall_ms: 0,
+        encoder_ready_ms: 0,
         audio_write_limit_bytes: arg_value(args, "--audio-write-limit")
             .map(|v| v.parse())
             .transpose()

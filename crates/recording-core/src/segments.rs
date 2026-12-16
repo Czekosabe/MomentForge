@@ -67,11 +67,36 @@ fn is_windows_device_name(name: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
+/// How far a session got (Task 041, L-291). It decides what the material on disk is: only a session that reached `Recording` has a recording; what a session
+/// that ended earlier left behind is warm-up material for the encoder (a priming picture), never a clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// The session is being prepared: the encoder has not proven itself ready and the time axis does not exist.
+    Preparing,
+    /// The time axis exists. Also the state of every manifest written before this field existed (and of non-live sessions): the material is kept, so
+    /// an old or unknown manifest never makes anything look disposable. Written as NO line.
+    #[default]
+    Recording,
+    /// The session ended in the preparation: nothing was recorded.
+    NeverRecorded,
+}
+
+impl Phase {
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Phase::Preparing => Some("preparing"),
+            Phase::Recording => None,
+            Phase::NeverRecorded => Some("never-recorded"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SegmentLedger {
     limits: LedgerLimits,
     segments: VecDeque<Segment>,
     next_id: u64,
+    phase: Phase,
 }
 
 impl SegmentLedger {
@@ -80,7 +105,17 @@ impl SegmentLedger {
             limits,
             segments: VecDeque::new(),
             next_id: 0,
+            phase: Phase::Recording,
         }
+    }
+
+    /// How far the session got (see [`Phase`]); [`Phase::Recording`] for a ledger that was never told otherwise.
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
     }
 
     pub fn segments(&self) -> impl Iterator<Item = &Segment> {
@@ -199,6 +234,9 @@ impl SegmentLedger {
 
     pub fn to_manifest(&self, session: &str) -> String {
         let mut s = format!("format={MANIFEST_FORMAT}\nsession={session}\n");
+        if let Some(w) = self.phase.word() {
+            s.push_str(&format!("phase={w}\n"));
+        }
         for g in &self.segments {
             s.push_str(&format!(
                 "segment id={} file={} bytes={} duration_ms={} closed={} pinned={}\n",
@@ -225,7 +263,21 @@ impl SegmentLedger {
             _ => return Err(RecError("missing or invalid session line".into())),
         };
         let mut ledger = SegmentLedger::new(limits);
+        let mut phase_seen = false;
         for l in lines {
+            if let Some(w) = l.strip_prefix("phase=") {
+                // optional, once, before the first segment; an unknown word is an error (never guessed into "recording")
+                if phase_seen || !ledger.segments.is_empty() {
+                    return Err(RecError("misplaced or repeated phase line".into()));
+                }
+                phase_seen = true;
+                ledger.phase = match w {
+                    "preparing" => Phase::Preparing,
+                    "never-recorded" => Phase::NeverRecorded,
+                    _ => return Err(RecError(format!("unknown phase {w:?}"))),
+                };
+                continue;
+            }
             let rest = l
                 .strip_prefix("segment ")
                 .ok_or_else(|| RecError(format!("unknown manifest line: {l:?}")))?;

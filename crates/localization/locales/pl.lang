@@ -111,6 +111,7 @@ rec.target.window-detail = Nagrywane okno: {detail}
 rec.target.monitor-detail = Nagrywany monitor: {detail}
 rec.status.idle = Stan nagrywania: Gotowe
 rec.status.starting = Stan nagrywania: Uruchamianie… (oczekiwanie na pierwszy obraz: {target})
+rec.status.encoder-init = Stan nagrywania: Przygotowanie — koder się otwiera, nic jeszcze nie jest nagrywane ({target})
 rec.status.recording = Stan nagrywania: Nagrywanie — {target}
 rec.status.lost = Stan nagrywania: Źródło utracone — oczekiwanie na powrót tego samego okna (do {secs} s); nic innego nie jest nagrywane
 rec.status.lost-rejected = Stan nagrywania: Źródło utracone — okno wróciło jako INNE okno i nie jest nagrywane (koniec po {secs} s)
@@ -142,9 +143,11 @@ rec.stage.start = uruchomienie przechwytywania
 rec.notice.window-dropped = Wybrane okno zniknęło z listy lub zmieniło tożsamość — wybierz okno ponownie.
 rec.notice.monitor-dropped = Wybrany monitor zniknął lub zmieniła się konfiguracja ekranów — wybierz monitor ponownie.
 rec.ended.user = Nagrywanie zakończone (zatrzymane przez użytkownika). Plik: {file}
+rec.ended.cancelled = Zatrzymano przed rozpoczęciem nagrywania (oś czasu jeszcze nie istniała): to nie jest nagranie. Nic nie zostało zapisane jako klip: materiał przygotowawczy kodera nie jest publikowany ani pokazywany w bibliotece.
 rec.ended.window-gone = Nagrywanie zakończone: okno zostało utracone (zamknięte, ukryte lub zastąpione innym oknem) i nie wróciło w ciągu {secs} s. Nic innego nie zostało nagrane. Plik: {file}
 rec.ended.monitor-gone = Nagrywanie zakończone: monitor został odłączony lub zmieniła się konfiguracja ekranów i ten sam monitor nie wrócił w ciągu {secs} s. Nic innego nie zostało nagrane. Plik: {file}
 rec.ended.error = Nagrywanie zakończone z błędem ({reason}). Plik: {file}
+rec.ended.start-failed = Nagrywanie nie rozpoczęło się ({reason}): koder zawiódł lub nie odpowiedział, zanim zaczęła się oś czasu. To nie jest nagranie. Nic nie zostało zapisane jako klip: materiał przygotowawczy kodera nie jest publikowany ani pokazywany w bibliotece.
 rec.ended.unexpected = Proces nagrywania zakończył się nieoczekiwanie (kod {code}).
 
 # --- monitory ---

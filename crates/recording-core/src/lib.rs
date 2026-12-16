@@ -28,6 +28,7 @@ pub mod segments;
 pub mod session;
 pub mod size;
 pub mod source;
+pub mod startup;
 pub mod synthetic;
 pub mod time;
 pub mod trace;

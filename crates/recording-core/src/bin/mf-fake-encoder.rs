@@ -20,6 +20,44 @@ fn main() {
     if args.iter().any(|a| a.contains("helper-slowstart")) {
         std::process::exit(slow_start(&args));
     }
+    // Task 041: an encoder that READS its input (so the pipe never blocks) but never opens its output - the start-up that does not finish. The recorder
+    // must give up after its start-up limit with a clear fault, never wait for ever and never call the session "recording".
+    if args.iter().any(|a| a.contains("helper-noheader")) {
+        // it ends when the recorder closes its input (as a real encoder would after the end of the stream)
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        return;
+    }
+    // Task 041 (session 2): the sleeper child of `helper-tree` (a controlled process below the helper)
+    if args.iter().any(|a| a == "--mf-fake-sleeper") {
+        sleep_for_a_while();
+        return;
+    }
+    // Task 041 (session 2): a helper WITH a child process that never opens its output and does not end when its input ends - the start-up that has to be
+    // cancelled by the recorder's Job Object. It writes its own and its child's process id to `helper.pids` next to the output file, so a test can look at
+    // the real processes (id + creation time) after the recorder returned. Bounded: both end by themselves after `MF_FAKE_ENCODER_SECONDS` (default 60 s).
+    if args.iter().any(|a| a.contains("helper-tree")) {
+        std::process::exit(tree(&args));
+    }
+    // Task 041 (session 5, L-289 / L2): a helper that NEVER READS its input (a hung start-up before the first read): the recorder's write of the priming picture
+    // blocks. Its own process id goes to `helper.pids` next to the output file; it ends by itself after `MF_FAKE_ENCODER_SECONDS` (default 60 s).
+    if args.iter().any(|a| a.contains("helper-nonreader")) {
+        if let Some(dir) = args.last().and_then(|o| {
+            std::path::Path::new(o)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        }) {
+            let _ = std::fs::write(
+                dir.join("helper.pids"),
+                format!(
+                    "{}
+",
+                    std::process::id()
+                ),
+            );
+        }
+        sleep_for_a_while();
+        return;
+    }
     // otherwise the arguments are ignored on purpose; the process only has to stay alive without reading stdin
     let secs = std::env::var("MF_FAKE_ENCODER_SECONDS")
         .ok()
@@ -47,4 +85,44 @@ fn slow_start(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// Sleeps for `MF_FAKE_ENCODER_SECONDS` (default 60 s, at most 600 s): every double that must "stay alive" ends by itself, so a leak can never be permanent.
+fn sleep_for_a_while() {
+    let secs = std::env::var("MF_FAKE_ENCODER_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60);
+    std::thread::sleep(std::time::Duration::from_secs(secs.min(600)));
+}
+
+/// `helper-tree`: one child process of its own, ids written for the test, input read (the pipe never blocks), output never opened, no exit at the end of input.
+fn tree(args: &[String]) -> i32 {
+    let child = std::env::current_exe().ok().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("--mf-fake-sleeper")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+    });
+    // the output path is the last argument; the id file goes into the folder of the recording
+    if let (Some(out), Some(c)) = (args.last(), child.as_ref())
+        && let Some(dir) = std::path::Path::new(out).parent()
+    {
+        let _ = std::fs::write(
+            dir.join("helper.pids"),
+            format!(
+                "{}
+{}
+",
+                std::process::id(),
+                c.id()
+            ),
+        );
+    }
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    sleep_for_a_while();
+    0
 }

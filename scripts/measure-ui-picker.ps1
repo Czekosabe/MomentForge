@@ -23,6 +23,49 @@
   with ~500 pictures, still reached past the restore, so it did not create the state it was meant to (loc-g2 self-test 60/61, result kept). No criterion
   changed.
 
+  Version 3 (Task 041 session 5, ADR 0071, D-282, L-290): the contract of the recorder window now has the REQUIRED preparation state `encoder-init`
+  (starting > encoder-init > recording; ui id state name `encoder-init`, text `rec.status.encoder-init`, both languages). The official regression of
+  rst-g1 (v2 of this script, frozen, 18 FAIL of `*/states` = 9 PL + 9 EN) stays as it is; v3 is NOT a deletion of the state from the observed sequence:
+  it adds the lifecycle contract below and the scenarios of the preparation. Criteria registered here BEFORE the first official run of the new
+  generation (rst-g2); development runs: perf-results/task041/dev/picker-v3-*; not relaxed after an official result.
+    PICK-41-LIFECYCLE  (every scenario that starts a worker, per session = from `start-requested` to the next one; the event log is the one clock):
+      */lifecycle-transitions   only these edges, nothing else: (start)>starting|refused; starting>encoder-init|source-lost|stopping|refused|ended;
+                                encoder-init>recording|source-lost|stopping|refused|ended; recording>source-lost|stopping|ended;
+                                source-lost>recording|encoder-init|starting|stopping|ended; stopping>ended; refused and ended are final; every session
+                                ends in `ended` or `refused`;
+      */lifecycle-encoder-init-required  a session that shows `recording` shows `encoder-init` before its first `recording`, and the state right before
+                                that first `recording` is `encoder-init` or `source-lost` (never `starting`: the required state is not skipped);
+      */lifecycle-worker-order  the worker lines come in the order CAPTURING < ENCODER-INIT < ENCODER-READY < RECORDING (first occurrences, those that
+                                exist); `encoder-init` is shown only after CAPTURING; after `source-lost` the state `recording` only after `STATE active`;
+      */lifecycle-no-premature-recording  every `recording` of the UI comes after the worker's ENCODER-READY and RECORDING lines of ITS session
+                                (a first picture, a started encoder or a priming picture never make the state "recording");
+      the `*/ui-state` check of v2 is tightened the same way: `recording` is confirmed by the RECORDING line only (v2: by CAPTURING).
+    `*/states` (exact sequences): normal start and repeat `starting>encoder-init>recording>stopping>ended`; MIN-SHORT/RESIZE
+      `starting>encoder-init>recording>source-lost>recording>stopping>ended`; MIN-LONG/CLOSE/RECREATE `starting>encoder-init>recording>source-lost>ended`.
+    New scenarios with the INJECTED controlled slow start of the real encoder (mf-fake-encoder helper-slowstart: 1.2 s without reading, then the real pinned
+    FFmpeg; the recording folder name carries the mode; labelled `injected` in the result; natural starts are the other scenarios):
+      PICK-41-CANCEL    Stop pressed (mf.rec.stop) in state `encoder-init`: `starting>encoder-init>stopping>ended`, no RECORDING line and no `recording`
+                        state ever, end reason UserRequest, the end text is the "cancelled" text (not "finished by the user"), stop request -> `ended` <= 8000 ms
+                        (developer criterion of Task 041), no recorder process left.
+      PICK-41-CANCEL-NOREAD  the double `helper-nonreader`: an encoder that NEVER READS its input (the write of the priming picture blocks; L-289: without
+                        the shortened stall limit the cancel took 15 s + 5 s). Stop pressed in `encoder-init`: `starting>encoder-init>stopping>ended`, no
+                        RECORDING line and no `recording` state, stop request -> `ended` <= 8000 ms, end reason UserRequest with the "cancelled" text OR
+                        Fault (the encoder was ended by the stall limit) with the "did not start" text (`rec.ended.start-failed`, review D1 of session 5: an
+                        error before the time axis existed is never "Recording finished with an error") - never the text "finished (stopped by the user)"; no recorder process left (the end of the worker process is the external proof that the capture was released).
+                        (Registered after a development run showed the reason Fault; the 8000 ms limit and the no-recording rule are those of PICK-41-CANCEL.)
+      PICK-41-LANG-PREP the language is changed in the REAL window (mf.nav.language > mf.lang.option.<other of pl/en>) while the state is `encoder-init`
+                        (injected: the double `helper-nonreader` keeps the preparation open; label `injected`, not a natural preparation of ~0.5 s): the
+                        `language` event (origin user, lang = the other one) comes after the ui-state `encoder-init` and before the stop request; the status
+                        text, read at once, is the `rec.status.encoder-init` text of the NEW language and not of the old one; the state sequence is unchanged
+                        `starting>encoder-init>stopping>ended` (no state, no second worker, no `recording`); the stop (in the new language) -> `ended` <= 8000 ms.
+      PICK-41-ENC-ERROR the encoder fails at once (helper-nospace: "No space left on device"): no `recording` state, no RECORDING line, no stop request, ends
+                        in `ended` (with the "did not start" text `rec.ended.start-failed`) or `refused` with a reason other than UserRequest, no recorder process left.
+      PICK-41-LOSS-PREP the own test window's process ends while the state is `encoder-init`: starts `starting>encoder-init>source-lost`, ends in `ended` with
+                        reason SourceGone, never `recording`, never `stopping`, no stop request.
+    Negative tests / mutants of the self-test: an omitted `encoder-init`, a premature `recording`, a wrong order (recording > encoder-init), `encoder-init`
+    before CAPTURING, the worker lines out of order, a `recording` after `stopping`, a state after `ended`, a recording in the cancel / error / loss
+    scenarios, a cancel that is not shown as cancelled, a too slow cancel.
+
   Measurements of Task 034 (Phase 06-G, window picker and manual window recording, ADR 0066). The REAL mf-library window is driven through UI Automation
   patterns of its own accessibility tree (Invoke/SelectionItem/Toggle only - never a mouse or keyboard event, never a click fallback): open "Nagrywanie
   okna", read the list, select an entry, start, stop. The recording goes UI -> UserSelectedWindowPolicy -> source model -> mf-rec-worker -> recording core,
@@ -140,6 +183,11 @@ $pickRuns = @(
     @{ id = 'PICK-34-MIN-LONG'; kind = 'gone'; target = 'A'; fx = @('A', 'B'); script = '14000:minimize;23000:restore'; lossAt = 14000 }
     @{ id = 'PICK-34-CLOSE'; kind = 'gone'; target = 'A'; fx = @('A', 'B'); script = '14000:close'; lossAt = 14000 }
     @{ id = 'PICK-34-RECREATE'; kind = 'gone'; target = 'A'; fx = @('A', 'B'); script = '14000:recreate'; lossAt = 14000 }
+    @{ id = 'PICK-41-CANCEL'; kind = 'cancel'; target = 'A'; fx = @('A'); mode = 'slowstart' }
+    @{ id = 'PICK-41-CANCEL-NOREAD'; kind = 'cancelhung'; target = 'A'; fx = @('A'); mode = 'nonreader' }
+    @{ id = 'PICK-41-LANG-PREP'; kind = 'langprep'; target = 'A'; fx = @('A'); mode = 'nonreader' }
+    @{ id = 'PICK-41-ENC-ERROR'; kind = 'encerr'; target = 'A'; fx = @('A'); mode = 'nospace' }
+    @{ id = 'PICK-41-LOSS-PREP'; kind = 'lossprep'; target = 'A'; fx = @('A'); mode = 'slowstart' }
 )
 $negRuns = @(
     @{ id = 'NEG-34-no-confirm'; exit = 3; stage = 'REFUSED authorize'; text = 'no explicit choice' }
@@ -214,19 +262,81 @@ function Test-Mf34Common([string]$Id, $fa) {
     $iWs = [array]::IndexOf([object[]]$names, 'worker-started')
     $early = ($iWs -ge 0) -and ($iReq -lt 0 -or $iWs -lt $iReq)
     Add-MfCheck "$Id/no-start" ($fa.start_enabled_before_select -eq $false -and $fa.workers_after_select -eq 0 -and -not $early -and $fa.selected_shown -eq $true) "start enabled before a selection: $($fa.start_enabled_before_select); selection shown: $($fa.selected_shown); workers right after the selection: $($fa.workers_after_select); worker started before the start request: $early"
-    $confirmed = $false; $bad = @()
+    $confirmed = $false; $axis = $false; $bad = @()
     for ($i = 0; $i -lt $ev.Count; $i++) {
         $e = $ev[$i]
-        if ($e.event -eq 'worker-started') { $confirmed = $false }
+        if ($e.event -eq 'worker-started') { $confirmed = $false; $axis = $false }
         elseif ($e.event -eq 'worker') {
             $l = "$($e.line)"
-            if ($l.StartsWith('CAPTURING')) { $confirmed = $true } elseif ($l -eq 'STATE lost') { $confirmed = $false } elseif ($l -eq 'STATE active') { $confirmed = $true }
+            if (($l -split ' ', 2)[0] -eq 'RECORDING') { $confirmed = $true; $axis = $true } elseif ($l -eq 'STATE lost') { $confirmed = $false } elseif ($l -eq 'STATE active') { $confirmed = $axis }
         } elseif ($e.event -eq 'ui-state' -and $e.state -eq 'recording' -and -not $confirmed) { $bad += $i }
     }
     Add-MfCheck "$Id/ui-state" ($bad.Count -eq 0 -and -not $fa.recording_sampled_without_capturing) "'recording' shown without a confirmed picture at events [$($bad -join ',')]; UIA saw 'Nagrywanie' in a run without CAPTURING: $($fa.recording_sampled_without_capturing)"
     Add-MfCheck "$Id/privacy" ($fa.titles_in_files -eq 0 -and $fa.event_lines -gt 0 -and $fa.files_scanned -gt 0) "text files scanned $($fa.files_scanned), event log lines $($fa.event_lines), files with a window title $($fa.titles_in_files)"
     Add-MfCheck "$Id/clean-exit" ($fa.library_killed -ne $true -and $fa.library_exit -eq 0) "library closed by itself: $($fa.library_killed -ne $true), exit code $($fa.library_exit)"
     Add-MfCheck "$Id/leftovers" ($fa.left_pipeline -eq 0) "recorder pipeline processes still running 1.5 s after the library closed: $($fa.left_pipeline)"
+}
+# ---- Task 041 v3: the lifecycle contract (pure function of the stored event log)
+function Find-Mf41Index($e, [scriptblock]$p) { $e = @($e); for ($i = 0; $i -lt $e.Count; $i++) { if (& $p $e[$i]) { return $i } }; -1 }
+function Get-Mf41Sessions($events) {
+    $sessions = New-Object System.Collections.Generic.List[object]; $cur = $null
+    foreach ($e in @($events)) {
+        if ($e.event -eq 'start-requested') { $cur = New-Object System.Collections.Generic.List[object]; $sessions.Add($cur); continue }
+        if ($null -eq $cur) { continue }
+        if ($e.event -eq 'ui-state') { $cur.Add([pscustomobject]@{ k = 's'; v = "$($e.state)" }) }
+        elseif ($e.event -eq 'worker') {
+            $l = "$($e.line)"; $w = ($l -split ' ', 2)[0]
+            if ($l -eq 'STATE lost' -or $l -eq 'STATE active') { $cur.Add([pscustomobject]@{ k = 'w'; v = $l }) }
+            elseif ($w -in 'CAPTURING', 'ENCODER-INIT', 'ENCODER-READY', 'RECORDING') { $cur.Add([pscustomobject]@{ k = 'w'; v = $w }) }
+        }
+    }
+    , $sessions.ToArray()
+}
+$script:Mf41Edges = @{
+    start = @('starting', 'refused'); starting = @('encoder-init', 'source-lost', 'stopping', 'refused', 'ended')
+    'encoder-init' = @('recording', 'source-lost', 'stopping', 'refused', 'ended'); recording = @('source-lost', 'stopping', 'ended')
+    'source-lost' = @('recording', 'encoder-init', 'starting', 'stopping', 'ended'); stopping = @('ended'); refused = @(); ended = @()
+}
+function Test-Mf41Lifecycle([string]$Id, $fa) {
+    $sess = Get-Mf41Sessions $fa.events
+    if (@($sess).Count -eq 0) { Add-MfVerdict "$Id/lifecycle-transitions" 'FAIL' 'no session in the event log (no start request)'; return }
+    $badT = @(); $badR = @(); $badO = @(); $badP = @(); $n = 0
+    foreach ($items in $sess) {
+        $n++; $items = @($items)
+        $prev = 'start'; $first = @{}; $everInit = $false; $lost = $false; $lastState = $null
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $it = $items[$i]
+            if ($it.k -eq 'w') {
+                if (-not $first.ContainsKey($it.v)) { $first[$it.v] = $i }
+                if ($it.v -eq 'STATE active') { $lost = $false }
+                continue
+            }
+            $st = $it.v
+            if (-not ($script:Mf41Edges.ContainsKey($prev) -and $script:Mf41Edges[$prev] -contains $st)) { $badT += "s$n $prev>$st" }
+            if ($st -eq 'encoder-init') {
+                $everInit = $true
+                if (-not $first.ContainsKey('CAPTURING')) { $badO += "s$n encoder-init without a CAPTURING line" }
+            }
+            if ($st -eq 'source-lost') { $lost = $true }
+            if ($st -eq 'recording') {
+                if (-not $first.ContainsKey('__rec')) {
+                    $first['__rec'] = $i
+                    if (-not $everInit -or $prev -notin 'encoder-init', 'source-lost') { $badR += "s$n first recording after '$prev' (encoder-init seen: $everInit)" }
+                }
+                if ($lost) { $badO += "s$n recording after source-lost without STATE active" }
+                if (-not $first.ContainsKey('RECORDING') -or -not $first.ContainsKey('ENCODER-READY')) { $badP += "s$n recording without ENCODER-READY/RECORDING lines before it" }
+            }
+            $prev = $st; $lastState = $st
+        }
+        if ($lastState -notin 'ended', 'refused') { $badT += "s$n ends in '$lastState'" }
+        $rank = @{ 'CAPTURING' = 1; 'ENCODER-INIT' = 2; 'ENCODER-READY' = 3; 'RECORDING' = 4 }
+        $present = @($rank.Keys | Where-Object { $first.ContainsKey($_) } | Sort-Object { $rank[$_] })
+        for ($k = 1; $k -lt $present.Count; $k++) { if ($first[$present[$k]] -lt $first[$present[$k - 1]]) { $badO += "s$n $($present[$k]) before $($present[$k - 1])" } }
+    }
+    Add-MfCheck "$Id/lifecycle-transitions" ($badT.Count -eq 0) "sessions $n; illegal: [$($badT -join '; ')]"
+    Add-MfCheck "$Id/lifecycle-encoder-init-required" ($badR.Count -eq 0) "sessions $n; violations: [$($badR -join '; ')]"
+    Add-MfCheck "$Id/lifecycle-worker-order" ($badO.Count -eq 0) "sessions $n; violations: [$($badO -join '; ')]"
+    Add-MfCheck "$Id/lifecycle-no-premature-recording" ($badP.Count -eq 0) "sessions $n; violations: [$($badP -join '; ')]"
 }
 function Get-Mf34UiStates($fa) { @(@($fa.events) | Where-Object { $_.event -eq 'ui-state' } | ForEach-Object { $_.state }) }
 function Test-Mf34Pick([string]$Id, $fa, $sc, [int]$RecS) {
@@ -236,6 +346,7 @@ function Test-Mf34Pick([string]$Id, $fa, $sc, [int]$RecS) {
         return
     }
     Test-Mf34Common $Id $fa
+    if ($sc.kind -in 'record', 'repeat', 'resume', 'gone', 'cancel', 'cancelhung', 'langprep', 'encerr', 'lossprep', 'stale') { Test-Mf41Lifecycle $Id $fa }
     $seq = (Get-Mf34UiStates $fa) -join '>'
     $runs = @($fa.runs)
     $names = @(@($fa.events) | ForEach-Object { $_.event })
@@ -245,7 +356,7 @@ function Test-Mf34Pick([string]$Id, $fa, $sc, [int]$RecS) {
     switch ($sc.kind) {
         { $_ -in 'record', 'repeat' } {
             $n = if ($sc.kind -eq 'repeat') { 3 } else { 1 }
-            $one = 'starting>recording>stopping>ended'
+            $one = 'starting>encoder-init>recording>stopping>ended'
             $want = (@(1..$n | ForEach-Object { $one })) -join '>'
             Add-MfCheck "$Id/states" ($seq -eq $want) "ui-states $seq"
             Add-MfCheck "$Id/sessions" ($runs.Count -eq $n -and @($runs | Where-Object { $_.end_reason -eq 'UserRequest' -and $_.worker_exit -eq 0 }).Count -eq $n) "recordings $($runs.Count) (expected $n); end reasons [$(@($runs | ForEach-Object { "$($_.end_reason)/$($_.worker_exit)" }) -join ', ')]"
@@ -278,7 +389,7 @@ function Test-Mf34Pick([string]$Id, $fa, $sc, [int]$RecS) {
             Add-MfCheck "$Id/outside-not-listed" $ok "outside the scope [$($outside -join ',')], of them listed [$($listedOut -join ',')]; outside window visible $($fa.outside_visible), minimised $($fa.outside_minimised); workers started $($fa.worker_started_count); recording folders $($fa.rec_folders); ui-states '$seq'"
         }
         'resume' {
-            Add-MfCheck "$Id/states" ($seq -eq 'starting>recording>source-lost>recording>stopping>ended') "ui-states $seq"
+            Add-MfCheck "$Id/states" ($seq -eq 'starting>encoder-init>recording>source-lost>recording>stopping>ended') "ui-states $seq"
             Add-MfCheck "$Id/session" ($runs.Count -eq 1 -and $runs[0].end_reason -eq 'UserRequest' -and $runs[0].worker_exit -eq 0) "end $($runs[0].end_reason), worker exit $($runs[0].worker_exit)"
             if ($runs.Count -ge 1) {
                 Test-Mf34File "$Id/rec1" $runs[0] $sc.target 60 (30 * 40)
@@ -288,8 +399,50 @@ function Test-Mf34Pick([string]$Id, $fa, $sc, [int]$RecS) {
                 Add-MfCheck "$Id/resumed" ($null -ne $first -and $first -lt 30 * ($sc.lossAt / 1000) -and $last -ge $needLast) "pictures $first .. $last of the window's clock (before the loss < $(30 * $sc.lossAt / 1000), after the restore >= $needLast)"
             }
         }
+        'cancel' {
+            $ev = @($fa.events); $endEv = @($ev | Where-Object { $_.event -eq 'ended' } | Select-Object -First 1)
+            $reqEv = @($ev | Where-Object { $_.event -eq 'stop-requested' } | Select-Object -First 1)
+            $recLine = @($ev | Where-Object { $_.event -eq 'worker' -and (("$($_.line)" -split ' ', 2)[0] -eq 'RECORDING') }).Count
+            Add-MfCheck "$Id/states" ($seq -eq 'starting>encoder-init>stopping>ended') "ui-states $seq (injected slow start; the stop is pressed in encoder-init)"
+            Add-MfCheck "$Id/cancelled" ($fa.stop_invoked -eq $true -and $recLine -eq 0 -and @($fa.ui_samples | Where-Object { $_.state -eq 'recording' }).Count -eq 0 -and $endEv.Count -eq 1 -and $endEv[0].reason -eq 'UserRequest' -and $fa.ended_text_cancelled -eq $true) "stop pressed $($fa.stop_invoked); RECORDING lines $recLine; end reason $(if ($endEv.Count) { $endEv[0].reason }); end text is the cancelled text: $($fa.ended_text_cancelled)"
+            $dt = if ($endEv.Count -and $reqEv.Count) { [double]$endEv[0].t_ms - [double]$reqEv[0].t_ms } else { $null }
+            Add-MfCheck "$Id/bounded" (Test-MfLe $dt 8000) "stop request -> ended $dt ms (limit 8000, developer criterion of Task 041)"
+        }
+        'cancelhung' {
+            $ev = @($fa.events); $endEv = @($ev | Where-Object { $_.event -eq 'ended' } | Select-Object -First 1)
+            $reqEv = @($ev | Where-Object { $_.event -eq 'stop-requested' } | Select-Object -First 1)
+            $recLine = @($ev | Where-Object { $_.event -eq 'worker' -and (("$($_.line)" -split ' ', 2)[0] -eq 'RECORDING') }).Count
+            $why = if ($endEv.Count) { "$($endEv[0].reason)" } else { '' }
+            $textOk = ($why -eq 'UserRequest' -and $fa.ended_text_cancelled -eq $true) -or ($why -eq 'Fault' -and $fa.ended_text_error -eq $true -and $fa.ended_text_cancelled -ne $true)
+            Add-MfCheck "$Id/states" ($seq -eq 'starting>encoder-init>stopping>ended') "ui-states $seq (injected: the encoder never reads; the stop is pressed in encoder-init)"
+            Add-MfCheck "$Id/cancelled" ($fa.stop_invoked -eq $true -and $recLine -eq 0 -and @($fa.ui_samples | Where-Object { $_.state -eq 'recording' }).Count -eq 0 -and $textOk -and $fa.ended_text_user -ne $true) "stop pressed $($fa.stop_invoked); RECORDING lines $recLine; end reason '$why'; text matches the reason: $textOk; text says finished by the user: $($fa.ended_text_user)"
+            $dt = if ($endEv.Count -and $reqEv.Count) { [double]$endEv[0].t_ms - [double]$reqEv[0].t_ms } else { $null }
+            Add-MfCheck "$Id/bounded" (Test-MfLe $dt 8000) "stop request -> ended $dt ms (limit 8000, developer criterion of Task 041)"
+        }
+        'langprep' {
+            $ev = @($fa.events); $endEv = @($ev | Where-Object { $_.event -eq 'ended' } | Select-Object -First 1)
+            $reqEv = @($ev | Where-Object { $_.event -eq 'stop-requested' } | Select-Object -First 1)
+            $recLine = @($ev | Where-Object { $_.event -eq 'worker' -and (("$($_.line)" -split ' ', 2)[0] -eq 'RECORDING') }).Count
+            $iInit = Find-Mf41Index $ev { param($q) $q.event -eq 'ui-state' -and $q.state -eq 'encoder-init' }
+            $iLang = Find-Mf41Index $ev { param($q) $q.event -eq 'language' -and $q.origin -eq 'user' -and "$($q.lang)" -eq "$($fa.lang_to)" }
+            $iStop = Find-Mf41Index $ev { param($q) $q.event -eq 'stop-requested' }
+            Add-MfCheck "$Id/states" ($seq -eq 'starting>encoder-init>stopping>ended') "ui-states $seq (the language change creates no state; injected preparation)"
+            Add-MfCheck "$Id/language-switch" ($iInit -ge 0 -and $iLang -gt $iInit -and $iStop -gt $iLang -and $fa.status_after_switch_key -eq 'encoder-init' -and $fa.status_matches_old_language -eq $false -and $fa.worker_started_count -eq 1 -and $recLine -eq 0) "order encoder-init $iInit < language($($fa.lang_from)->$($fa.lang_to)) $iLang < stop $iStop; status after the switch is encoder-init in the new language: $($fa.status_after_switch_key); still the old text: $($fa.status_matches_old_language); workers started $($fa.worker_started_count); RECORDING lines $recLine"
+            $dt = if ($endEv.Count -and $reqEv.Count) { [double]$endEv[0].t_ms - [double]$reqEv[0].t_ms } else { $null }
+            Add-MfCheck "$Id/bounded" (Test-MfLe $dt 8000) "stop request -> ended $dt ms (limit 8000, developer criterion of Task 041)"
+        }
+        'encerr' {
+            $ev = @($fa.events); $endEv = @($ev | Where-Object { $_.event -eq 'ended' } | Select-Object -First 1)
+            $recLine = @($ev | Where-Object { $_.event -eq 'worker' -and (("$($_.line)" -split ' ', 2)[0] -eq 'RECORDING') }).Count
+            $last = ($seq -split '>')[-1]
+            Add-MfCheck "$Id/error-ends" ($seq -notlike '*recording*' -and $recLine -eq 0 -and $names -notcontains 'stop-requested' -and $last -in 'ended', 'refused' -and -not ($endEv.Count -and $endEv[0].reason -eq 'UserRequest') -and ($last -eq 'refused' -or $fa.ended_text_error -eq $true)) "ui-states $seq; RECORDING lines $recLine; stop requested $($names -contains 'stop-requested'); end reason $(if ($endEv.Count) { $endEv[0].reason } else { '(none: refused)' })"
+        }
+        'lossprep' {
+            $ev = @($fa.events); $endEv = @($ev | Where-Object { $_.event -eq 'ended' } | Select-Object -First 1)
+            Add-MfCheck "$Id/states" ($seq -eq 'starting>encoder-init>source-lost>ended' -and $fa.target_ended_in_prep -eq $true -and $names -notcontains 'stop-requested' -and $endEv.Count -eq 1 -and $endEv[0].reason -eq 'SourceGone') "ui-states $seq; the window's process ended in encoder-init: $($fa.target_ended_in_prep); end reason $(if ($endEv.Count) { $endEv[0].reason }); stop requested $($names -contains 'stop-requested')"
+        }
         'gone' {
-            Add-MfCheck "$Id/states" ($seq -eq 'starting>recording>source-lost>ended' -and $names -notcontains 'stop-requested') "ui-states $seq; stop requested: $($names -contains 'stop-requested')"
+            Add-MfCheck "$Id/states" ($seq -eq 'starting>encoder-init>recording>source-lost>ended' -and $names -notcontains 'stop-requested') "ui-states $seq; stop requested: $($names -contains 'stop-requested')"
             Add-MfCheck "$Id/session" ($runs.Count -eq 1 -and $runs[0].end_reason -eq 'SourceGone') "end $($runs[0].end_reason), worker exit $($runs[0].worker_exit)"
             if ($runs.Count -ge 1) {
                 Test-Mf34File "$Id/rec1" $runs[0] $sc.target 60 (30 * 40)
@@ -390,6 +543,13 @@ if ($SelfTest) {
         }
     }
     function Set-MfRun($x, [int64]$First, [int]$Count) { $x.runs = @(, @($First, $Count)) }
+    # v3 helpers: edit the stored event log of one scenario
+    function Edit-MfEvents($x, [scriptblock]$f) { $e = [System.Collections.ArrayList]@($x.events); & $f $e; $x.events = $e.ToArray() }
+    function Find-MfEv($e, [scriptblock]$p) { for ($i = 0; $i -lt $e.Count; $i++) { if (& $p $e[$i]) { return $i } }; -1 }
+    function Move-MfEvAfter($x, [scriptblock]$what, [scriptblock]$after) { Edit-MfEvents $x { param($e) $i = Find-MfEv $e $what; $o = $e[$i]; $e.RemoveAt($i); $j = Find-MfEv $e $after; $e.Insert($j + 1, $o) } }
+    function Add-MfEvAfter($x, [scriptblock]$after, $obj) { Edit-MfEvents $x { param($e) $j = Find-MfEv $e $after; $e.Insert($j + 1, $obj) } }
+    $isW = { param($w) { param($q) $q.event -eq 'worker' -and "$($q.line)".StartsWith($w) }.GetNewClosure() }
+    $isS = { param($st) { param($q) $q.event -eq 'ui-state' -and $q.state -eq $st }.GetNewClosure() }
     Add-MfCase 'original' '' (Copy-MfDoc)
     $A0 = 0x10000000; $B0 = 0x20000000
     $mut = @(
@@ -445,6 +605,38 @@ if ($SelfTest) {
         @{ n = 'MIN-LONG: ended long after the grace'; p = 'PICK-34-MIN-LONG'; e = 'PICK-34-MIN-LONG/nothing-after-loss'; f = { param($x) foreach ($q in $x.events) { if ($q.event -eq 'ended') { $q.t_ms = [double]$q.t_ms + 20000 } } } }
         @{ n = 'CLOSE: a stop was requested'; p = 'PICK-34-CLOSE'; e = 'PICK-34-CLOSE/states'; f = { param($x) $x.events = @($x.events) + [pscustomobject]@{ event = 'stop-requested' } } }
         @{ n = 'RECREATE: a picture of the re-created window'; p = 'PICK-34-RECREATE'; e = 'PICK-34-RECREATE/rec1/only-chosen'; f = { param($x) $r = $x.runs[0]; $r.runs = @($r.runs) + , @(($A0 + 0x01000000 + 500), 1); $r.analysis.frames = [int]$r.analysis.frames + 1 } }
+        @{ n = 'v3 A: encoder-init omitted (starting>recording)'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-encoder-init-required'; f = { param($x) Edit-MfEvents $x { param($e) $i = Find-MfEv $e (& $isS 'encoder-init'); $e.RemoveAt($i) } } }
+        @{ n = 'v3 A: encoder-init omitted (exact sequence)'; p = 'PICK-34-A'; e = 'PICK-34-A/states'; f = { param($x) Edit-MfEvents $x { param($e) $i = Find-MfEv $e (& $isS 'encoder-init'); $e.RemoveAt($i) } } }
+        @{ n = 'v3 A: recording before the RECORDING line (premature)'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-no-premature-recording'; f = { param($x) Move-MfEvAfter $x (& $isW 'RECORDING') (& $isS 'recording') } }
+        @{ n = 'v3 A: recording before the RECORDING line (v2 criterion ui-state)'; p = 'PICK-34-A'; e = 'PICK-34-A/ui-state'; f = { param($x) Move-MfEvAfter $x (& $isW 'RECORDING') (& $isS 'recording') } }
+        @{ n = 'v3 A: no ENCODER-READY line before recording'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-no-premature-recording'; f = { param($x) Edit-MfEvents $x { param($e) $i = Find-MfEv $e (& $isW 'ENCODER-READY'); $e.RemoveAt($i) } } }
+        @{ n = 'v3 A: wrong order recording > encoder-init'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-transitions'; f = { param($x) Edit-MfEvents $x { param($e) foreach ($q in $e) { if ($q.event -eq 'ui-state') { if ($q.state -eq 'encoder-init') { $q.state = 'recording' } elseif ($q.state -eq 'recording') { $q.state = 'encoder-init' } } } } } }
+        @{ n = 'v3 A: encoder-init shown before CAPTURING'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-worker-order'; f = { param($x) Move-MfEvAfter $x (& $isW 'CAPTURING') (& $isS 'encoder-init') } }
+        @{ n = 'v3 A: worker lines out of order (RECORDING before ENCODER-READY)'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-worker-order'; f = { param($x) Edit-MfEvents $x { param($e) $i = Find-MfEv $e (& $isW 'ENCODER-READY'); $j = Find-MfEv $e (& $isW 'RECORDING'); $t = $e[$i].line; $e[$i].line = $e[$j].line; $e[$j].line = $t } } }
+        @{ n = 'v3 A: recording after stopping'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-transitions'; f = { param($x) Add-MfEvAfter $x (& $isS 'stopping') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
+        @{ n = 'v3 A: a state after ended'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-transitions'; f = { param($x) Add-MfEvAfter $x (& $isS 'ended') ([pscustomobject]@{ event = 'ui-state'; state = 'starting'; t_ms = 1 }) } }
+        @{ n = 'v3 A: the session does not end'; p = 'PICK-34-A'; e = 'PICK-34-A/lifecycle-transitions'; f = { param($x) Edit-MfEvents $x { param($e) $i = Find-MfEv $e (& $isS 'ended'); $e.RemoveAt($i) } } }
+        @{ n = 'v3 MIN-SHORT: recording after the loss without STATE active (order)'; p = 'PICK-34-MIN-SHORT'; e = 'PICK-34-MIN-SHORT/lifecycle-worker-order'; f = { param($x) $x.events = @($x.events | Where-Object { -not ($_.event -eq 'worker' -and $_.line -eq 'STATE active') }) } }
+        @{ n = 'v3 CANCEL: recording shown after encoder-init'; p = 'PICK-41-CANCEL'; e = 'PICK-41-CANCEL/states'; f = { param($x) Add-MfEvAfter $x (& $isS 'encoder-init') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
+        @{ n = 'v3 CANCEL: recording shown after encoder-init (premature)'; p = 'PICK-41-CANCEL'; e = 'PICK-41-CANCEL/lifecycle-no-premature-recording'; f = { param($x) Add-MfEvAfter $x (& $isS 'encoder-init') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
+        @{ n = 'v3 CANCEL: not shown as cancelled'; p = 'PICK-41-CANCEL'; e = 'PICK-41-CANCEL/cancelled'; f = { param($x) $x.ended_text_cancelled = $false } }
+        @{ n = 'v3 CANCEL: a RECORDING line exists'; p = 'PICK-41-CANCEL'; e = 'PICK-41-CANCEL/cancelled'; f = { param($x) Add-MfEvAfter $x (& $isW 'ENCODER-INIT') ([pscustomobject]@{ event = 'worker'; line = 'RECORDING ms=1.0'; t_ms = 1 }) } }
+        @{ n = 'v3 CANCEL: the cancel took 20 s longer'; p = 'PICK-41-CANCEL'; e = 'PICK-41-CANCEL/bounded'; f = { param($x) foreach ($q in $x.events) { if ($q.event -eq 'ended') { $q.t_ms = [double]$q.t_ms + 20000 } } } }
+        @{ n = 'v3 CANCEL: the stop was never pressed'; p = 'PICK-41-CANCEL'; e = 'PICK-41-CANCEL/cancelled'; f = { param($x) $x.stop_invoked = $false } }
+        @{ n = 'v3 CANCEL-NOREAD: text says finished by the user'; p = 'PICK-41-CANCEL-NOREAD'; e = 'PICK-41-CANCEL-NOREAD/cancelled'; f = { param($x) $x.ended_text_user = $true } }
+        @{ n = 'v3 CANCEL-NOREAD: reason Fault with the cancelled text'; p = 'PICK-41-CANCEL-NOREAD'; e = 'PICK-41-CANCEL-NOREAD/cancelled'; f = { param($x) $x.ended_text_error = $false; $x.ended_text_cancelled = $true } }
+        @{ n = 'v3 CANCEL-NOREAD: reason Fault, no error text'; p = 'PICK-41-CANCEL-NOREAD'; e = 'PICK-41-CANCEL-NOREAD/cancelled'; f = { param($x) $x.ended_text_error = $false; $x.ended_text_cancelled = $false } }
+        @{ n = 'v3 CANCEL-NOREAD: recording shown'; p = 'PICK-41-CANCEL-NOREAD'; e = 'PICK-41-CANCEL-NOREAD/states'; f = { param($x) Add-MfEvAfter $x (& $isS 'encoder-init') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
+        @{ n = 'v3 CANCEL-NOREAD: the cancel took 15 s longer (15 s stall)'; p = 'PICK-41-CANCEL-NOREAD'; e = 'PICK-41-CANCEL-NOREAD/bounded'; f = { param($x) foreach ($q in $x.events) { if ($q.event -eq 'ended') { $q.t_ms = [double]$q.t_ms + 15000 } } } }
+        @{ n = 'v3 LANG-PREP: no language event'; p = 'PICK-41-LANG-PREP'; e = 'PICK-41-LANG-PREP/language-switch'; f = { param($x) $x.events = @($x.events | Where-Object { $_.event -ne 'language' -or $_.origin -ne 'user' }) } }
+        @{ n = 'v3 LANG-PREP: the status kept the old language'; p = 'PICK-41-LANG-PREP'; e = 'PICK-41-LANG-PREP/language-switch'; f = { param($x) $x.status_matches_old_language = $true } }
+        @{ n = 'v3 LANG-PREP: the state changed with the language'; p = 'PICK-41-LANG-PREP'; e = 'PICK-41-LANG-PREP/states'; f = { param($x) Add-MfEvAfter $x (& $isS 'encoder-init') ([pscustomobject]@{ event = 'ui-state'; state = 'starting'; t_ms = 1 }) } }
+        @{ n = 'v3 LANG-PREP: a second worker started'; p = 'PICK-41-LANG-PREP'; e = 'PICK-41-LANG-PREP/language-switch'; f = { param($x) $x.worker_started_count = 2 } }
+        @{ n = 'v3 ENC-ERROR: ended as a user stop'; p = 'PICK-41-ENC-ERROR'; e = 'PICK-41-ENC-ERROR/error-ends'; f = { param($x) foreach ($q in $x.events) { if ($q.event -eq 'ended') { $q.reason = 'UserRequest' } } } }
+        @{ n = 'v3 ENC-ERROR: shown as a finished recording with an error'; p = 'PICK-41-ENC-ERROR'; e = 'PICK-41-ENC-ERROR/error-ends'; f = { param($x) $x.ended_text_error = $false } }
+        @{ n = 'v3 ENC-ERROR: recording shown'; p = 'PICK-41-ENC-ERROR'; e = 'PICK-41-ENC-ERROR/error-ends'; f = { param($x) Add-MfEvAfter $x (& $isS 'encoder-init') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
+        @{ n = 'v3 LOSS-PREP: recording shown'; p = 'PICK-41-LOSS-PREP'; e = 'PICK-41-LOSS-PREP/states'; f = { param($x) Add-MfEvAfter $x (& $isS 'source-lost') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
+        @{ n = 'v3 LOSS-PREP: recording after the loss without STATE active (order)'; p = 'PICK-41-LOSS-PREP'; e = 'PICK-41-LOSS-PREP/lifecycle-worker-order'; f = { param($x) Add-MfEvAfter $x (& $isS 'source-lost') ([pscustomobject]@{ event = 'ui-state'; state = 'recording'; t_ms = 1 }) } }
     )
     foreach ($m in $mut) {
         if (-not (Get-MfProp $orig.picker $m.p)) { $cases.Add([pscustomobject]@{ case = $m.n; expected = "FAIL $($m.e)"; got = 'BLOCKED'; ok = $false; detail = "$($m.p) not in the source" }); continue }
@@ -593,13 +785,16 @@ $script:L = $null
 function Set-MfUiLang([string]$EvLog) {
     $lang = Get-MfUiLanguage $EvLog 10
     if (-not $lang) { throw 'the library logged no language event' }
+    Set-MfLangTables $lang
+    $lang
+}
+function Set-MfLangTables([string]$lang) {
     $script:L = Get-MfLangTable $Repo $lang
     $script:StateLike = [ordered]@{
         idle = @(Get-MfLangLike $script:L 'rec.status.idle'); starting = @(Get-MfLangLike $script:L 'rec.status.starting')
-        recording = @(Get-MfLangLike $script:L 'rec.status.recording'); 'source-lost' = @((Get-MfLangLike $script:L 'rec.status.lost'), (Get-MfLangLike $script:L 'rec.status.lost-rejected'))
+        'encoder-init' = @(Get-MfLangLike $script:L 'rec.status.encoder-init'); recording = @(Get-MfLangLike $script:L 'rec.status.recording'); 'source-lost' = @((Get-MfLangLike $script:L 'rec.status.lost'), (Get-MfLangLike $script:L 'rec.status.lost-rejected'))
         stopping = @(Get-MfLangLike $script:L 'rec.status.stopping'); refused = @(Get-MfLangLike $script:L 'rec.status.refused'); ended = @(Get-MfLangLike $script:L 'rec.status.ended')
     }
-    $lang
 }
 function Get-MfStateKey([string]$s) {
     if (-not $script:StateLike) { return 'unknown' }
@@ -634,6 +829,7 @@ function Invoke-MfPick($sc) {
     $fxs = @()
     $lib = $null
     $fa = [ordered]@{ id = $sc.id; kind = $sc.kind; target = $sc.target }
+    $recName = 'rec'
     try {
         # the window NOT chosen is created last (it covers the chosen one); the chosen window gets the scenario's script
         foreach ($n in $sc.fx) { $fxs += Start-MfFixture $n $(if ($n.Substring(0, 1) -eq $sc.target.Substring(0, 1)) { $sc.script } else { '' }) $dir }
@@ -648,8 +844,13 @@ function Invoke-MfPick($sc) {
         $fa.fixtures = @($fxs | ForEach-Object { [pscustomobject]@{ name = $_.name; pid = $_.pid; hwnd = $_.hwnd; hwnd2 = $_.hwnd2; created = $_.created; in_scope = ($_.name -notin $outsideNames) } })
         $scope = 'own:' + ((@($inScope | ForEach-Object { "$($_.pid):$($_.created)" })) -join '+')
         $evLog = Join-Path $dir 'events.jsonl'
+        # the injected modes (v3): the encoder is the controlled double of the frozen generation, the mode is in the recording folder's name
+        $recName = if ($sc.mode) { "rec-helper-$($sc.mode)" } else { 'rec' }
+        $encPath = if ($sc.mode) { Join-Path $bin 'mf-fake-encoder.exe' } else { $ffmpeg }
+        if ($sc.mode -and -not (Test-Path -LiteralPath $encPath)) { throw 'the controlled encoder double mf-fake-encoder.exe is not in the binary folder' }
+        $fa.injected = [bool]$sc.mode
         $la = @('--data-dir', (& $q (Join-Path $dir 'data')), '--no-scan', '--no-watch', '--no-audio', '--no-thumbs', '--window-size', '1100x760',
-            '--rec-scope', $scope, '--rec-ffmpeg', (& $q $ffmpeg), '--rec-worker', (& $q (Join-Path $bin 'mf-rec-worker.exe')), '--rec-out', (& $q (Join-Path $dir 'rec')),
+            '--rec-scope', $scope, '--rec-ffmpeg', (& $q $encPath), '--rec-worker', (& $q (Join-Path $bin 'mf-rec-worker.exe')), '--rec-out', (& $q (Join-Path $dir $recName)),
             '--rec-event-log', (& $q $evLog), '--rec-encoder', 'nvenc', '--rec-fps', '30', '--rec-seconds', '60')
         if ($UiLanguages) { $la += @('--ui-languages', (& $q $UiLanguages)) }
         $lib = Start-Process -FilePath (Join-Path $bin 'mf-library.exe') -ArgumentList $la -PassThru
@@ -705,6 +906,46 @@ function Invoke-MfPick($sc) {
             Start-Sleep -Milliseconds 1500
         } elseif ($sc.kind -eq 'outscope') {
             Start-Sleep -Milliseconds 1000   # chosen, never started
+        } elseif ($sc.kind -eq 'langprep') {
+            if (-not (Invoke-MfPattern $root 'mf.rec.start')) { throw 'PRODUCT: cannot press start' }
+            $s = Wait-MfState $root @('encoder-init', 'recording', 'refused', 'ended') 20 $samples $t0
+            if ((Get-MfStateKey $s) -ne 'encoder-init') { throw "PRODUCT: the preparation state was not shown with the injected preparation ($(Get-MfStateKey $s))" }
+            $from = "$($fa.ui_language)"; $to = if ($from -like 'pl*') { 'en' } else { 'pl' }
+            $oldL = $script:L; $fa.lang_from = $from; $fa.lang_to = $to
+            if (-not (Invoke-MfPattern $root 'mf.nav.language')) { throw 'PRODUCT: cannot open the language window' }
+            if (-not (Wait-MfUiEl $root "mf.lang.option.$to" 10)) { throw 'PRODUCT: the language option was not found' }
+            if (-not (Invoke-MfPattern $root "mf.lang.option.$to")) { throw 'PRODUCT: cannot choose the language' }
+            Set-MfLangTables $to
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $txt = ''
+            while ($sw.Elapsed.TotalSeconds -lt 5) { $txt = Get-MfStatus $root; if ((Get-MfStateKey $txt) -eq 'encoder-init') { break }; Start-Sleep -Milliseconds 100 }
+            $fa.status_after_switch_key = Get-MfStateKey $txt
+            $fa.status_matches_old_language = [bool]($txt -like (Get-MfLangLike $oldL 'rec.status.encoder-init'))
+            $fa.stop_invoked = [bool](Invoke-MfPattern $root 'mf.rec.stop')
+            if (-not (Wait-MfState $root @('ended') 25 $samples $t0)) { throw 'PRODUCT: the recording did not end after the stop' }
+            Start-Sleep -Milliseconds 600
+        } elseif ($sc.kind -in 'cancel', 'cancelhung', 'lossprep') {
+            if (-not (Invoke-MfPattern $root 'mf.rec.start')) { throw 'PRODUCT: cannot press start' }
+            $s = Wait-MfState $root @('encoder-init', 'recording', 'refused', 'ended') 20 $samples $t0
+            if ((Get-MfStateKey $s) -ne 'encoder-init') { throw "PRODUCT: the preparation state was not shown with the injected slow start ($(Get-MfStateKey $s))" }
+            if ($sc.kind -in 'cancel', 'cancelhung') {
+                $fa.stop_invoked = [bool](Invoke-MfPattern $root 'mf.rec.stop')
+                if (-not (Wait-MfState $root @('ended') 25 $samples $t0)) { throw 'PRODUCT: the recording did not end after the stop' }
+                $ev0 = Get-MfStatus $root
+                $fa.ended_text_cancelled = [bool]($ev0 -like (Get-MfLangLike $script:L 'rec.status.ended' @{ summary = (Get-MfLangLike $script:L 'rec.ended.cancelled') }))
+                $fa.ended_text_error = [bool]($ev0 -like (Get-MfLangLike $script:L 'rec.status.ended' @{ summary = (Get-MfLangLike $script:L 'rec.ended.start-failed') }))
+                $fa.ended_text_user = [bool]($ev0 -like (Get-MfLangLike $script:L 'rec.status.ended' @{ summary = (Get-MfLangLike $script:L 'rec.ended.user') }))
+            } else {
+                if (-not $tgtFx.proc.HasExited) { $tgtFx.proc.Kill() }
+                $fa.target_ended_in_prep = $true
+                if (-not (Wait-MfState $root @('ended') 40 $samples $t0)) { throw 'PRODUCT: the recording did not end after the loss' }
+            }
+            Start-Sleep -Milliseconds 600
+        } elseif ($sc.kind -eq 'encerr') {
+            if (-not (Invoke-MfPattern $root 'mf.rec.start')) { throw 'PRODUCT: cannot press start' }
+            if (-not (Wait-MfState $root @('ended', 'refused') 30 $samples $t0)) { throw 'PRODUCT: the encoder error did not end the session' }
+            $ev0 = Get-MfStatus $root
+            $fa.ended_text_error = [bool]($ev0 -like (Get-MfLangLike $script:L 'rec.status.ended' @{ summary = (Get-MfLangLike $script:L 'rec.ended.start-failed') }))
+            Start-Sleep -Milliseconds 600
         } else {
             for ($k = 1; $k -le $sessions; $k++) {
                 if (-not (Invoke-MfPattern $root 'mf.rec.start')) { throw 'PRODUCT: cannot press start' }
@@ -751,11 +992,11 @@ function Invoke-MfPick($sc) {
     $fa.files_scanned = $files.Count
     $fa.titles_in_files = @($files | Where-Object { $raw = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue; $raw -and @($needles | Where-Object { $raw.Contains($_) }).Count -gt 0 }).Count
     $fa.worker_started_count = @($ev | Where-Object { $_.event -eq 'worker-started' }).Count
-    $capLines = @($ev | Where-Object { $_.event -eq 'worker' -and "$($_.line)".StartsWith('CAPTURING') }).Count
+    $capLines = @($ev | Where-Object { $_.event -eq 'worker' -and (("$($_.line)" -split ' ', 2)[0] -eq 'RECORDING') }).Count   # v3: the RECORDING line (v2: CAPTURING), review D3
     $fa.recording_sampled_without_capturing = (@($fa.ui_samples | Where-Object { $_.state -eq 'recording' }).Count -gt 0) -and $capLines -eq 0
     $ends = @($ev | Where-Object { $_.event -eq 'ended' })
     $exits = @($ev | Where-Object { $_.event -eq 'worker-exited' })
-    $recDirs = @(Get-ChildItem -LiteralPath (Join-Path $dir 'rec') -Directory -ErrorAction SilentlyContinue | Sort-Object { [int]($_.Name -split '-')[-1] })
+    $recDirs = @(Get-ChildItem -LiteralPath (Join-Path $dir $recName) -Directory -ErrorAction SilentlyContinue | Sort-Object { [int]($_.Name -split '-')[-1] })
     $fa.rec_folders = $recDirs.Count
     $runsOut = @()
     for ($i = 0; $i -lt $recDirs.Count; $i++) {

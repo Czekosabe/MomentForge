@@ -37,6 +37,34 @@ pub fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
 }
 
+/// The measured start-up of a recording (Task 041, ADR 0071) as a JSON object: microseconds since the start of the recording call, `null` = the step
+/// never happened; `ordered` and `recording_after_ready` are the contract checks; `prepare_us` is everything before the published time axis (never
+/// recorded material); `prime_slots` is the one priming picture the encoder needs to open (slot 0 of the file).
+pub fn startup_json(s: &recording_core::startup::StartupReport) -> String {
+    let n = |v: Option<u64>| v.map_or("null".to_string(), |x| x.to_string());
+    format!(
+        concat!(
+            "{{\"spawn_us\":{},\"begin_us\":{},\"first_picture_us\":{},\"first_write_done_us\":{},\"helper_ready_us\":{},",
+            "\"t0_published_us\":{},\"first_slot_written_us\":{},\"init_us\":{},\"align_us\":{},\"prepare_us\":{},",
+            "\"ordered\":{},\"recording_after_ready\":{},\"reached_recording\":{},\"prime_slots\":{}}}"
+        ),
+        n(s.spawn_us),
+        n(s.begin_us),
+        n(s.first_picture_us),
+        n(s.first_write_done_us),
+        n(s.helper_ready_us),
+        n(s.t0_published_us),
+        n(s.first_slot_written_us),
+        n(s.init_us()),
+        n(s.align_us()),
+        n(s.prepare_us()),
+        s.is_ordered(),
+        s.recording_after_ready(),
+        s.reached_recording(),
+        u32::from(s.first_write_done_us.is_some())
+    )
+}
+
 /// The report of a recording as one line of JSON (no dependencies: the fields are numbers, booleans and short texts).
 pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
     let opt = |v: Option<i32>| v.map_or("null".to_string(), |c| c.to_string());
@@ -44,7 +72,7 @@ pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
         concat!(
             "{{\"finalized\":{},\"complete\":{},\"degenerate\":{},\"state\":\"{:?}\",\"stop_reason\":{},\"frames_planned\":{},\"frames_written\":{},",
             "\"frames_offered\":{},\"frames_skipped\":{},\"frames_duplicated\":{},\"frames_dropped_in_queue\":{},\"frames_superseded\":{},\"frames_identical_merged\":{},\"frames_pending_at_end\":{},\"frames_refused\":{},",
-            "\"warmup_discarded\":{},\"warmup_carried\":{},\"arm_ms\":{},\"queue_high_water\":{},\"queue_dropped\":{},",
+            "\"warmup_discarded\":{},\"warmup_carried\":{},\"arm_ms\":{},\"startup\":{},\"queue_high_water\":{},\"queue_dropped\":{},",
             "\"feed_delivered\":{},\"feed_coalesced\":{},\"feed_dropped_at_source\":{},\"feed_wrong_size\":{},\"feed_discarded_while_lost\":{},\"feed_copies\":{},",
             "\"feed_copy_us_sum\":{},\"feed_copy_us_max\":{},\"feed_max_in_flight\":{},",
             "\"dedup_compares\":{},\"dedup_collisions\":{},\"dedup_compare_us_sum\":{},\"dedup_compare_us_max\":{},\"dedup_retain_copies\":{},\"dedup_retain_us_sum\":{},\"dedup_retain_us_max\":{},\"dedup_retained_bytes\":{},",
@@ -69,6 +97,7 @@ pub fn report_json(r: &recording_core::pipeline::SyntheticReport) -> String {
         r.warmup_discarded,
         r.warmup_carried,
         r.arm_ms,
+        startup_json(&r.startup),
         r.queue.high_water,
         r.queue.dropped,
         r.feed.delivered,

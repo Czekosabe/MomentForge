@@ -114,6 +114,9 @@ pub trait FrameFeed: Send {
     fn picture_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// The recorder tells the source how far the start-up has got (Task 041, ADR 0071); `since_start_us` is the time since the start of the recording
+    /// call. The default does nothing: only the supervisor-facing worker turns the phases into protocol lines. Called from the producer thread, never blocks.
+    fn phase(&mut self, _phase: crate::startup::StartupPhase, _since_start_us: u64) {}
 }
 
 #[cfg(test)]
