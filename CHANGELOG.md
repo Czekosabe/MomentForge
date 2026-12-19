@@ -4,6 +4,10 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-19 (sesja 9, Task 046) — model bufora Instant Replay i kontrakt Save Clip (D-308, ADR 0074, L-318)
+- Nowy crate `replay-buffer` (czysty model, `forbid(unsafe_code)`, zero zależności): segmenty zakodowanych danych, sesje, rotacja, przypięcia, limity z jawną odmową, kontrakt `[T − X, T)`, odzyskiwanie po restarcie jako sesja nieaktualna. 28 testów reguł, 5 testów symulacji (8 h symulowanych), 16/16 mutantów wykrytych. Funkcja niedostępna dla użytkownika; bez integracji z rejestratorem.
+- ADR 0074 (RAM / dysk / hybryda, arytmetyka kosztów), macierz ograniczeń L-205…L-309, plan testu 8 h (NOT RUN).
+
 ### 2026-12-19 (sesja 9, Task 045) — izolacja testów i utwardzenie podglądu okna (D-307, L-313, L-314)
 - **L-313:** `TestDir` przydziela katalog atomowo (`alloc_new_dir`), nigdy nie adoptuje istniejącego; 6 testów + mutant starego przydziału; `organize` 20/20.
 - **Tożsamość podglądu (REQ-PRV-04, L-252):** `PreviewTarget` z czasem utworzenia procesu i śladem faktów, funkcja `judge`, kontrola przed/po rejestracji i w każdej klatce, nowy powód `Unconfirmed` (PL/EN); 17 nowych testów, 1 test na prawdziwym DWM, mutanty 5/5.

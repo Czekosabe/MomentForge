@@ -1,0 +1,16 @@
+[package]
+name = "replay-buffer"
+description = "MomentForge Instant Replay buffer model (Task 046, ADR 0074): a bounded ring of encoded segments on a monotonic timeline with sessions, pins, limits and the Save Clip contract [T-X, T). Pure model: it never touches the disk or the encoder, it tells the caller which segments to delete."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "replay_buffer"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
