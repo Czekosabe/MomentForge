@@ -4241,7 +4241,16 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        {
+            // the Win32 handle of the main window: the destination of the picker's preview thumbnail (Task 044)
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            let native = match frame.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => u64::try_from(h.hwnd.get()).ok(),
+                _ => None,
+            };
+            self.recorder.set_native_window(native);
+        }
         let t_start = Instant::now();
         let ctx = ui.ctx().clone();
         localization::set_current(self.language.lang());

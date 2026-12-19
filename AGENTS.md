@@ -49,6 +49,7 @@ Przed wykonaniem operacji przeczytaj **w całości** wskazany dokument (jeśli n
 | `gh auth`, `gh api`, każda operacja na koncie GitHub, tokenach, ustawieniach repozytorium lub innych repozytoriach | [docs/procedures/PUBLICATION.md](docs/procedures/PUBLICATION.md) (§1–§2) |
 | Pisanie lub naprawa testów zależnych od mechanizmów systemowych lub liczników procesowych | [docs/procedures/PUBLICATION.md](docs/procedures/PUBLICATION.md) §2 pkt 10 (dawne `AGENTS.md §4c` pkt 10) + [DIAGNOSE.md](docs/procedures/DIAGNOSE.md) |
 | Błąd, niezaliczony test/bramka, regresja, nieoczekiwany wynik | [docs/procedures/DIAGNOSE.md](docs/procedures/DIAGNOSE.md) |
+| Decyzja o samodzielności agenta, rezerwie budżetu, ponowieniu bramki, blokerze lub o tym, czy pytać właściciela (D-302) | [docs/procedures/AUTONOMY.md](docs/procedures/AUTONOMY.md) |
 | Koniec zadania (retrospektywa) | [docs/procedures/RETRO.md](docs/procedures/RETRO.md) |
 | Każde przechwytywanie obrazu lub dźwięku, uruchamianie procesów testowych z przechwytywaniem | [CLAUDE.md — zakres autoryzacji](CLAUDE.md#polityka-właściciela-d-109-d-112-i-testów-d-150-d-151) + [PROJECT_STATE — autoryzacje i ograniczenia](docs/PROJECT_STATE.md#autoryzacje-i-ograniczenia-przed-rzeczywistymi-źródłami) + ADR źródła |
 | Kod `unsafe`/FFI, biblioteka natywna, proces zewnętrzny | [docs/UNSAFE_INVENTORY.md](docs/UNSAFE_INVENTORY.md) + właściwy ADR |

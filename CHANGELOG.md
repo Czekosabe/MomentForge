@@ -4,6 +4,17 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-16 (sesja 8, Task 044) — podgląd wybranego okna w selektorze (D-306, ADR 0073, L-310, L-311)
+- Nowy crate `window-preview` (kontroler jednej miniatury DWM, warstwa `unsafe` w `sys`), panel 320×180 pt w selektorze okna (`mf.rec.preview`, PL/EN), zdarzenie `preview` w dzienniku. 22 testy jednostkowe + scenariusz na prawdziwym DWM z własnymi oknami; selektor PL/EN 260/260 (generacja `dev`). Podgląd po najechaniu, wygląd, koszt i zmiana skali systemu: NOT RUN / niewdrożone. Raport: [WINDOW_PREVIEW_TASK044](docs/phases/WINDOW_PREVIEW_TASK044.md).
+
+### 2026-12-16 (sesja 8, Task 043) — wymagania Instant Replay i podglądu okien, badanie transportu znaczników (D-304, D-305, ADR 0072, L-306…L-309)
+- **D-304:** REQUIREMENTS.md — hierarchia A/B/C, REQ-REP-07…16, sekcja Y (REQ-PRV-01…04); ROADMAP.md pozycje 5f/5g.
+- **D-305 / ADR 0072 (PROPONOWANY):** badanie na danych syntetycznych poza produktem (93 wywołania FFmpeg z 120): własny muxer NUT BLOCKED, zegar ścienny — kompromis dokładność/rozmiar CBR, cięcie kopiowaniem strumienia wideo 11/11 (audio 1/11 poza), utrata po awarii 1,22 s; rekomendacja: Instant Replay v1 na CFR + Slots, oddzielony od transportu. Raport: [TASK043](docs/phases/PRODUCT_REQUIREMENTS_TIMESTAMP_TRANSPORT_TASK043.md). Bez zmian w kodzie produktu.
+
+### 2026-12-16 (sesja 8, po commicie 38) — polityka Autonomous Development Policy i niezawodność rozliczania czasu (D-302, D-303, L-305)
+- **D-302:** [AUTONOMY.md](docs/procedures/AUTONOMY.md) — decyzje delegowane agentowi, lista spraw wymagających właściciela, bloker nie zatrzymuje projektu, rezerwa do 30 %, do dwóch dodatkowych prób bramki; rozstrzygnięta sprzeczność z „nie zaczynaj kolejnego zadania bez osobnego polecenia”.
+- **D-303:** `scripts/budget-sync.ps1` + `scripts/mf-budget-time.ps1` (rozliczanie z przedziałów, oczekiwanie ≠ praca, idempotencja, identyfikator księgi, `BUDGET-UNCERTAIN`, rezerwa) i `scripts/test-budget-sync.ps1` (12 przypadków, 6 mutantów); przypadek historyczny −7 383,4 s → 7 477 s odtworzony i wykryty.
+
 ### 2026-12-16 (sesja 8) — Task 041: rozliczenie kandydata i akceptacja rozwojowa (D-294…D-299)
 - **Kod:** bez zmian względem sesji 7 (rozruch nagrywania i gotowość kodera: oś czasu po rzeczywistej gotowości, stany `starting > encoder-init > recording`, anulowany start bez klipu; ADR 0071).
 - **Analizy (dane i nagrania zachowane, bez nowego przechwytywania):** L-298 — niezależny detektor znaczników zwalidowany na prawdzie odniesienia; krok A−S jest przesunięciem kliknięcia w ciągłym strumieniu A (ton ciągły, liczniki produktu zerowe), nie przesunięciem próbek przez produkt; L-299 — nachylenia pamięci = skoki o jeden bufor 1080p, strukturalna granica własnych buforów ≤ 19 (150 MiB), nie granica pamięci procesu.

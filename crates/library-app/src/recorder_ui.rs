@@ -32,6 +32,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
+use window_preview::sys::DwmBackend;
+use window_preview::{
+    PreviewController, PreviewState, PreviewTarget, Reason as PreviewReason, panel_from_points,
+};
 
 use capture_win::monitor_list::{
     self, IdSalt, MonitorEntry, MonitorList, MonitorSys, RealMonitors,
@@ -95,6 +99,22 @@ fn a11y_id(ui: &egui::Ui, r: &egui::Response, id: &str) {
         .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
 }
 
+/// The state of the preview as a stable word for the event log (no window title, no picture).
+fn preview_state_name(s: PreviewState) -> &'static str {
+    match s {
+        PreviewState::Idle => "idle",
+        PreviewState::Showing { .. } => "showing",
+        PreviewState::Unavailable(PreviewReason::SourceClosed) => "closed",
+        PreviewState::Unavailable(PreviewReason::Minimized) => "minimized",
+        PreviewState::Unavailable(PreviewReason::Protected) => "protected",
+        PreviewState::Unavailable(PreviewReason::NotAvailable) => "failed",
+        PreviewState::Unavailable(PreviewReason::TooSmall) => "small",
+    }
+}
+
+/// The size of the preview panel in points (REQ-PRV-01; the hover preview of REQ-PRV-03 is not part of v1, ADR 0073).
+const PREVIEW_W: f32 = 320.0;
+const PREVIEW_H: f32 = 180.0;
 /// The longest recording the picker starts (the authorised limit of the recording worker).
 pub const MAX_SECONDS: u64 = 300;
 /// How long a lost window may stay away before the recording ends (short minimisation resumes, longer ends it; ADR 0066).
@@ -355,6 +375,11 @@ pub struct Recorder {
     salt: IdSalt,
     /// Where the topology comes from (the real one; tests give a fixed one).
     monitor_sys: Arc<dyn MonitorSys>,
+    /// Task 044: the handle of the application's own main window (where the thumbnail is drawn) and the single preview controller.
+    native_hwnd: Option<u64>,
+    preview: Option<PreviewController<DwmBackend>>,
+    /// The last preview state written to the event log (only changes are logged; never a title or a picture).
+    preview_logged: Option<&'static str>,
 }
 
 impl Recorder {
@@ -391,6 +416,9 @@ impl Recorder {
             monitor_problem: None,
             monitor_listing: None,
             monitor_selected: None,
+            native_hwnd: None,
+            preview: None,
+            preview_logged: None,
             salt: IdSalt::fresh(),
             monitor_sys: Arc::new(RealMonitors),
         }
@@ -670,6 +698,132 @@ impl Recorder {
                 self.entries.len()
             ),
         );
+    }
+
+    /// The native handle of the application's main window, where DWM draws the thumbnail (`None` = no Win32 handle: the preview reports itself unavailable).
+    pub fn set_native_window(&mut self, hwnd: Option<u64>) {
+        if self.native_hwnd != hwnd {
+            self.preview = None;
+            self.native_hwnd = hwnd;
+        }
+    }
+
+    /// Releases the thumbnail (the picker is closed, the mode changed or the panel is not fully visible). The selection stays.
+    fn release_preview(&mut self) {
+        if let Some(p) = self.preview.as_mut() {
+            p.close_panel();
+        }
+    }
+
+    /// Drives the single preview controller for this frame. The panel rectangle goes to DWM in physical pixels of the main window.
+    /// The second value is `true` when a selected window is only HIDDEN for this frame (popup open, panel covered or clipped): that is not "nothing selected".
+    fn update_preview(&mut self, ui: &egui::Ui, rect: egui::Rect) -> (PreviewState, bool) {
+        let target = self.selected.as_ref().map(|s| PreviewTarget {
+            hwnd: s.binding.hwnd,
+            pid: s.binding.pid,
+        });
+        let Some(dest) = self.native_hwnd else {
+            let s = if target.is_some() {
+                PreviewState::Unavailable(PreviewReason::NotAvailable)
+            } else {
+                PreviewState::Idle
+            };
+            return (s, false);
+        };
+        let ctrl = self
+            .preview
+            .get_or_insert_with(|| PreviewController::new(DwmBackend::new(), dest));
+        ctrl.select(target);
+        // DWM draws ABOVE the window content, so the thumbnail is shown only while the panel is completely visible and no egui popup could be covered by it
+        let popup = egui::Popup::is_any_open(ui.ctx());
+        // ... and no other egui layer (another window, a menu, a tooltip) lies over any of five points of the panel: the thumbnail would be drawn above it
+        let own = ui.layer_id();
+        let covered = [
+            rect.center(),
+            rect.left_top() + egui::vec2(2.0, 2.0),
+            rect.right_top() + egui::vec2(-2.0, 2.0),
+            rect.left_bottom() + egui::vec2(2.0, -2.0),
+            rect.right_bottom() + egui::vec2(-2.0, -2.0),
+        ]
+        .iter()
+        .any(|p| ui.ctx().layer_id_at(*p).is_some_and(|l| l != own));
+        if !ui.clip_rect().contains_rect(rect) || popup || covered {
+            ctrl.close_panel();
+            return (ctrl.state(), target.is_some());
+        }
+        let state = ctrl.frame(panel_from_points(
+            (rect.min.x, rect.min.y),
+            (rect.max.x, rect.max.y),
+            ui.ctx().pixels_per_point(),
+        ));
+        (state, false)
+    }
+
+    /// The preview panel of the picker (REQ-PRV-01..04): a fixed 320 x 180 area; DWM draws the thumbnail inside it, egui draws the frame and the reason when
+    /// there is nothing to show. Nothing is read back from the picture and nothing is written anywhere.
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("rec.preview.title"));
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(PREVIEW_W, PREVIEW_H), egui::Sense::hover());
+        let (state, paused) = self.update_preview(ui, rect);
+        let name = if paused {
+            "paused"
+        } else {
+            preview_state_name(state)
+        };
+        if self.preview_logged != Some(name) {
+            self.preview_logged = Some(name);
+            self.event("preview", &format!("\"state\":\"{name}\""));
+        }
+        ui.painter()
+            .rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+            egui::StrokeKind::Inside,
+        );
+        let key = match state {
+            PreviewState::Showing { .. } => None,
+            PreviewState::Idle if paused => Some("rec.preview.paused"),
+            PreviewState::Idle => Some("rec.preview.idle"),
+            PreviewState::Unavailable(PreviewReason::SourceClosed) => Some("rec.preview.closed"),
+            PreviewState::Unavailable(PreviewReason::Minimized) => Some("rec.preview.minimized"),
+            PreviewState::Unavailable(PreviewReason::Protected) => Some("rec.preview.protected"),
+            PreviewState::Unavailable(PreviewReason::NotAvailable) => Some("rec.preview.failed"),
+            PreviewState::Unavailable(PreviewReason::TooSmall) => Some("rec.preview.small"),
+        };
+        if let Some(k) = key {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                t(k),
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_gray(190),
+            );
+        }
+        let state_text = key.map_or_else(|| self.selected_title(), t);
+        let label = Msg::new("rec.preview.a11y")
+            .text("state", state_text)
+            .render();
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+        a11y_id(ui, &resp, "mf.rec.preview");
+        // the source may close, be restored from minimized or recover without any input in this window: while a window is selected (and not gone for good),
+        // look again twice a second
+        if self.selected.is_some()
+            && !matches!(
+                state,
+                PreviewState::Unavailable(PreviewReason::SourceClosed)
+            )
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn selected_title(&self) -> String {
+        self.selected_entry()
+            .map(|e| e.title.clone())
+            .unwrap_or_default()
     }
 
     fn selected_entry(&self) -> Option<&WindowEntry> {
@@ -1143,6 +1297,7 @@ impl Recorder {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if !self.open {
+            self.release_preview();
             return;
         }
         self.take_list(ctx);
@@ -1329,6 +1484,7 @@ impl Recorder {
             a11y_id(ui, &r, "mf.rec.selected");
             ui.small(t("rec.audio.monitor"));
             ui.separator();
+            self.release_preview();
             self.monitor_rows(ui, &mut action);
             return action;
         }
@@ -1342,6 +1498,7 @@ impl Recorder {
         let r = ui.label(sel_text.render());
         a11y_id(ui, &r, "mf.rec.selected");
         ui.small(t("rec.audio.window"));
+        self.preview_panel(ui);
         ui.separator();
         if self.listing.is_some() {
             ui.label(t("rec.windows.searching"));
