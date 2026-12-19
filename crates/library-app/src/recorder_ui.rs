@@ -34,7 +34,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 use window_preview::sys::DwmBackend;
 use window_preview::{
-    PreviewController, PreviewState, PreviewTarget, Reason as PreviewReason, panel_from_points,
+    PreviewController, PreviewState, PreviewTarget, Reason as PreviewReason, facts_token,
+    panel_from_points,
 };
 
 use capture_win::monitor_list::{
@@ -99,6 +100,60 @@ fn a11y_id(ui: &egui::Ui, r: &egui::Response, id: &str) {
         .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
 }
 
+/// True when the thumbnail must NOT be shown this frame (it is drawn by DWM above all egui content): the panel is not completely inside the visible area (scrolled
+/// or clipped), an egui popup is open, or another egui layer (another window, a menu, a tooltip) lies over one of five points of the panel. Pure: the layer lookup
+/// is passed in, so every case is testable without a window.
+fn preview_hidden(
+    clip: egui::Rect,
+    rect: egui::Rect,
+    popup_open: bool,
+    own: egui::LayerId,
+    layer_at: impl Fn(egui::Pos2) -> Option<egui::LayerId>,
+) -> bool {
+    if !clip.contains_rect(rect) || popup_open {
+        return true;
+    }
+    [
+        rect.center(),
+        rect.left_top() + egui::vec2(2.0, 2.0),
+        rect.right_top() + egui::vec2(-2.0, 2.0),
+        rect.left_bottom() + egui::vec2(2.0, -2.0),
+        rect.right_bottom() + egui::vec2(-2.0, -2.0),
+    ]
+    .iter()
+    .any(|p| layer_at(*p).is_some_and(|l| l != own))
+}
+
+/// The live identity facts of a window for the preview (REQ-PRV-04): a token of its class and of its process image, built with the SAME functions the
+/// window list used when it described the window, so the comparison with the chosen identity is like for like. `None` when either cannot be read.
+fn preview_facts(hwnd: u64, pid: u32, process_start: Option<u64>) -> Option<u64> {
+    use std::cell::RefCell;
+    thread_local! {
+        /// The image token of the last process looked at, keyed by (pid, creation time): a process keeps its image for life, so the expensive part (opening the
+        /// process and reading its image path) is done once per process, not on every frame.
+        static IMAGE: RefCell<Option<(u32, u64, String)>> = const { RefCell::new(None) };
+    }
+    let class = capture_win::identity::class_name(hwnd);
+    let image = IMAGE.with(|c| {
+        // without a readable creation time nothing is cached: the process cannot be told apart from a later one with the same id
+        if let Some(created) = process_start
+            && let Some((p, cr, tok)) = c.borrow().as_ref()
+            && *p == pid
+            && *cr == created
+        {
+            return Some(tok.clone());
+        }
+        let tok = capture_win::identity::image_path(pid)
+            .map(|p| capture_win::identity::image_token(&p))?;
+        if let Some(created) = process_start {
+            *c.borrow_mut() = Some((pid, created, tok.clone()));
+        }
+        Some(tok)
+    })?;
+    let token = facts_token(&class, &image);
+    (token != 0).then_some(token)
+}
+
 /// The state of the preview as a stable word for the event log (no window title, no picture).
 fn preview_state_name(s: PreviewState) -> &'static str {
     match s {
@@ -109,6 +164,7 @@ fn preview_state_name(s: PreviewState) -> &'static str {
         PreviewState::Unavailable(PreviewReason::Protected) => "protected",
         PreviewState::Unavailable(PreviewReason::NotAvailable) => "failed",
         PreviewState::Unavailable(PreviewReason::TooSmall) => "small",
+        PreviewState::Unavailable(PreviewReason::Unconfirmed) => "unconfirmed",
     }
 }
 
@@ -721,6 +777,8 @@ impl Recorder {
         let target = self.selected.as_ref().map(|s| PreviewTarget {
             hwnd: s.binding.hwnd,
             pid: s.binding.pid,
+            created: s.binding.created,
+            facts: facts_token(&s.class, &s.token),
         });
         let Some(dest) = self.native_hwnd else {
             let s = if target.is_some() {
@@ -730,24 +788,21 @@ impl Recorder {
             };
             return (s, false);
         };
-        let ctrl = self
-            .preview
-            .get_or_insert_with(|| PreviewController::new(DwmBackend::new(), dest));
+        let ctrl = self.preview.get_or_insert_with(|| {
+            PreviewController::new(DwmBackend::with_facts_provider(preview_facts), dest)
+        });
         ctrl.select(target);
-        // DWM draws ABOVE the window content, so the thumbnail is shown only while the panel is completely visible and no egui popup could be covered by it
-        let popup = egui::Popup::is_any_open(ui.ctx());
-        // ... and no other egui layer (another window, a menu, a tooltip) lies over any of five points of the panel: the thumbnail would be drawn above it
+        // DWM draws ABOVE the window content, so the thumbnail is shown only while the panel is completely visible and nothing of egui could be covered by it
         let own = ui.layer_id();
-        let covered = [
-            rect.center(),
-            rect.left_top() + egui::vec2(2.0, 2.0),
-            rect.right_top() + egui::vec2(-2.0, 2.0),
-            rect.left_bottom() + egui::vec2(2.0, -2.0),
-            rect.right_bottom() + egui::vec2(-2.0, -2.0),
-        ]
-        .iter()
-        .any(|p| ui.ctx().layer_id_at(*p).is_some_and(|l| l != own));
-        if !ui.clip_rect().contains_rect(rect) || popup || covered {
+        let ctx = ui.ctx().clone();
+        let hidden = preview_hidden(
+            ui.clip_rect(),
+            rect,
+            egui::Popup::is_any_open(&ctx),
+            own,
+            |p| ctx.layer_id_at(p),
+        );
+        if hidden {
             ctrl.close_panel();
             return (ctrl.state(), target.is_some());
         }
@@ -792,6 +847,9 @@ impl Recorder {
             PreviewState::Unavailable(PreviewReason::Protected) => Some("rec.preview.protected"),
             PreviewState::Unavailable(PreviewReason::NotAvailable) => Some("rec.preview.failed"),
             PreviewState::Unavailable(PreviewReason::TooSmall) => Some("rec.preview.small"),
+            PreviewState::Unavailable(PreviewReason::Unconfirmed) => {
+                Some("rec.preview.unconfirmed")
+            }
         };
         if let Some(k) = key {
             ui.painter().text(
@@ -2357,5 +2415,111 @@ mod tests {
         let bad = |k: &str| (k == "--rec-scope").then(|| "everything".to_string());
         assert!(config_from(&bad, Path::new("Z:/d"), None).scope.is_err());
         assert_eq!(json_str("a\"b\n"), "\"a\\\"b\\u000a\"");
+    }
+}
+
+#[cfg(test)]
+mod preview_geometry_tests {
+    use super::*;
+
+    fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+    }
+    fn own() -> egui::LayerId {
+        egui::LayerId::new(egui::Order::Middle, egui::Id::NULL)
+    }
+    fn other() -> egui::LayerId {
+        egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL)
+    }
+    const PANEL: fn() -> egui::Rect = || r(10.0, 10.0, 330.0, 190.0);
+
+    #[test]
+    fn a_fully_visible_uncovered_panel_shows_the_thumbnail() {
+        let clip = r(0.0, 0.0, 800.0, 600.0);
+        assert!(!preview_hidden(
+            clip,
+            PANEL(),
+            false,
+            own(),
+            |_| Some(own())
+        ));
+        assert!(!preview_hidden(clip, PANEL(), false, own(), |_| None));
+    }
+
+    #[test]
+    fn a_scrolled_or_clipped_panel_hides_it() {
+        // the scroll area shows only the top 100 points of the 180-point panel
+        let clip = r(0.0, 0.0, 800.0, 100.0);
+        assert!(preview_hidden(clip, PANEL(), false, own(), |_| Some(own())));
+        // clipped on the left as well
+        let clip = r(100.0, 0.0, 800.0, 600.0);
+        assert!(preview_hidden(clip, PANEL(), false, own(), |_| Some(own())));
+    }
+
+    #[test]
+    fn an_open_popup_hides_it() {
+        let clip = r(0.0, 0.0, 800.0, 600.0);
+        assert!(preview_hidden(clip, PANEL(), true, own(), |_| Some(own())));
+    }
+
+    #[test]
+    fn another_layer_over_any_checked_point_hides_it() {
+        let clip = r(0.0, 0.0, 800.0, 600.0);
+        let panel = PANEL();
+        // a layer covers only one corner region: each of the five checked points must trigger it
+        for pt in [
+            panel.center(),
+            panel.left_top() + egui::vec2(2.0, 2.0),
+            panel.right_top() + egui::vec2(-2.0, 2.0),
+            panel.left_bottom() + egui::vec2(2.0, -2.0),
+            panel.right_bottom() + egui::vec2(-2.0, -2.0),
+        ] {
+            let covered = move |p: egui::Pos2| {
+                if (p - pt).length() < 1.0 {
+                    Some(other())
+                } else {
+                    Some(own())
+                }
+            };
+            assert!(
+                preview_hidden(clip, panel, false, own(), covered),
+                "point {pt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resized_panel_is_judged_against_its_new_rectangle() {
+        let clip = r(0.0, 0.0, 400.0, 300.0);
+        // fits, then the window shrinks below the panel: hidden at once, no stale decision
+        assert!(!preview_hidden(
+            clip,
+            r(10.0, 10.0, 330.0, 190.0),
+            false,
+            own(),
+            |_| None
+        ));
+        let smaller = r(0.0, 0.0, 300.0, 300.0);
+        assert!(preview_hidden(
+            smaller,
+            r(10.0, 10.0, 330.0, 190.0),
+            false,
+            own(),
+            |_| None
+        ));
+    }
+
+    #[test]
+    fn the_panel_in_pixels_follows_simulated_display_scales() {
+        // 100 %, 125 %, 150 %, 200 % (the DPI of the real system is not changed; the conversion is the same arithmetic)
+        for (ppp, w, h) in [
+            (1.0_f32, 320, 180),
+            (1.25, 400, 225),
+            (1.5, 480, 270),
+            (2.0, 640, 360),
+        ] {
+            let p = window_preview::panel_from_points((10.0, 10.0), (330.0, 190.0), ppp);
+            assert_eq!((p.width(), p.height()), (w, h), "scale {ppp}");
+        }
     }
 }

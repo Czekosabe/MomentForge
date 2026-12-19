@@ -99,6 +99,7 @@ rec.preview.minimized = Podgląd niedostępny: okno jest zminimalizowane.
 rec.preview.protected = Podgląd niedostępny: okno jest chronione przed przechwytywaniem.
 rec.preview.failed = Podgląd niedostępny: system nie udostępnił podglądu.
 rec.preview.small = Podgląd niedostępny: obszar jest zbyt mały.
+rec.preview.unconfirmed = Podgląd niedostępny: nie udało się jednoznacznie potwierdzić okna.
 rec.preview.a11y = Podgląd wybranego okna: {state}
 rec.audio.monitor = Nagrywany byłby tylko obraz wybranego monitora — bez dźwięku, mikrofonu i dźwięku systemu. Wybór monitora nie jest zgodą na nagrywanie dźwięku. Lista nie pokazuje podglądu zawartości ekranów.
 rec.windows.searching = Wyszukiwanie okien…

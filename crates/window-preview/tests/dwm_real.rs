@@ -9,6 +9,7 @@
 use window_preview::controller::{
     BackendError, PreviewController, PreviewTarget, ThumbnailBackend,
 };
+use window_preview::facts_token;
 use window_preview::model::{PanelRect, PreviewState, Reason};
 use window_preview::sys::{DwmBackend, live_thumbnails};
 use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -16,10 +17,13 @@ use windows_sys::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetClientRect, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DestroyWindow, GetClassNameW, GetClientRect, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
+
+/// The live-registration counter is process-wide, so the tests of this file run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -82,11 +86,28 @@ fn id(h: HWND) -> u64 {
     h as usize as u64
 }
 
-/// A preview target of one of our windows (the owner process is this process).
+/// The identity facts of one of OUR windows: its real class (read from the system) and a fixed image token (the test process is its own image).
+fn test_facts(hwnd: u64, _pid: u32, _start: Option<u64>) -> Option<u64> {
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is a live buffer of the stated length; a handle that names no window returns 0.
+    let n = unsafe { GetClassNameW(hwnd as usize as HWND, buf.as_mut_ptr(), 128) };
+    (n > 0).then(|| facts_token(&String::from_utf16_lossy(&buf[..n as usize]), "test-image"))
+}
+
+fn backend() -> DwmBackend {
+    DwmBackend::with_facts_provider(test_facts)
+}
+
+/// A preview target of one of our windows (the owner process is this process; the creation time and the class/image token are the real ones).
 fn tgt(h: HWND) -> Option<PreviewTarget> {
+    let pid = std::process::id();
     Some(PreviewTarget {
         hwnd: id(h),
-        pid: std::process::id(),
+        pid,
+        created: proc_job::ProcessIdentity::of(pid)
+            .expect("own process identity")
+            .start,
+        facts: test_facts(id(h), pid, None).expect("own window class"),
     })
 }
 
@@ -101,13 +122,16 @@ fn panel() -> PanelRect {
 
 #[test]
 fn the_real_dwm_follows_the_rules_with_own_windows() {
+    let _one_at_a_time = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dest = make_window("MF-PREVIEW-TEST-DEST", 40, 700, 500);
     let a = make_window("MF-PREVIEW-TEST-A", 80, 500, 300);
     let b = make_window("MF-PREVIEW-TEST-B", 120, 420, 420);
     assert_eq!(live_thumbnails(), 0);
 
     // 1. register, the size is the CLIENT area, show, release
-    let mut be = DwmBackend::new();
+    let mut be = backend();
     let h = be.register(id(dest), id(a)).expect("register");
     assert_eq!(live_thumbnails(), 1);
     let size = be.source_size(&h).expect("size");
@@ -121,7 +145,7 @@ fn the_real_dwm_follows_the_rules_with_own_windows() {
     assert_eq!(live_thumbnails(), 0);
 
     // 2. the controller on the real backend: aspect kept, one registration, release on close
-    let mut c = PreviewController::new(DwmBackend::new(), id(dest));
+    let mut c = PreviewController::new(backend(), id(dest));
     c.select(tgt(a));
     match c.frame(panel()) {
         PreviewState::Showing { shown } => {
@@ -177,7 +201,7 @@ fn the_real_dwm_follows_the_rules_with_own_windows() {
     }
 
     // 5. a stale handle is refused by DWM without a crash, and a destroyed source is reported as closed
-    let mut be = DwmBackend::new();
+    let mut be = backend();
     assert!(
         be.register(id(dest), 0xDEAD_BEEF).is_err(),
         "a handle that names no window cannot be registered"
@@ -206,7 +230,7 @@ fn the_real_dwm_follows_the_rules_with_own_windows() {
     assert_eq!(live_thumbnails(), 0);
 
     // 6. repeated selection changes: 200 cycles of open / change / close do not leak registrations, handles, GDI or USER objects
-    let mut c = PreviewController::new(DwmBackend::new(), id(dest));
+    let mut c = PreviewController::new(backend(), id(dest));
     for _ in 0..3 {
         c.select(tgt(a));
         c.frame(panel());
@@ -240,6 +264,67 @@ fn the_real_dwm_follows_the_rules_with_own_windows() {
     unsafe {
         DestroyWindow(a);
         DestroyWindow(b);
+        DestroyWindow(dest);
+    }
+}
+
+/// Identity against the real system: the same handle with another creation time / class token is refused; nothing is registered for it.
+#[test]
+fn a_wrong_identity_is_refused_by_the_real_system_and_registers_nothing() {
+    let _one_at_a_time = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dest = make_window("mf-preview-id-dest", 40, 400, 240);
+    let src = make_window("mf-preview-id-src", 460, 320, 200);
+    let before = live_thumbnails();
+    for bad in [
+        // a recycled process id: same pid and handle, another creation time
+        PreviewTarget {
+            created: tgt(src).unwrap().created + 1,
+            ..tgt(src).unwrap()
+        },
+        // the handle belongs to another process than the chosen one
+        PreviewTarget {
+            pid: std::process::id() + 1,
+            ..tgt(src).unwrap()
+        },
+        // another class/image under the same handle
+        PreviewTarget {
+            facts: tgt(src).unwrap().facts ^ 1,
+            ..tgt(src).unwrap()
+        },
+        // an incomplete choice
+        PreviewTarget {
+            created: 0,
+            ..tgt(src).unwrap()
+        },
+    ] {
+        let mut c = PreviewController::new(backend(), id(dest));
+        c.select(Some(bad));
+        let s = c.frame(panel());
+        assert!(
+            matches!(s, PreviewState::Unavailable(_)),
+            "a wrong identity must not show: {bad:?} -> {s:?}"
+        );
+        assert_eq!(live_thumbnails(), before, "nothing registered for {bad:?}");
+    }
+    // the right identity is shown
+    let mut c = PreviewController::new(backend(), id(dest));
+    c.select(tgt(src));
+    assert!(matches!(c.frame(panel()), PreviewState::Showing { .. }));
+    drop(c);
+    assert_eq!(live_thumbnails(), before);
+    // a backend without a facts provider can never confirm the class and image: no preview
+    let mut c = PreviewController::new(DwmBackend::new(), id(dest));
+    c.select(tgt(src));
+    assert_eq!(
+        c.frame(panel()),
+        PreviewState::Unavailable(Reason::Unconfirmed)
+    );
+    drop(c);
+    // SAFETY: both windows were created by this thread and are destroyed once.
+    unsafe {
+        DestroyWindow(src);
         DestroyWindow(dest);
     }
 }

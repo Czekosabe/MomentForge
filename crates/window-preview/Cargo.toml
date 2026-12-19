@@ -11,6 +11,8 @@ name = "window_preview"
 path = "src/lib.rs"
 
 [dependencies]
+# the existing process identity (pid + creation time) of the recorder's own mechanism; no new external package
+proc-job = { path = "../proc-job", version = "0.0.0" }
 # already in Cargo.lock (capture-win, proc-job); a subset of the same features. DwmRegisterThumbnail / DwmUpdateThumbnailProperties / DwmUnregisterThumbnail
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

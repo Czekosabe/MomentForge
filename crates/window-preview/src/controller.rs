@@ -6,14 +6,19 @@
 //! the desktop (there is no code path that picks another source); (4) `DwmUpdateThumbnailProperties` is called only when the source size or the target
 //! rectangle changed; (5) nothing is read, saved or logged from the picture - the controller never sees one.
 
+use crate::identity::{Identity, LiveFacts, judge};
 use crate::model::{PanelRect, PreviewState, Reason, fit_rect};
 
-/// The window to preview: its handle AND the process that owned it when it was selected. A handle that now belongs to another process (the number was
-/// reused after the window closed) is never previewed: the picker could otherwise show the content of a window the user never chose.
+/// The window to preview: its handle, the process that owned it when it was selected, that process's creation time and a token of the window class and
+/// process image ([`crate::facts_token`]). A handle that now belongs to another process, to a process created at another time or to a window of another class or
+/// image is never previewed (see [`crate::identity`]): the picker could otherwise show the content of a window the user never chose. An incomplete choice
+/// (a zero field) is never confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewTarget {
     pub hwnd: u64,
     pub pid: u32,
+    pub created: u64,
+    pub facts: u64,
 }
 
 /// What the backend reports for a failed call.
@@ -29,8 +34,8 @@ pub enum BackendError {
 pub trait ThumbnailBackend {
     type Handle;
     fn is_window(&mut self, hwnd: u64) -> bool;
-    /// The id of the process that owns the window (`None` when it does not exist).
-    fn owner_pid(&mut self, hwnd: u64) -> Option<u32>;
+    /// The identity facts the system reports for the handle right now (see [`LiveFacts`]); `pid` is the chosen process id.
+    fn live_facts(&mut self, hwnd: u64, pid: u32) -> LiveFacts;
     fn is_minimized(&mut self, hwnd: u64) -> bool;
     /// True when the window opted out of capture (display affinity other than none): such a window is never previewed.
     fn is_protected(&mut self, hwnd: u64) -> bool;
@@ -47,6 +52,9 @@ struct Active<H> {
     last: Option<((i32, i32), PanelRect)>,
 }
 
+/// How many frames a thumbnail stays unregistered after its identity could not be confirmed right after the registration.
+const RETRY_HOLD_FRAMES: u32 = 6;
+
 /// The single-thumbnail controller. See the module documentation for the rules.
 #[derive(Debug)]
 pub struct PreviewController<B: ThumbnailBackend> {
@@ -55,6 +63,9 @@ pub struct PreviewController<B: ThumbnailBackend> {
     target: Option<PreviewTarget>,
     active: Option<Active<B::Handle>>,
     state: PreviewState,
+    /// Frames to wait before registering again after an identity that could not be confirmed right after a registration (no register/unregister cycle on
+    /// every frame when a fact is intermittently unreadable).
+    hold: u32,
 }
 
 impl<H> std::fmt::Debug for Active<H> {
@@ -74,6 +85,7 @@ impl<B: ThumbnailBackend> PreviewController<B> {
             target: None,
             active: None,
             state: PreviewState::Idle,
+            hold: 0,
         }
     }
 
@@ -85,6 +97,7 @@ impl<B: ThumbnailBackend> PreviewController<B> {
         self.release();
         self.target = target;
         self.state = PreviewState::Idle;
+        self.hold = 0;
     }
 
     /// The panel is closed or hidden: everything is released and the state is idle (the selection stays, so reopening shows it again).
@@ -101,8 +114,15 @@ impl<B: ThumbnailBackend> PreviewController<B> {
             return self.state;
         };
         let src = target.hwnd;
-        if !self.backend.is_window(src) || self.backend.owner_pid(src) != Some(target.pid) {
+        if !self.backend.is_window(src) {
             return self.unavailable(Reason::SourceClosed);
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
+            return self.unavailable(Reason::Unconfirmed);
+        }
+        if let Some(r) = self.identity_problem(target) {
+            return self.unavailable(r);
         }
         if self.backend.is_protected(src) {
             return self.unavailable(Reason::Protected);
@@ -112,7 +132,16 @@ impl<B: ThumbnailBackend> PreviewController<B> {
         }
         if self.active.is_none() {
             match self.backend.register(self.dest, src) {
-                Ok(handle) => self.active = Some(Active { handle, last: None }),
+                Ok(handle) => {
+                    self.active = Some(Active { handle, last: None });
+                    // the window may have been replaced between the check above and the registration: look again, release at once when it was
+                    if let Some(r) = self.identity_problem(target) {
+                        if r == Reason::Unconfirmed {
+                            self.hold = RETRY_HOLD_FRAMES;
+                        }
+                        return self.unavailable(r);
+                    }
+                }
                 Err(BackendError::SourceGone) => return self.unavailable(Reason::SourceClosed),
                 Err(BackendError::Failed(_)) => return self.unavailable(Reason::NotAvailable),
             }
@@ -168,6 +197,16 @@ impl<B: ThumbnailBackend> PreviewController<B> {
         &self.backend
     }
 
+    /// `None` when the chosen window is confirmed; otherwise why nothing may be shown (another window under the handle = closed; unreadable = unconfirmed).
+    fn identity_problem(&mut self, target: PreviewTarget) -> Option<Reason> {
+        let live = self.backend.live_facts(target.hwnd, target.pid);
+        match judge(&target, &live) {
+            Identity::Confirmed => None,
+            Identity::Mismatch => Some(Reason::SourceClosed),
+            Identity::Unconfirmed => Some(Reason::Unconfirmed),
+        }
+    }
+
     fn unavailable(&mut self, reason: Reason) -> PreviewState {
         self.release();
         self.state = PreviewState::Unavailable(reason);
@@ -199,6 +238,15 @@ mod tests {
         protected: HashSet<u64>,
         sizes: HashMap<u64, (i32, i32)>,
         pids: HashMap<u64, u32>,
+        starts: HashMap<u32, u64>,
+        facts: HashMap<u64, u64>,
+        unreadable_start: HashSet<u32>,
+        unreadable_owner: HashSet<u64>,
+        /// the window handle `h` is re-created under the SAME value by the same process right after the first identity check (the race)
+        swap_after_register: Option<(u64, u32)>,
+        /// the owner of window `h` becomes unreadable once something is registered (an intermittent access problem)
+        unreadable_after_register: Option<u64>,
+        live_calls: u32,
         fail_register: bool,
         gone_on_update: bool,
         live: Vec<u32>,
@@ -216,8 +264,29 @@ mod tests {
         fn is_window(&mut self, h: u64) -> bool {
             self.windows.contains(&h)
         }
-        fn owner_pid(&mut self, h: u64) -> Option<u32> {
-            self.pids.get(&h).copied()
+        fn live_facts(&mut self, h: u64, pid: u32) -> LiveFacts {
+            self.live_calls += 1;
+            if let Some((hh, other)) = self.swap_after_register
+                && hh == h
+                && self.registers > 0
+            {
+                self.pids.insert(h, other);
+            }
+            let flaky = self.unreadable_after_register == Some(h) && self.registers > 0;
+            LiveFacts {
+                window_exists: self.windows.contains(&h),
+                owner_pid: if self.unreadable_owner.contains(&h) || flaky {
+                    None
+                } else {
+                    self.pids.get(&h).copied()
+                },
+                process_start: if self.unreadable_start.contains(&pid) {
+                    None
+                } else {
+                    self.starts.get(&pid).copied()
+                },
+                facts: self.facts.get(&h).copied(),
+            }
         }
         fn is_minimized(&mut self, h: u64) -> bool {
             self.minimized.contains(&h)
@@ -262,6 +331,8 @@ mod tests {
         Some(PreviewTarget {
             hwnd: h,
             pid: 100 + h as u32,
+            created: 5000 + h,
+            facts: 77,
         })
     }
 
@@ -279,6 +350,8 @@ mod tests {
         for &i in ids {
             f.windows.insert(i);
             f.pids.insert(i, 100 + i as u32);
+            f.starts.insert(100 + i as u32, 5000 + i);
+            f.facts.insert(i, 77);
             f.sizes.insert(i, (640, 360));
         }
         f
@@ -519,5 +592,170 @@ mod tests {
         c.select(None);
         assert_eq!(c.frame(panel()), PreviewState::Idle);
         assert_eq!(c.backend().live.len(), 0);
+    }
+
+    // ---- Task 045: identity of the source (REQ-PRV-04, L-252) ----
+
+    #[test]
+    fn a_process_id_reused_with_another_creation_time_is_never_previewed() {
+        let mut c = PreviewController::new(fake_with(&[1]), 99);
+        c.select(tgt(1));
+        assert!(matches!(c.frame(panel()), PreviewState::Showing { .. }));
+        // same handle, same pid, but the process was created later (a recycled process id)
+        c.backend.starts.insert(101, 999_999);
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::SourceClosed)
+        );
+        assert_eq!(c.active_count(), 0);
+    }
+
+    #[test]
+    fn a_window_of_another_class_or_image_under_the_same_handle_is_never_previewed() {
+        let mut c = PreviewController::new(fake_with(&[1]), 99);
+        c.select(tgt(1));
+        c.frame(panel());
+        c.backend.facts.insert(1, 78);
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::SourceClosed)
+        );
+        assert_eq!(c.active_count(), 0);
+    }
+
+    #[test]
+    fn identity_data_that_cannot_be_read_means_no_preview_and_no_registration() {
+        // access denied for the process start
+        let mut f = fake_with(&[1]);
+        f.unreadable_start.insert(101);
+        let mut c = PreviewController::new(f, 99);
+        c.select(tgt(1));
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::Unconfirmed)
+        );
+        assert_eq!(c.backend().registers, 0);
+        // the owner cannot be read
+        let mut f = fake_with(&[2]);
+        f.unreadable_owner.insert(2);
+        let mut c = PreviewController::new(f, 99);
+        c.select(tgt(2));
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::Unconfirmed)
+        );
+        assert_eq!(c.backend().registers, 0);
+    }
+
+    #[test]
+    fn it_recovers_when_the_unreadable_fact_becomes_readable_again() {
+        let mut f = fake_with(&[1]);
+        f.unreadable_start.insert(101);
+        let mut c = PreviewController::new(f, 99);
+        c.select(tgt(1));
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::Unconfirmed)
+        );
+        c.backend.unreadable_start.clear();
+        assert!(matches!(c.frame(panel()), PreviewState::Showing { .. }));
+    }
+
+    #[test]
+    fn an_incomplete_choice_is_never_registered() {
+        let mut c = PreviewController::new(fake_with(&[1]), 99);
+        c.select(Some(PreviewTarget {
+            created: 0,
+            ..tgt(1).unwrap()
+        }));
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::Unconfirmed)
+        );
+        assert_eq!(c.backend().registers, 0);
+        c.select(Some(PreviewTarget {
+            facts: 0,
+            ..tgt(1).unwrap()
+        }));
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::Unconfirmed)
+        );
+        assert_eq!(c.backend().registers, 0);
+    }
+
+    #[test]
+    fn a_window_replaced_between_the_check_and_the_registration_is_released_at_once() {
+        // the first check passes, the registration happens, and the handle is taken over by another process right then: the second check releases it
+        let mut f = fake_with(&[1]);
+        f.swap_after_register = Some((1, 4242));
+        let mut c = PreviewController::new(f, 99);
+        c.select(tgt(1));
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::SourceClosed)
+        );
+        assert_eq!(c.active_count(), 0, "nothing stays registered");
+        assert_eq!(c.backend().registers, 1);
+        assert_eq!(c.backend().unregisters, 1);
+        assert_eq!(c.backend().live.len(), 0);
+    }
+
+    #[test]
+    fn an_intermittently_unreadable_fact_does_not_cause_a_register_cycle_on_every_frame() {
+        let mut f = fake_with(&[1]);
+        f.unreadable_after_register = Some(1);
+        let mut c = PreviewController::new(f, 99);
+        c.select(tgt(1));
+        for _ in 0..(RETRY_HOLD_FRAMES + 1) {
+            assert_eq!(
+                c.frame(panel()),
+                PreviewState::Unavailable(Reason::Unconfirmed)
+            );
+        }
+        assert_eq!(
+            c.backend().registers,
+            1,
+            "held for {RETRY_HOLD_FRAMES} frames, not registered again each frame"
+        );
+        assert_eq!(c.active_count(), 0);
+        // after the hold the identity is looked at again (the fact is still unreadable here, so nothing is registered)
+        let calls = c.backend().live_calls;
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::Unconfirmed)
+        );
+        assert_eq!(c.backend().live_calls, calls + 1);
+        assert_eq!(c.backend().registers, 1);
+    }
+
+    #[test]
+    fn the_identity_is_checked_before_and_after_the_registration_and_on_every_frame() {
+        let mut c = PreviewController::new(fake_with(&[1]), 99);
+        c.select(tgt(1));
+        c.frame(panel());
+        assert_eq!(
+            c.backend().live_calls,
+            2,
+            "before and right after the registration"
+        );
+        c.frame(panel());
+        c.frame(panel());
+        assert_eq!(c.backend().live_calls, 4, "once per later frame");
+    }
+
+    #[test]
+    fn a_closed_and_re_created_window_under_a_new_handle_is_another_choice() {
+        let mut c = PreviewController::new(fake_with(&[1, 2]), 99);
+        c.select(tgt(1));
+        c.frame(panel());
+        c.backend.windows.remove(&1);
+        assert_eq!(
+            c.frame(panel()),
+            PreviewState::Unavailable(Reason::SourceClosed)
+        );
+        // the re-created window has another handle: it is previewed only when the user chooses it
+        assert_eq!(c.backend().registers, 1);
+        assert_eq!(c.target(), tgt(1));
     }
 }

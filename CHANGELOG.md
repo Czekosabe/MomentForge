@@ -4,6 +4,12 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-19 (sesja 9, Task 045) — izolacja testów i utwardzenie podglądu okna (D-307, L-313, L-314)
+- **L-313:** `TestDir` przydziela katalog atomowo (`alloc_new_dir`), nigdy nie adoptuje istniejącego; 6 testów + mutant starego przydziału; `organize` 20/20.
+- **Tożsamość podglądu (REQ-PRV-04, L-252):** `PreviewTarget` z czasem utworzenia procesu i śladem faktów, funkcja `judge`, kontrola przed/po rejestracji i w każdej klatce, nowy powód `Unconfirmed` (PL/EN); 17 nowych testów, 1 test na prawdziwym DWM, mutanty 5/5.
+- **Koszt podglądu (L-310):** `scripts/measure-preview-cost.ps1` (walidacja przyrządu, plan zamrożony), 3 powtórzenia × 18 okien bazowych: w szumie (L-314); geometria/popup/DPI: 6 testów funkcji `preview_hidden`. Hover niewdrożony (D-307).
+- Selektor PL/EN 260/260.
+
 ### 2026-12-16 (sesja 8, Task 044) — podgląd wybranego okna w selektorze (D-306, ADR 0073, L-310, L-311)
 - Nowy crate `window-preview` (kontroler jednej miniatury DWM, warstwa `unsafe` w `sys`), panel 320×180 pt w selektorze okna (`mf.rec.preview`, PL/EN), zdarzenie `preview` w dzienniku. 22 testy jednostkowe + scenariusz na prawdziwym DWM z własnymi oknami; selektor PL/EN 260/260 (generacja `dev`). Podgląd po najechaniu, wygląd, koszt i zmiana skali systemu: NOT RUN / niewdrożone. Raport: [WINDOW_PREVIEW_TASK044](docs/phases/WINDOW_PREVIEW_TASK044.md).
 

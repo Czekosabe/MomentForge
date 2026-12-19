@@ -14,15 +14,46 @@ pub struct TestDir {
     base: PathBuf,
 }
 
+/// How many names are tried before the allocation gives up (each attempt uses a fresh nonce; an existing directory is never reused).
+const ALLOC_ATTEMPTS: u32 = 64;
+
+/// Creates a NEW directory below `base`, atomically (`create_dir` fails when the name exists, so a directory left behind by an earlier run of a process that had
+/// the same id, a half-finished earlier run or a directory that could not be deleted is never mistaken for one made by this test; L-313). `name_for(attempt)`
+/// proposes the directory name; an existing name is skipped (bounded retries), any other error is returned. Nothing existing is touched or deleted.
+pub fn alloc_new_dir(
+    base: &Path,
+    mut name_for: impl FnMut(u32) -> String,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    for attempt in 0..ALLOC_ATTEMPTS {
+        let path = base.join(name_for(attempt));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free test directory name after {ALLOC_ATTEMPTS} attempts"),
+    ))
+}
+
 impl TestDir {
     pub fn new(name: &str) -> Self {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let path = base.join(format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).expect("create test dir");
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = alloc_new_dir(&base, |attempt| {
+            format!(
+                "{name}-{}-{counter}-{:x}",
+                std::process::id(),
+                nanos.wrapping_add(u128::from(attempt))
+            )
+        })
+        .expect("create test dir");
         Self { path, base }
     }
     pub fn join(&self, p: &str) -> PathBuf {

@@ -5,6 +5,7 @@
 #![allow(unsafe_code)] // thin FFI calls over windows-sys; every block has a SAFETY comment (docs/UNSAFE_INVENTORY.md)
 
 use crate::controller::{BackendError, ThumbnailBackend};
+use crate::identity::LiveFacts;
 use crate::model::PanelRect;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
@@ -44,13 +45,27 @@ fn map_hr(hr: i32) -> BackendError {
 #[derive(Debug)]
 pub struct ThumbnailId(isize);
 
+/// Supplies the application's identity facts of a window: a token of its class and process image ([`crate::facts_token`]), `None` when unreadable. The
+/// application owns this (it already has the discovery of classes and image tokens); this crate does not duplicate that mechanism. `process_start` is the
+/// creation time already read for the same check, so the provider can cache per process instead of reading the image path on every frame.
+pub type FactsProvider = fn(hwnd: u64, pid: u32, process_start: Option<u64>) -> Option<u64>;
+
 /// The real backend.
 #[derive(Debug, Default)]
-pub struct DwmBackend;
+pub struct DwmBackend {
+    facts: Option<FactsProvider>,
+}
 
 impl DwmBackend {
+    /// A backend without a facts provider: every identity check ends `Unconfirmed` (class and image cannot be compared), so nothing is shown.
     pub fn new() -> Self {
-        Self
+        Self { facts: None }
+    }
+
+    pub fn with_facts_provider(provider: FactsProvider) -> Self {
+        Self {
+            facts: Some(provider),
+        }
     }
 }
 
@@ -62,11 +77,23 @@ impl ThumbnailBackend for DwmBackend {
         unsafe { IsWindow(handle(hwnd)) != 0 }
     }
 
-    fn owner_pid(&mut self, hwnd: u64) -> Option<u32> {
-        let mut pid = 0u32;
-        // SAFETY: `pid` is a live u32 the call writes to; a handle that names no window returns 0 (thread id) and leaves `pid` 0, which is mapped to `None`.
-        let thread = unsafe { GetWindowThreadProcessId(handle(hwnd), &raw mut pid) };
-        (thread != 0 && pid != 0).then_some(pid)
+    fn live_facts(&mut self, hwnd: u64, pid: u32) -> LiveFacts {
+        let mut owner = 0u32;
+        // SAFETY: `owner` is a live u32 the call writes to; a handle that names no window returns 0 (thread id) and leaves `owner` 0, which is mapped to `None`.
+        let thread = unsafe { GetWindowThreadProcessId(handle(hwnd), &raw mut owner) };
+        let exists = self.is_window(hwnd);
+        let process_start = proc_job::ProcessIdentity::of(pid).map(|p| p.start);
+        LiveFacts {
+            window_exists: exists,
+            owner_pid: (thread != 0 && owner != 0).then_some(owner),
+            // the creation time of the CHOSEN process id; `None` when it is not running or cannot be opened (never replaced by another value)
+            process_start,
+            facts: if exists {
+                self.facts.and_then(|f| f(hwnd, pid, process_start))
+            } else {
+                None
+            },
+        }
     }
 
     fn is_minimized(&mut self, hwnd: u64) -> bool {

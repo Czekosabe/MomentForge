@@ -99,6 +99,7 @@ rec.preview.minimized = Preview unavailable: the window is minimized.
 rec.preview.protected = Preview unavailable: the window is protected from capture.
 rec.preview.failed = Preview unavailable: the system did not provide a preview.
 rec.preview.small = Preview unavailable: the area is too small.
+rec.preview.unconfirmed = Preview unavailable: the window could not be identified with certainty.
 rec.preview.a11y = Preview of the selected window: {state}
 rec.audio.monitor = Only the picture of the chosen monitor would be recorded — no sound, microphone or system audio. Choosing a monitor is not consent to recording sound. The list shows no preview of what the screens show.
 rec.windows.searching = Searching for windows…

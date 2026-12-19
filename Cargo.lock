@@ -3344,6 +3344,7 @@ dependencies = [
 name = "window-preview"
 version = "0.0.0"
 dependencies = [
+ "proc-job",
  "windows-sys 0.61.2",
 ]
 

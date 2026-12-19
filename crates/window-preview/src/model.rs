@@ -31,6 +31,8 @@ pub enum Reason {
     NotAvailable,
     /// The panel or the source is too small to show anything.
     TooSmall,
+    /// The identity of the chosen window could not be confirmed (an identity fact is unreadable or the choice is incomplete): nothing is shown.
+    Unconfirmed,
 }
 
 /// What the picker shows in the preview panel.

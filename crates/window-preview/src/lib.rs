@@ -13,8 +13,11 @@
 #![deny(unsafe_code)]
 
 pub mod controller;
+pub mod identity;
 pub mod model;
 pub mod sys;
 
 pub use controller::{BackendError, PreviewController, PreviewTarget, ThumbnailBackend};
+pub use identity::{Identity, LiveFacts, facts_token, judge};
 pub use model::{PanelRect, PreviewState, Reason, fit_rect, panel_from_points};
+pub use sys::FactsProvider;
