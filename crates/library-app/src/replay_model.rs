@@ -414,8 +414,13 @@ pub trait ReplayBackend: std::fmt::Debug {
     fn enable(&mut self) -> Result<(), Refusal>;
     /// Stops capturing; a running save is finished first (state `Stopping`).
     fn disable(&mut self);
-    /// Accepts a save of the last `secs` seconds. Capture continues.
-    fn save_last(&mut self, secs: u32) -> Result<SaveAccepted, Refusal>;
+    /// Accepts a save of the last `secs` seconds. Capture continues. `accepted_at` is the moment the command was accepted (the controller's `now`):
+    /// `T` of the clip is that moment on the session timeline and is never recomputed (Task 050).
+    fn save_last(&mut self, secs: u32, accepted_at: Instant) -> Result<SaveAccepted, Refusal>;
+    /// True when the folder lies inside, or contains, the private buffer of a running session: the library must not add it (L-324).
+    fn folder_conflict(&self, _folder: &std::path::Path) -> bool {
+        false
+    }
     /// The history to keep. A shorter history frees material, a longer one does not bring back anything.
     fn set_history_s(&mut self, secs: u32) -> Result<(), LengthProblem>;
     /// Moves background work forward by `elapsed` (called from the application's tick).
@@ -442,7 +447,7 @@ impl ReplayBackend for NotReleasedBackend {
         Err(Refusal::NotReleased)
     }
     fn disable(&mut self) {}
-    fn save_last(&mut self, _secs: u32) -> Result<SaveAccepted, Refusal> {
+    fn save_last(&mut self, _secs: u32, _accepted_at: Instant) -> Result<SaveAccepted, Refusal> {
         Err(Refusal::NotReleased)
     }
     fn set_history_s(&mut self, secs: u32) -> Result<(), LengthProblem> {
@@ -753,6 +758,11 @@ impl ReplayController {
         self.backend.status()
     }
 
+    /// True when adding this folder to the library would put the private buffer of a running session under (or around) a library root.
+    pub fn folder_conflict(&self, folder: &std::path::Path) -> bool {
+        self.backend.folder_conflict(folder)
+    }
+
     pub fn settings(&self) -> ReplaySettings {
         self.settings
     }
@@ -892,7 +902,7 @@ impl ReplayController {
                 if st.available_ms == 0 {
                     return Outcome::Refused(Refusal::NoHistory);
                 }
-                match self.backend.save_last(secs) {
+                match self.backend.save_last(secs, now) {
                     Ok(a) => Outcome::SaveAccepted {
                         requested_ms: a.requested_ms,
                         shorter: a.available_ms < a.requested_ms,
@@ -969,7 +979,7 @@ mod tests {
             Ok(())
         }
         fn disable(&mut self) {}
-        fn save_last(&mut self, secs: u32) -> Result<SaveAccepted, Refusal> {
+        fn save_last(&mut self, secs: u32, _accepted_at: Instant) -> Result<SaveAccepted, Refusal> {
             self.saves.set(self.saves.get() + 1);
             Ok(SaveAccepted {
                 requested_ms: u64::from(secs) * 1000,

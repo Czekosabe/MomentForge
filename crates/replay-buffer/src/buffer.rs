@@ -50,6 +50,9 @@ pub struct Slice {
     pub from: Us,
     pub to: Us,
     pub bytes: u64,
+    /// True only when the segment is `Sealed`: its file is complete and may be READ for an export. A logically available segment (`usable`) may still be
+    /// `Open` (its newest part is being written); the history of the buffer counts it, an export must wait for it (Task 049).
+    pub sealed: bool,
 }
 
 /// The answer of `resolve_save`: what the clip will contain.
@@ -118,6 +121,15 @@ pub struct Buffer {
     /// Segments evicted by an operation that was then refused: the model has forgotten them, so the caller must still be told. Handed out by the next
     /// operation that returns evictions, or by `take_evicted`.
     deferred: Vec<Evicted>,
+}
+
+impl SaveTicket {
+    /// True when every segment of the clip is sealed, i.e. the files may be read now. Logical availability of the history (`Buffer::available_history`)
+    /// is a different question and includes the segment that is still being written.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        !self.slices.is_empty() && self.slices.iter().all(|s| s.sealed)
+    }
 }
 
 impl Buffer {
@@ -453,6 +465,7 @@ impl Buffer {
                 from: g.start.max(actual.0),
                 to: g.end.min(actual.1),
                 bytes: g.bytes,
+                sealed: g.state == SegmentState::Sealed,
             })
             .collect();
         let actual_len = actual.1 - actual.0;

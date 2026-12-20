@@ -258,7 +258,13 @@ pub fn check_ready(path: &Path, prev: Option<(u64, i64)>, now_ms: i64, settle_ms
         return Check::Skip("reparse point");
     }
     if md.is_dir() {
+        if paths::is_replay_buffer_dir(path) {
+            return Check::Skip("own replay buffer folder");
+        }
         return Check::Ready; // a directory is walked by the scanner (bounded)
+    }
+    if path.parent().is_some_and(paths::is_replay_buffer_dir) {
+        return Check::Skip("inside an own replay buffer folder");
     }
     if !paths::is_supported_name(name) {
         return Check::Skip("not a media file");
@@ -485,6 +491,29 @@ mod tests {
             check_ready(&txt, None, 0, 0),
             Check::Skip("not a media file")
         );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_private_replay_buffer_is_never_a_candidate() {
+        let d = tmpdir("replay-buffer");
+        let b = d.join("buffer");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join(paths::REPLAY_BUFFER_MARKER), b"mf-replay-buffer 1").unwrap();
+        let init = b.join("init.mp4");
+        std::fs::write(&init, b"x").unwrap();
+        assert_eq!(
+            check_ready(&init, None, 0, 0),
+            Check::Skip("inside an own replay buffer folder")
+        );
+        assert_eq!(
+            check_ready(&b, None, 0, 0),
+            Check::Skip("own replay buffer folder")
+        );
+        // the same name in an ordinary folder is a normal candidate
+        let other = d.join("clip.mp4");
+        std::fs::write(&other, b"x").unwrap();
+        assert!(!matches!(check_ready(&other, None, 0, 0), Check::Skip(_)));
         let _ = std::fs::remove_dir_all(d);
     }
 }

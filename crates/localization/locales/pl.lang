@@ -280,6 +280,7 @@ hk.local.redo-shift-z = Ctrl+Shift+Z — ponów w edytorze
 hk.local.select-all = Ctrl+A — zaznacz wczytane klipy
 
 # --- Instant Replay (Task 048) ---
+rp.folder-conflict = Ten folder zawiera prywatny bufor Instant Replay i nie można go dodać do biblioteki.
 rp.title = Instant Replay
 rp.reason = Niedostępne: {why}
 rp.state.disabled = Wyłączony

@@ -1445,6 +1445,7 @@ dependencies = [
  "raw-window-handle",
  "recording-core",
  "replay-buffer",
+ "replay-engine",
  "window-preview",
  "windows",
  "windows-core",
@@ -2410,6 +2411,15 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 [[package]]
 name = "replay-buffer"
 version = "0.0.0"
+
+[[package]]
+name = "replay-engine"
+version = "0.0.0"
+dependencies = [
+ "proc-job",
+ "recording-core",
+ "replay-buffer",
+]
 
 [[package]]
 name = "rusqlite"

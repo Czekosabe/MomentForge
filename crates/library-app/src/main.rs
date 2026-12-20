@@ -40,6 +40,7 @@ mod png_out;
 mod recorder_ui;
 mod recovery_script;
 mod renderprobe;
+mod replay_backend;
 mod replay_model;
 #[cfg(test)]
 mod replay_synth;

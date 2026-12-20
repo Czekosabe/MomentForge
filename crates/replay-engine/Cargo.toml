@@ -1,0 +1,21 @@
+[package]
+name = "replay-engine"
+description = "MomentForge Instant Replay engine (Task 049, ADR 0077): a supervised FFmpeg process writes ONE continuous fMP4 session (video + independent audio tracks) as closed fragments, the replay-buffer model decides rotation and saves, and a Save Clip export publishes a finished MP4. Real bytes and files; the picture and audio come from a MediaProvider (synthetic generator in tests, the capture path in the application)."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "replay_engine"
+path = "src/lib.rs"
+
+[dependencies]
+replay-buffer = { path = "../replay-buffer", version = "0.0.0" }
+proc-job = { path = "../proc-job", version = "0.0.0" }
+
+[dev-dependencies]
+recording-core = { path = "../recording-core", version = "0.0.0" }
+
+[lints]
+workspace = true

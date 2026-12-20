@@ -72,12 +72,15 @@ windows = { version = "0.62", features = [
     "Win32_Globalization",
 ] }
 
+# Task 049 (ADR 0077): the Instant Replay engine (a supervised FFmpeg session writing closed fragments); workspace crates, no new package. The application never builds a session
+# unless an `EngineBackend` is injected, which only the non-distributed integration target does (INSTANT_REPLAY_RELEASED stays false).
+replay-engine = { path = "../replay-engine", version = "0.0.0" }
+replay-buffer = { path = "../replay-buffer", version = "0.0.0" }
+
 # Task 037 (L-277): TESTS ONLY - the `#[implement]` macro of `windows` expands to paths of `windows-core`, so the test observer of the dialog (readiness and the documented
 # `IFileDialog::Close` from a callback) needs it as a direct dependency. The package is already locked (0.62.2, same version as the one `windows` uses); no new package.
 [dev-dependencies]
 windows-core = "=0.62.2"
-# Task 048 (ADR 0076): TESTS ONLY - the controlled synthetic Instant Replay backend drives the real buffer model of Task 046; workspace crate, no new package.
-replay-buffer = { path = "../replay-buffer", version = "0.0.0" }
 
 [lints]
 workspace = true

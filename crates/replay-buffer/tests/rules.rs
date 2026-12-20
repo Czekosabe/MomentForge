@@ -706,3 +706,35 @@ fn a_limit_eviction_that_leaves_a_pinned_older_segment_is_counted_as_a_split() {
     );
     b.verify().unwrap();
 }
+
+/// Task 049: logical availability of the history is not readiness of the files. A command inside the segment that is still being written resolves (the
+/// data up to `T` exists logically) but the ticket is NOT ready for an export until every segment of it is sealed.
+#[test]
+fn a_ticket_is_ready_only_when_every_segment_of_it_is_sealed() {
+    let mut b = new_buf(30);
+    fill(&mut b, 0, 3, MB);
+    // the fourth segment is open: 0.5 s of it exists
+    b.open_segment(3 * S).expect("open");
+    b.append(MB / 2, 3 * S + S / 2).expect("append");
+    assert_eq!(
+        b.available_history(),
+        3 * S + S / 2,
+        "the open segment counts for the logical history"
+    );
+    let id = b.request_save(3 * S + S / 2, 3 * S).expect("save");
+    let t = b
+        .resolve_save(id, false)
+        .expect("resolves: the data up to T exists");
+    assert_eq!(t.slices.len(), 4);
+    assert!(t.slices[..3].iter().all(|s| s.sealed) && !t.slices[3].sealed);
+    assert!(
+        !t.ready(),
+        "an open segment must not be read as a finished file"
+    );
+    b.seal(4 * S).expect("seal");
+    // the same save resolved again (idempotent) now sees the sealed segment
+    let again = b.resolve_save(id, false).expect("again");
+    assert!(again.slices.iter().all(|s| s.sealed));
+    assert!(again.ready());
+    b.release_save(id, SaveOutcome::Completed).expect("release");
+}

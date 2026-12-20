@@ -77,6 +77,8 @@ pub struct ScanProgress {
     pub unsettled: u64,
     /// Reparse points skipped.
     pub skipped_reparse: u64,
+    /// Folders skipped because they are the private buffer of Instant Replay (marker file; Task 049).
+    pub skipped_own_buffer: u64,
     /// Files with unsupported extensions ignored.
     pub skipped_other_ext: u64,
     /// Files whose path is not valid Unicode (not representable in the database; skipped and counted).
@@ -201,6 +203,10 @@ impl Library {
                     continue;
                 }
             };
+            if paths::is_replay_buffer_dir(&dir) {
+                prog.skipped_own_buffer += 1;
+                continue;
+            }
             prog.dirs += 1;
             for entry in rd {
                 if cancel.is_cancelled() {
@@ -827,6 +833,10 @@ impl Library {
                             rep.progress.dir_errors += 1;
                             continue;
                         };
+                        if paths::is_replay_buffer_dir(&dir) {
+                            rep.progress.skipped_own_buffer += 1;
+                            continue;
+                        }
                         for entry in rd.flatten() {
                             let Ok(md) = entry.metadata() else { continue };
                             if paths::is_reparse_point(&md) && !opts.follow_reparse {

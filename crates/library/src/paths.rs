@@ -7,6 +7,16 @@ use std::time::SystemTime;
 /// The Windows path separator.
 const SEP: char = '\u{5c}';
 
+/// The marker file of an Instant Replay buffer folder (Task 049, ADR 0077, L-324). A folder that contains it holds private, unfinished buffer data (`init.mp4`,
+/// fragments): the scanner and the watcher never index anything in it, whatever way the folder got under a library root.
+pub const REPLAY_BUFFER_MARKER: &str = ".mf-replay-buffer";
+
+/// True when `dir` is an Instant Replay buffer folder.
+#[must_use]
+pub fn is_replay_buffer_dir(dir: &Path) -> bool {
+    dir.join(REPLAY_BUFFER_MARKER).is_file()
+}
+
 /// Extensions the scanner treats as candidate media files (lower case, without the dot). Others are ignored and counted.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm"];
 

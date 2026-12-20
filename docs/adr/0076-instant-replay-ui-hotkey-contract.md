@@ -2,6 +2,8 @@
 
 Status: **PROPONOWANY** (agent, Task 048, 2026-12-20; do oceny koordynatora). Uzupełnia [ADR 0074](0074-instant-replay-buffer-storage.md) (model bufora) i [ADR 0075](0075-instant-replay-media-pipeline.md) (potok medialny) o warstwę sterowania. Dotyczy REQ-REP-01, REQ-REP-14, REQ-HKY-01…06. Dowody: [raport Task 048](../phases/UI_HOTKEYS_TASK048.md).
 
+> Decyzja koordynatora (polecenie „Tasks 049–051”, 2026-12-20): wspólny kontroler **przyjęty**; domyślne Ctrl+Shift+F8 (bufor), F9 (nagrywanie ręczne), F10 (zapis klipu); Ctrl+Shift+F11 to tylko propozycja przyszłego mikrofonu — **nie rejestrować**; wybory użytkownika zachowane; skróty globalne, autostart i przechwytywanie domyślnie WYŁĄCZONE; `INSTANT_REPLAY_RELEASED = false` w całym zakresie, bez flagi/zmiennej/ustawienia obejścia.
+
 ## Kontekst
 Model bufora (Task 046) i pomiary potoku (Task 047) istnieją, ale **nie ma produkcyjnego backendu** zapisującego segmenty. Polecenie koordynatora wymaga sekcji interfejsu, stanów, skrótów i jednolitego kontraktu przycisk/skrót, a zarazem zakazuje udawania działającej funkcji i publikowania aktywnego backendu bez warunków bezpieczeństwa.
 

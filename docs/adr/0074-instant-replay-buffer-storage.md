@@ -2,6 +2,8 @@
 
 Status: **PROPONOWANY** (agent, Task 046, 2026-12-19; do oceny koordynatora). Rozwija kierunek ADR 0072 zaakceptowany przez koordynatora (bufor kołowy zakodowanych segmentów na obecnym CFR + Slots). Dotyczy [REQ-REP-10…16](../REQUIREMENTS.md), [L-308, L-309](../KNOWN_ISSUES.md). Model: crate `replay-buffer` (czysty, `forbid(unsafe_code)`, bez zależności).
 
+> Decyzja koordynatora (polecenie „Tasks 049–051”, 2026-12-20): model bufora i dysk **przyjęte** jako pierwszy wariant integracji; nośnik docelowy wymaga porównania kosztów; budżet bajtów jest **sufitem**, nie zgodą na stałe przechowywanie dodatkowych 120 s.
+
 ## Kontekst
 Instant Replay trzyma historię zakodowanego obrazu i dźwięku i na polecenie zapisuje ostatnie X minut. Muszą być spełnione: stała górna granica zasobów (REQ-REP-15), brak zatrzymania przechwytywania przy zapisie (REQ-REP-14), dokładny punkt końcowy = moment przyjęcia polecenia (REQ-REP-10), jawna krótsza historia (REQ-REP-12), brak mieszania źródeł (REQ-REP-13). Surowe klatki nigdy nie są przechowywane.
 

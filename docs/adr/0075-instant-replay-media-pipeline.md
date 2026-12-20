@@ -2,6 +2,8 @@
 
 Status: **PROPONOWANY** (agent, Task 047, 2026-12-20; do oceny koordynatora). Uzupełnia [ADR 0074](0074-instant-replay-buffer-storage.md) (model i nośnik) o format zapisu segmentów. Dotyczy REQ-REP-10…15. Dowody: [raport Task 047](../phases/MEDIA_PIPELINE_TASK047.md), [poc/instant-replay-media](../../poc/instant-replay-media/README.md).
 
+> Decyzja koordynatora (polecenie „Tasks 049–051”, 2026-12-20): ciągły fMP4 na wspólnej osi z osobnym `init` na sesję **przyjęty**; **A1 (pkt 5) ODRZUCONY jako domyślny zapis dokładny** (pominięcie ostatniego ułamka sekundy może uciąć samą akcję; zaokrąglenie do GOP ≠ niepełna historia) — pozostaje wyłącznie kontrolą diagnostyczną; A3 z ukrytą treścią poza zakresem odrzucony. Wykonanie: [ADR 0077](0077-instant-replay-segment-writer.md), Task 050.
+
 ## Kontekst
 Model bufora (Task 046) nie zna formatu segmentów. Pierwsza hipoteza (ADR 0072): niezależne pliki MP4 po ≈ 1 s, zapis klipu = sklejenie plików demuxerem `concat` z kopiowaniem strumienia. Pomiar na syntetycznych źródłach (obraz z identyfikatorem klatki, trzy ścieżki audio z markerami) tę hipotezę **obalił**: audio każdego pliku jest dłuższe niż obraz (1,013–1,016 s przy obrazie 1,000 s), `concat` wydłuża oś o czas dłuższego strumienia, więc dźwięk dryfuje względem obrazu o ok. 8,7 ms/s (klip 5 min: ±1,9 s), a na szwach powstają skoki znaczników czasu obrazu ok. 18 ms.
 

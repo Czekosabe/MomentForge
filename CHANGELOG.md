@@ -4,6 +4,11 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-20 (sesja 12, Task 049) — Instant Replay: zapis segmentów i backend (D-311, ADR 0077, L-326…L-330)
+- Nowy crate `replay-engine` (bez `unsafe`): jeden nadzorowany proces FFmpeg LGPL na sesję (AVI przez stdin → fMP4/HLS, NVENC, 3 ścieżki AAC), dowód kompletności fragmentu (pudełka ISO BMFF), rotacja wyłącznie przez model `replay-buffer`, indeks wersjonowany, klip składany ze zweryfikowanych fragmentów i publikowany atomowo pod unikalną nazwą.
+- `replay-buffer`: `Slice.sealed`, `SaveTicket::ready()`. `library`: katalog ze znacznikiem `.mf-replay-buffer` nigdy nie jest skanowany/obserwowany. `library-app`: `ReplayBackend::save_last(secs, accepted_at)`, `folder_conflict`, adapter `EngineBackend` (tylko wstrzykiwany; `INSTANT_REPLAY_RELEASED = false`), odmowa dodania folderu nakładającego się na bufor (PL/EN).
+- Pierwszy zapis z żywego potoku (1080p60 NVENC, syntetyczne źródło): klatki 600…1439 ciągłe, jeden koder, gotowość po 1,4 s; 10 testów procesowych, 5 mutantów silnika, clippy `-D warnings` czysty. Zapis dokładny co do całych fragmentów (L-326) — dokładność klatkowa: Task 050.
+
 ### 2026-12-20 (sesja 11, Task 048) — Instant Replay: sekcja interfejsu, stany i kontrakt skrótów (D-310, ADR 0076, L-323…L-325)
 - Nowe moduły `replay_model` (stany, odmowy, polecenia, ustawienia `replay.txt`, kontroler), `replay_ui` (okno „Instant Replay”, identyfikatory `mf.rp.*`), `replay_synth` (backend testowy, tylko `#[cfg(test)]`); akcje skrótów przełączania Instant Replay i zapisu ostatnich X (rejestracja wyłączona stałą `INSTANT_REPLAY_RELEASED = false`); klucze PL/EN `rp.*`.
 - Sekcja widoczna, ale „niedostępna w tej wersji” (produkcyjny backend nie istnieje). 47 testów (reguły kontraktu, scenariusze stanów, 5-minutowy zapis na modelu, lokalizacja, skróty), 28/28 mutantów wykrytych, clippy `-D warnings` czysty. Bez przechwytywania, bez nowych źródeł, bez zmian zachowania nagrywania.

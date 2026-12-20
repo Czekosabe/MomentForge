@@ -111,6 +111,11 @@ impl ReplayPanel {
         }
     }
 
+    /// True when the folder must not be added to the library (it overlaps the private buffer of a running session; L-324).
+    pub fn folder_conflict(&self, folder: &std::path::Path) -> bool {
+        self.ctl.folder_conflict(folder)
+    }
+
     pub fn toggle(&mut self) {
         self.open = !self.open;
         let open = self.open;

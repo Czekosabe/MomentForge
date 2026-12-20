@@ -533,3 +533,33 @@ fn access_denied_directory_does_not_mark_its_files_missing() {
     );
     assert!(all(&db).iter().all(|r| r.state == ClipState::Available));
 }
+
+/// L-324 (Task 049): a folder that holds the private buffer of Instant Replay is never indexed, even when it was added to the library as a root or lies
+/// under one. `init.mp4` and the fragments are media names; only the marker keeps them out.
+#[test]
+fn an_instant_replay_buffer_folder_is_never_indexed_under_or_as_a_root() {
+    let t = TestDir::new("scan-replay-buffer");
+    let root = t.join("media");
+    write_aged(&root.join("keep.mp4"), &good_mp4(600), 3600);
+    let buf = root.join("hidden-buffer");
+    write_aged(&buf.join("init.mp4"), &good_mp4(60), 3600);
+    write_aged(&buf.join("seg_00000001.mp4"), &good_mp4(60), 3600);
+    std::fs::write(
+        buf.join(library::paths::REPLAY_BUFFER_MARKER),
+        b"mf-replay-buffer 1\n",
+    )
+    .expect("marker");
+    let (mut lib, db) = open(&t);
+    let f = lib.add_folder(&root, true, None).expect("add");
+    let r = scan(&mut lib, f.id);
+    assert_eq!(r.progress.files_seen, 1, "{:?}", r.progress);
+    assert_eq!(r.progress.skipped_own_buffer, 1);
+    assert_eq!(all(&db).len(), 1);
+    // the buffer folder as a root of its own: nothing is indexed either
+    let g = lib
+        .add_folder(&buf, true, None)
+        .expect("add the buffer folder");
+    let r2 = scan(&mut lib, g.id);
+    assert_eq!(r2.progress.files_seen, 0, "{:?}", r2.progress);
+    assert_eq!(all(&db).len(), 1);
+}

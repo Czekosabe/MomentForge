@@ -1803,10 +1803,15 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                         match rx.try_recv() {
                             Ok(crate::winshell::Picked::Folder(path)) => {
                                 self.picker = None;
-                                self.lib.send(Cmd::AddFolder {
-                                    path,
-                                    recursive: self.add_recursive,
-                                });
+                                if self.replay.folder_conflict(&path) {
+                                    // L-324: the private Instant Replay buffer is never a library folder
+                                    self.notice = Some(t("rp.folder-conflict"));
+                                } else {
+                                    self.lib.send(Cmd::AddFolder {
+                                        path,
+                                        recursive: self.add_recursive,
+                                    });
+                                }
                             }
                             Ok(crate::winshell::Picked::Cancelled) => self.picker = None,
                             Ok(crate::winshell::Picked::Failed(e)) => {
@@ -1827,10 +1832,15 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                             .desired_width(f32::INFINITY),
                     );
                     if ui.button("Dodaj i skanuj").clicked() && !self.add_path.trim().is_empty() {
-                        self.lib.send(Cmd::AddFolder {
-                            path: PathBuf::from(self.add_path.trim()),
-                            recursive: self.add_recursive,
-                        });
+                        let path = PathBuf::from(self.add_path.trim());
+                        if self.replay.folder_conflict(&path) {
+                            self.notice = Some(t("rp.folder-conflict"));
+                        } else {
+                            self.lib.send(Cmd::AddFolder {
+                                path,
+                                recursive: self.add_recursive,
+                            });
+                        }
                         self.add_path.clear();
                     }
                     ui.separator();

@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use replay_buffer::{Buffer, BufferError, Limits, SaveId, SaveOutcome, SourceKey, SourceKind};
 
@@ -407,7 +407,7 @@ impl ReplayBackend for SyntheticBackend {
         self.finish_stop_if_ready();
     }
 
-    fn save_last(&mut self, secs: u32) -> Result<SaveAccepted, Refusal> {
+    fn save_last(&mut self, secs: u32, _accepted_at: Instant) -> Result<SaveAccepted, Refusal> {
         if !self.enabled {
             return Err(Refusal::NotEnabled);
         }
@@ -491,8 +491,8 @@ impl ReplayBackend for SharedBackend {
     fn disable(&mut self) {
         self.0.borrow_mut().disable();
     }
-    fn save_last(&mut self, secs: u32) -> Result<SaveAccepted, Refusal> {
-        self.0.borrow_mut().save_last(secs)
+    fn save_last(&mut self, secs: u32, accepted_at: Instant) -> Result<SaveAccepted, Refusal> {
+        self.0.borrow_mut().save_last(secs, accepted_at)
     }
     fn set_history_s(&mut self, secs: u32) -> Result<(), LengthProblem> {
         self.0.borrow_mut().set_history_s(secs)

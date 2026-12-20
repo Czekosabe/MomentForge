@@ -276,6 +276,7 @@ hk.local.redo-shift-z = Ctrl+Shift+Z — redo in the editor
 hk.local.select-all = Ctrl+A — select the loaded clips
 
 # --- Instant Replay (Task 048) ---
+rp.folder-conflict = This folder holds the private Instant Replay buffer and cannot be added to the library.
 rp.title = Instant Replay
 rp.reason = Unavailable: {why}
 rp.state.disabled = Off
