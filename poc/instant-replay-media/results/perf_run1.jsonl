@@ -1,0 +1,8 @@
+{"cond": "A", "rep": 1, "ffmpeg_rc": 0, "wall_s": 59.63, "save": {}}
+{"cond": "B", "rep": 1, "ffmpeg_rc": 0, "wall_s": 59.64, "save": {}}
+{"cond": "C", "rep": 1, "ffmpeg_rc": 0, "wall_s": 59.62, "save": {}, "segments_left": 21, "segments_deleted": 39, "seal_step_max_s": 1.002, "seal_step_min_s": 0.962, "seal_steps": [1.002, 1.0, 1.0, 0.999, 1.0, 1.001, 0.999, 1.0, 1.002, 0.999, 1.0, 0.999, 1.002, 1.0, 0.999, 1.0, 1.0, 1.001, 0.998, 0.962]}
+{"cond": "D", "rep": 1, "ffmpeg_rc": 0, "wall_s": 59.66, "save": {"cmd_wall": 1797722592.023786, "T_stream_s": 38.006394386291504, "error": "timeout waiting for the segment"}, "segments_left": 21, "segments_deleted": 39, "seal_step_max_s": 1.014, "seal_step_min_s": 0.963, "seal_steps": [1.008, 0.99, 1.001, 1.0, 1.0, 1.001, 0.998, 1.0, 1.014, 0.988, 0.998, 1.001, 1.0, 1.002, 1.0, 0.999, 1.001, 1.0, 0.998, 0.963]}
+{"cond": "A", "rep": 2, "ffmpeg_rc": 0, "wall_s": 59.72, "save": {}}
+{"cond": "B", "rep": 2, "ffmpeg_rc": 0, "wall_s": 59.62, "save": {}}
+{"cond": "C", "rep": 2, "ffmpeg_rc": 0, "wall_s": 59.61, "save": {}, "segments_left": 21, "segments_deleted": 39, "seal_step_max_s": 1.001, "seal_step_min_s": 0.963, "seal_steps": [1.001, 1.001, 0.999, 1.0, 1.001, 0.999, 1.0, 1.0, 0.999, 1.001, 0.998, 1.001, 1.0, 0.999, 1.0, 1.0, 1.0, 1.0, 0.999, 0.963]}
+{"cond": "D", "rep": 2, "ffmpeg_rc": 0, "wall_s": 59.65, "save": {"cmd_wall": 1797722873.0690362, "T_stream_s": 38.00123643875122, "error": "timeout waiting for the segment"}, "segments_left": 21, "segments_deleted": 39, "seal_step_max_s": 1.011, "seal_step_min_s": 0.963, "seal_steps": [1.011, 0.989, 1.002, 0.998, 1.001, 0.999, 1.0, 1.002, 0.998, 1.001, 1.0, 1.0, 0.999, 1.001, 0.999, 1.0, 1.0, 0.999, 1.001, 0.963]}

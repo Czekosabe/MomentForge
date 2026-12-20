@@ -4,6 +4,10 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-20 (sesja 10, Task 047) — potok medialny Instant Replay: pomiary na zakodowanych segmentach (D-309, ADR 0075, L-319…L-321)
+- Eksperymenty `poc/instant-replay-media` (źródła syntetyczne, licznik wywołań FFmpeg 161/180): dryf A/V przy sklejaniu niezależnych plików `concat` (≈ 8,7 ms/s) i jego brak przy ciągłym fMP4 z zapisem przez sklejenie bajtów (klipy 15 s…5 min: dokładne klatki, A/V 0 ±1 ms); warianty granic A1/A2/A3/B/C/D; trzy niezależne ścieżki audio; koszt zasobów A–D; VLC otwiera klipy.
+- ADR 0075 (PROPONOWANY), raport fazy, D-309; bez zmian kodu produktu.
+
 ### 2026-12-19 (sesja 9, Task 046) — model bufora Instant Replay i kontrakt Save Clip (D-308, ADR 0074, L-318)
 - Nowy crate `replay-buffer` (czysty model, `forbid(unsafe_code)`, zero zależności): segmenty zakodowanych danych, sesje, rotacja, przypięcia, limity z jawną odmową, kontrakt `[T − X, T)`, odzyskiwanie po restarcie jako sesja nieaktualna. 28 testów reguł, 5 testów symulacji (8 h symulowanych), 16/16 mutantów wykrytych. Funkcja niedostępna dla użytkownika; bez integracji z rejestratorem.
 - ADR 0074 (RAM / dysk / hybryda, arytmetyka kosztów), macierz ograniczeń L-205…L-309, plan testu 8 h (NOT RUN).

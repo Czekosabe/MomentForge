@@ -1,0 +1,136 @@
+{
+ "render_rc": 0,
+ "clip_rc": 0,
+ "clip": {
+  "rc": 0,
+  "frames": 4800,
+  "first_id": 3600,
+  "last_id": 8399,
+  "tracks": {
+   "game": {
+    "pcm_seconds": 80.011,
+    "bursts": 800,
+    "pcm_sha256_16": "f1747c7f88c4a9ba",
+    "first_burst_s": 0.1,
+    "last_burst_s": 80.0,
+    "energy_in_own_and_other_windows_rms": {
+     "game": 13773.62,
+     "messenger": 0.0,
+     "microphone": 0.0
+    },
+    "last_burst_slot": 2
+   },
+   "messenger": {
+    "pcm_seconds": 80.011,
+    "bursts": 400,
+    "pcm_sha256_16": "1ac5bd8d675405a6",
+    "first_burst_s": 0.033,
+    "last_burst_s": 39.933,
+    "energy_in_own_and_other_windows_rms": {
+     "game": 0.06,
+     "messenger": 6897.29,
+     "microphone": 0.0
+    },
+    "last_burst_slot": 39
+   },
+   "microphone": {
+    "pcm_seconds": 80.011,
+    "bursts": 800,
+    "pcm_sha256_16": "e24fc7f48dc73d27",
+    "first_burst_s": 0.066,
+    "last_burst_s": 79.966,
+    "energy_in_own_and_other_windows_rms": {
+     "game": 0.0,
+     "messenger": 0.34,
+     "microphone": 13775.36
+    },
+    "last_burst_slot": 39
+   }
+  }
+ },
+ "probe_clip": {
+  "programs": [],
+  "stream_groups": [],
+  "streams": [
+   {
+    "index": 0,
+    "codec_name": "h264",
+    "codec_type": "video",
+    "start_time": "60.021029",
+    "duration": "140.021354",
+    "tags": {
+     "handler_name": "VideoHandler"
+    }
+   },
+   {
+    "index": 1,
+    "codec_name": "aac",
+    "codec_type": "audio",
+    "start_time": "60.032000",
+    "duration": "140.032000",
+    "tags": {
+     "handler_name": "mf-track-game"
+    }
+   },
+   {
+    "index": 2,
+    "codec_name": "aac",
+    "codec_type": "audio",
+    "start_time": "60.032000",
+    "duration": "140.032000",
+    "tags": {
+     "handler_name": "mf-track-messenger"
+    }
+   },
+   {
+    "index": 3,
+    "codec_name": "aac",
+    "codec_type": "audio",
+    "start_time": "60.032000",
+    "duration": "140.032000",
+    "tags": {
+     "handler_name": "mf-track-microphone"
+    }
+   }
+  ],
+  "format": {
+   "start_time": "60.021029",
+   "duration": "140.042971"
+  }
+ },
+ "disable_rc": 0,
+ "clip_without_messenger": {
+  "rc": 0,
+  "frames": 4800,
+  "first_id": 3600,
+  "last_id": 8399,
+  "tracks": {
+   "game": {
+    "pcm_seconds": 80.01,
+    "bursts": 800,
+    "pcm_sha256_16": "cf910e71dd63d824",
+    "first_burst_s": 0.099,
+    "last_burst_s": 79.999,
+    "energy_in_own_and_other_windows_rms": {
+     "game": 13765.38,
+     "messenger": 0.0,
+     "microphone": 0.0
+    },
+    "last_burst_slot": 1
+   },
+   "microphone": {
+    "pcm_seconds": 80.01,
+    "bursts": 800,
+    "pcm_sha256_16": "042f2700d506b990",
+    "first_burst_s": 0.065,
+    "last_burst_s": 79.965,
+    "energy_in_own_and_other_windows_rms": {
+     "game": 0.0,
+     "messenger": 0.34,
+     "microphone": 13767.84
+    },
+    "last_burst_slot": 39
+   }
+  }
+ }
+}
