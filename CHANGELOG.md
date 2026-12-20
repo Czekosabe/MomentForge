@@ -4,6 +4,10 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-20 (sesja 13, Task 050) — Instant Replay: dokładny Save Clip (D-312, L-331…L-335)
+- `replay-engine`: strategia `Exact` (całe fragmenty kopiowane, ≤ 2 fragmenty graniczne kodowane od nowego IDR, audio dekodowane z pre-rollem i kodowane do AAC raz, składanie na osi zerowej), `FullReencode` jako wzorzec, `WholeFragments` jako diagnostyka; planista `plan.rs` (reguła `T−X ≤ n/fps < T`), narzędzia ISO BMFF, analizator audio (przesunięcie, dryf, brakujące okresy, wycieki), haki testowe. Pre-roll przypięty drugim zapisem modelu; limit eksportów atomowo; pliki pośrednie w prywatnym katalogu sesji.
+- Test 345 s: dwa klipy 18 000 obrazów (631…18 630 i 1 232…19 231 dla rzeczywistego `T`), 0 przerw, 3 ścieżki audio z przesunięciem 0 i bez szwów, jeden koder; 15 mutantów planisty KILLED; przypadki krótkie, luka, cisza ścieżki, utrata źródła, nakładanie zapisów PASS. Czas do gotowości klipu 5-min 33–92 s (L-332); wywołania FFmpeg ≈ 253/180 (L-331).
+
 ### 2026-12-20 (sesja 12, Task 049) — Instant Replay: zapis segmentów i backend (D-311, ADR 0077, L-326…L-330)
 - Nowy crate `replay-engine` (bez `unsafe`): jeden nadzorowany proces FFmpeg LGPL na sesję (AVI przez stdin → fMP4/HLS, NVENC, 3 ścieżki AAC), dowód kompletności fragmentu (pudełka ISO BMFF), rotacja wyłącznie przez model `replay-buffer`, indeks wersjonowany, klip składany ze zweryfikowanych fragmentów i publikowany atomowo pod unikalną nazwą.
 - `replay-buffer`: `Slice.sealed`, `SaveTicket::ready()`. `library`: katalog ze znacznikiem `.mf-replay-buffer` nigdy nie jest skanowany/obserwowany. `library-app`: `ReplayBackend::save_last(secs, accepted_at)`, `folder_conflict`, adapter `EngineBackend` (tylko wstrzykiwany; `INSTANT_REPLAY_RELEASED = false`), odmowa dodania folderu nakładającego się na bufor (PL/EN).

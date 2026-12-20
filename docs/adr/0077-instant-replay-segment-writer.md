@@ -26,3 +26,5 @@ Status: **PROPONOWANY** (agent, Task 049, 2026-12-20; wykonawczy, krótki wg D-0
 
 ## Konsekwencje
 Pierwsza droga używa istniejącego mechanizmu procesu (Job Object) i bez nowych zależności natywnych. Koszt: jeden proces FFmpeg na sesję i przesyłanie surowych klatek BGRA potokiem (jak w istniejącym nagrywaniu); koszt do pomiaru w Task 051. Jeżeli pomiar lub niezawodność wykaże ograniczenia, wariant D pozostaje do osobnej decyzji.
+
+**Notatka statusu (Task 050, D-312):** zapis klipu: domyślnie `Exact` (nie sklejanie całych fragmentów z Task 049); model trzyma `historia + 1 fragment` dla pre-rollu audio, pliki pośrednie eksportu w prywatnym katalogu sesji (nigdy w bibliotece), limit eksportów atomowo.

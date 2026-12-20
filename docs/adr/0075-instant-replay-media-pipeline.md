@@ -28,3 +28,5 @@ Model bufora (Task 046) nie zna formatu segmentów. Pierwsza hipoteza (ADR 0072)
 - **Przekodowanie całego klipu (D)**: poprawne (900/900, A/V 0), ale koszt czasu rośnie z długością klipu i wprost łamie ograniczenia D-120/D-125 dla klipów dłuższych; zachowane jako odniesienie.
 - **Kopia z listą edycji (A3)**: dokładny początek widoczny, ale **30 dodatkowych obrazów fizycznie w pliku** (ukryte tylko listą edycji) — niebezpieczne dla edytorów ignorujących listę; nie w domyślnej ścieżce.
 - **`-ss` na wejściu `concat` + kopia (A2)**: nie daje ani dokładnego początku, ani końca.
+
+**Notatka statusu (Task 050, D-312):** dokładny zapis klipu zaimplementowany jako strategia `Exact` (kopia całych fragmentów, ≤ 2 granice kodowane od nowego IDR, audio kodowane raz z pre-rollem, składanie na osi zerowej); A1 (całe fragmenty) pozostaje wyłącznie diagnostyką (60 obrazów brakuje, audio −128 próbek). Test 345 s PASS na generatorze syntetycznym; czas do gotowości i koszt: L-332. Blokada wydania bez zmian.

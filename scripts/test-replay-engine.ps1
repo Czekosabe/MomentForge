@@ -13,7 +13,7 @@ param(
 )
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $cargo = Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe'
-$args2 = @('test', '--release', '-p', 'replay-engine', '--test', 'first_clip', '--test', 'engine_it', '--', '--ignored', '--test-threads=1', '--nocapture')
+$args2 = @('test', '--release', '-p', 'replay-engine', '--test', 'first_clip', '--test', 'engine_it', '--test', 'probe', '--test', 'exact_it', '--', '--ignored', '--test-threads=1', '--nocapture')
 if ($Filter) { $args2 += $Filter }
 & pwsh -NoProfile -File scripts/resource-guard.ps1 -Action Run -Name 'replay-engine-it' -Class Heavy -FilePath $cargo -ArgumentList ($args2 -join ',') -LogPath "$LogDir/replay-engine-it.log"
 exit $LASTEXITCODE

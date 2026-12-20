@@ -227,7 +227,26 @@ pub fn parse_fragment(data: &[u8]) -> Result<FragmentInfo, BoxError> {
     })
 }
 
-fn parse_traf(payload: &[u8]) -> Result<(TrackFragment, u64), BoxError> {
+/// One sample of a track fragment (the fields of a `trun` entry, resolved against the `tfhd` defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    pub duration: u32,
+    pub size: u32,
+    /// `sample_flags` (bit 16 = not a sync sample); the first sample of a `trun` without its own flags uses the `first_sample_flags`.
+    pub flags: u32,
+    /// Composition time offset (pts - dts) in track time units.
+    pub cts_offset: i32,
+}
+
+/// A track fragment with its samples: what is needed to plan an exact cut and to patch the decode time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafDetail {
+    pub track_id: u32,
+    pub base_dts: u64,
+    pub samples: Vec<Sample>,
+}
+
+fn traf_detail(payload: &[u8]) -> Result<TrafDetail, BoxError> {
     let inner = boxes(payload)?;
     let tfhd = find(&inner, b"tfhd").ok_or(BoxError::Malformed("no tfhd"))?;
     let flags = be32(tfhd.payload, 0).ok_or(BoxError::Truncated("tfhd"))? & 0x00FF_FFFF;
@@ -242,12 +261,12 @@ fn parse_traf(payload: &[u8]) -> Result<(TrackFragment, u64), BoxError> {
     let default_duration = if flags & 0x08 != 0 {
         let v = be32(tfhd.payload, at).ok_or(BoxError::Truncated("tfhd default duration"))?;
         at += 4;
-        u64::from(v)
+        v
     } else {
         0
     };
     let default_size = if flags & 0x10 != 0 {
-        u64::from(be32(tfhd.payload, at).ok_or(BoxError::Truncated("tfhd default size"))?)
+        be32(tfhd.payload, at).ok_or(BoxError::Truncated("tfhd default size"))?
     } else {
         0
     };
@@ -257,13 +276,10 @@ fn parse_traf(payload: &[u8]) -> Result<(TrackFragment, u64), BoxError> {
         _ => be32(tfdt.payload, 4).map(u64::from),
     }
     .ok_or(BoxError::Truncated("tfdt"))?;
-    let mut duration = 0u64;
-    let mut samples = 0u32;
-    let mut bytes = 0u64;
-    let mut starts_with_sync = false;
-    let mut first = true;
+    let mut samples = Vec::new();
     for trun in inner.iter().filter(|x| &x.kind == b"trun") {
         let p = trun.payload;
+        let version = p.first().copied().unwrap_or(0);
         let tflags = be32(p, 0).ok_or(BoxError::Truncated("trun"))? & 0x00FF_FFFF;
         let count = be32(p, 4).ok_or(BoxError::Truncated("trun count"))? as usize;
         let mut off = 8usize;
@@ -278,48 +294,218 @@ fn parse_traf(payload: &[u8]) -> Result<(TrackFragment, u64), BoxError> {
             None
         };
         for i in 0..count {
-            let mut dur = default_duration;
-            let mut size = default_size;
-            let mut sflags: Option<u32> = None;
+            let mut sm = Sample {
+                duration: default_duration,
+                size: default_size,
+                flags: 0,
+                cts_offset: 0,
+            };
             if tflags & 0x100 != 0 {
-                dur = u64::from(be32(p, off).ok_or(BoxError::Truncated("trun duration"))?);
+                sm.duration = be32(p, off).ok_or(BoxError::Truncated("trun duration"))?;
                 off += 4;
             }
             if tflags & 0x200 != 0 {
-                size = u64::from(be32(p, off).ok_or(BoxError::Truncated("trun size"))?);
+                sm.size = be32(p, off).ok_or(BoxError::Truncated("trun size"))?;
                 off += 4;
             }
+            let mut own_flags = None;
             if tflags & 0x400 != 0 {
-                sflags = Some(be32(p, off).ok_or(BoxError::Truncated("trun flags"))?);
+                own_flags = Some(be32(p, off).ok_or(BoxError::Truncated("trun flags"))?);
                 off += 4;
             }
             if tflags & 0x800 != 0 {
+                let raw = be32(p, off).ok_or(BoxError::Truncated("trun cts"))?;
+                // version 0 is unsigned, version 1 signed; a real offset never needs the top bit
+                sm.cts_offset = if version == 0 {
+                    i32::try_from(raw).unwrap_or(i32::MAX)
+                } else {
+                    raw as i32
+                };
                 off += 4;
             }
-            if first && i == 0 {
-                let f = sflags.or(first_flags).unwrap_or(0);
-                // bit 16 = sample_is_non_sync_sample
-                starts_with_sync = f & 0x0001_0000 == 0;
-                first = false;
-            }
-            duration += dur;
-            bytes += size;
+            sm.flags = own_flags
+                .or(if i == 0 { first_flags } else { None })
+                .unwrap_or(0);
+            samples.push(sm);
         }
-        samples += count as u32;
     }
-    if samples == 0 {
+    if samples.is_empty() {
         return Err(BoxError::Malformed("empty trun"));
     }
+    Ok(TrafDetail {
+        track_id,
+        base_dts,
+        samples,
+    })
+}
+
+fn parse_traf(payload: &[u8]) -> Result<(TrackFragment, u64), BoxError> {
+    let d = traf_detail(payload)?;
+    let first = d.samples[0];
     Ok((
         TrackFragment {
-            track_id,
-            base_dts,
-            duration,
-            samples,
-            starts_with_sync,
+            track_id: d.track_id,
+            base_dts: d.base_dts,
+            duration: d.samples.iter().map(|s| u64::from(s.duration)).sum(),
+            samples: d.samples.len() as u32,
+            // bit 16 = sample_is_non_sync_sample
+            starts_with_sync: first.flags & 0x0001_0000 == 0,
         },
-        bytes,
+        d.samples.iter().map(|s| u64::from(s.size)).sum(),
     ))
+}
+
+/// The samples of every track of ONE complete fragment (the fragment is verified like in [`parse_fragment`] first).
+pub fn fragment_detail(data: &[u8]) -> Result<Vec<TrafDetail>, BoxError> {
+    parse_fragment(data)?;
+    let mut out = Vec::new();
+    for b in boxes(data)?.into_iter().filter(|b| &b.kind == b"moof") {
+        for traf in boxes(b.payload)?.into_iter().filter(|x| &x.kind == b"traf") {
+            out.push(traf_detail(traf.payload)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The `avcC` record of the first video sample entry (the decoder configuration a copied picture depends on).
+#[must_use]
+pub fn avcc(init: &[u8]) -> Option<Vec<u8>> {
+    let at = init.windows(4).position(|w| w == b"avcC")?;
+    let size = be32(init, at.checked_sub(4)?)? as usize;
+    init.get(at + 4..at + size.checked_sub(4)?)
+        .map(<[u8]>::to_vec)
+}
+
+/// The edit lists of the init segment: (track id, [(segment duration in movie units, media time)]). Reported, never applied.
+#[must_use]
+pub fn edit_lists(init: &[u8]) -> Vec<(u32, Vec<(u64, i64)>)> {
+    let mut out = Vec::new();
+    let Ok(top) = boxes(init) else { return out };
+    let Some(moov) = find(&top, b"moov") else {
+        return out;
+    };
+    let Ok(traks) = boxes(moov.payload) else {
+        return out;
+    };
+    for trak in traks.into_iter().filter(|b| &b.kind == b"trak") {
+        let Ok(inner) = boxes(trak.payload) else {
+            continue;
+        };
+        let id = find(&inner, b"tkhd")
+            .and_then(|t| match t.payload.first() {
+                Some(1) => be32(t.payload, 20),
+                _ => be32(t.payload, 12),
+            })
+            .unwrap_or(0);
+        let mut list = Vec::new();
+        if let Some(edts) = find(&inner, b"edts")
+            && let Ok(e) = boxes(edts.payload)
+            && let Some(elst) = find(&e, b"elst")
+        {
+            let p = elst.payload;
+            let v1 = p.first() == Some(&1);
+            let n = be32(p, 4).unwrap_or(0) as usize;
+            let mut at = 8usize;
+            for _ in 0..n {
+                let (dur, mt, step) = if v1 {
+                    (be64(p, at), be64(p, at + 8).map(|v| v as i64), 20)
+                } else {
+                    (
+                        be32(p, at).map(u64::from),
+                        be32(p, at + 4).map(|v| i64::from(v as i32)),
+                        12,
+                    )
+                };
+                if let (Some(d), Some(m)) = (dur, mt) {
+                    list.push((d, m));
+                }
+                at += step;
+            }
+        }
+        out.push((id, list));
+    }
+    out
+}
+
+/// Rewrites, inside ONE fragment (`moof` + `mdat`), the decode time (`tfdt`) and the track id (`tfhd`) of its first track fragment. The size of the fragment does
+/// not change, so every offset inside it stays valid. Returns the previous decode time.
+pub fn retime_fragment(
+    frag: &mut [u8],
+    select_track: Option<u32>,
+    new_track_id: u32,
+    new_base_dts: u64,
+) -> Result<u64, BoxError> {
+    let top = boxes(frag)?;
+    let moof = top
+        .iter()
+        .find(|b| &b.kind == b"moof")
+        .ok_or(BoxError::NoMedia)?;
+    let moof_start = moof.payload.as_ptr() as usize - frag.as_ptr() as usize;
+    let inner = boxes(moof.payload)?;
+    // the track fragment of the wanted track (a fragment may carry several); the only one when no track is named
+    let traf = inner
+        .iter()
+        .filter(|b| &b.kind == b"traf")
+        .find(|t| {
+            select_track.is_none_or(|want| {
+                boxes(t.payload)
+                    .ok()
+                    .and_then(|tin| find(&tin, b"tfhd").and_then(|h| be32(h.payload, 4)))
+                    == Some(want)
+            })
+        })
+        .ok_or(BoxError::Malformed("no traf"))?;
+    let traf_start = moof_start + (traf.payload.as_ptr() as usize - moof.payload.as_ptr() as usize);
+    let tin = boxes(traf.payload)?;
+    let tfhd = find(&tin, b"tfhd").ok_or(BoxError::Malformed("no tfhd"))?;
+    let tfdt = find(&tin, b"tfdt").ok_or(BoxError::Malformed("no tfdt"))?;
+    let tfhd_at = traf_start + (tfhd.payload.as_ptr() as usize - traf.payload.as_ptr() as usize);
+    let tfdt_at = traf_start + (tfdt.payload.as_ptr() as usize - traf.payload.as_ptr() as usize);
+    let v1 = tfdt.payload.first() == Some(&1);
+    let old = if v1 {
+        be64(tfdt.payload, 4)
+    } else {
+        be32(tfdt.payload, 4).map(u64::from)
+    }
+    .ok_or(BoxError::Truncated("tfdt"))?;
+    frag[tfhd_at + 4..tfhd_at + 8].copy_from_slice(&new_track_id.to_be_bytes());
+    if v1 {
+        frag[tfdt_at + 4..tfdt_at + 12].copy_from_slice(&new_base_dts.to_be_bytes());
+    } else {
+        let v = u32::try_from(new_base_dts).map_err(|_| BoxError::Malformed("tfdt overflow"))?;
+        frag[tfdt_at + 4..tfdt_at + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    Ok(old)
+}
+
+/// Splits a byte stream that holds an init segment followed by whole fragments (`moof`+`mdat` pairs) into the init part and the fragments.
+pub fn split_fragments(data: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), BoxError> {
+    let mut at = 0usize;
+    let mut init_end = 0usize;
+    let mut frags: Vec<Vec<u8>> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    while at < data.len() {
+        let size = be32(data, at).ok_or(BoxError::Truncated("box header"))? as usize;
+        let kind = data
+            .get(at + 4..at + 8)
+            .ok_or(BoxError::Truncated("box type"))?;
+        if size < 8 || at + size > data.len() {
+            return Err(BoxError::Truncated("box body"));
+        }
+        match kind {
+            b"moof" => cur_start = Some(at),
+            b"mdat" => {
+                let start = cur_start
+                    .take()
+                    .ok_or(BoxError::Malformed("mdat without moof"))?;
+                frags.push(data[start..at + size].to_vec());
+            }
+            b"ftyp" | b"moov" => init_end = at + size,
+            _ => {}
+        }
+        at += size;
+    }
+    Ok((data[..init_end].to_vec(), frags))
 }
 
 #[cfg(test)]
@@ -391,5 +577,36 @@ mod tests {
         let mut junk = f.clone();
         junk.extend_from_slice(&[0, 0, 0]);
         assert!(parse_fragment(&junk).is_err());
+    }
+
+    #[test]
+    fn the_samples_of_a_fragment_and_a_retimed_copy_agree() {
+        let f = fragment(1, 90_000, &[1500, 1500, 1500], &[10, 20, 30], 0);
+        let d = fragment_detail(&f).expect("detail");
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            d[0].samples.iter().map(|s| s.size).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        let mut g = f.clone();
+        let old = retime_fragment(&mut g, None, 5, 123_456).expect("retime");
+        assert_eq!(old, 90_000);
+        assert_eq!(g.len(), f.len());
+        let info = parse_fragment(&g).expect("still a complete fragment");
+        let t = info.track(5).expect("track id patched");
+        assert_eq!((t.base_dts, t.duration, t.samples), (123_456, 4_500, 3));
+        assert!(info.track(1).is_none());
+    }
+
+    #[test]
+    fn a_stream_is_split_into_its_init_and_whole_fragments() {
+        let init = [bx(b"ftyp", b"isom0000"), bx(b"moov", &[0u8; 16])].concat();
+        let a = fragment(1, 0, &[1500], &[10], 0);
+        let b = fragment(1, 1500, &[1500], &[10], 0);
+        let stream = [init.clone(), a.clone(), b.clone()].concat();
+        let (i, frags) = split_fragments(&stream).expect("split");
+        assert_eq!(i, init);
+        assert_eq!(frags, vec![a, b]);
+        assert!(split_fragments(&stream[..stream.len() - 3]).is_err());
     }
 }

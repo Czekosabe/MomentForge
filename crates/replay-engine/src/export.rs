@@ -2,7 +2,7 @@
 //! of a clip from closed fragments, a verified publication, and the release of the protection (always, whatever happened).
 
 use crate::session::{Engine, Inner, SegFile, apply_evictions, lock, log_call};
-use crate::types::{Cause, EngineError, EngineState, SaveReport};
+use crate::types::{Cause, EngineError, EngineState, ExportStrategy, SaveReport};
 use replay_buffer::{BufferError, SaveId, SaveOutcome, SessionId, Us};
 use std::fs;
 use std::io::Write;
@@ -53,6 +53,8 @@ impl SaveHandle {
 struct ReleaseGuard<'a> {
     inner: &'a Inner,
     id: SaveId,
+    /// The protection of the fragment before the range (the audio pre-roll), a second save of the buffer model; released with the first.
+    shadow: Option<SaveId>,
     outcome: SaveOutcome,
     reserved: u64,
 }
@@ -62,6 +64,11 @@ impl Drop for ReleaseGuard<'_> {
         let mut g = lock(&self.inner.shared);
         g.export_bytes_in_progress = g.export_bytes_in_progress.saturating_sub(self.reserved);
         if let Ok(ev) = g.buffer.release_save(self.id, self.outcome) {
+            apply_evictions(&mut g, ev);
+        }
+        if let Some(s) = self.shadow
+            && let Ok(ev) = g.buffer.release_save(s, self.outcome)
+        {
             apply_evictions(&mut g, ev);
         }
         drop(g);
@@ -84,20 +91,42 @@ impl Engine {
             .ok_or(EngineError::Save("the command precedes the session".into()))?
             .as_micros() as Us;
         let x_us = length.as_micros() as Us;
-        let (id, session) = {
+        if x_us == 0 || x_us > inner.cfg.history.as_micros() as Us {
+            return Err(EngineError::Save("InvalidLength".into()));
+        }
+        let (id, session, shadow) = {
             let mut g = lock(&inner.shared);
             if matches!(g.state, EngineState::Stopped | EngineState::Fault(_)) && g.segs.is_empty()
             {
                 return Err(EngineError::NotRunning);
+            }
+            // the number of exports in flight is limited here, under the lock that also counts the new one (the model holds two saves per export: the
+            // range and its audio pre-roll), so two commands at the same moment cannot both pass
+            if inner.active_exports.load(Ordering::SeqCst) >= inner.cfg.max_saves as u64 {
+                return Err(EngineError::Save("ResourceLimit(\"saves\")".into()));
             }
             let session = g.session;
             let id = g
                 .buffer
                 .request_save(t_us, x_us)
                 .map_err(|e| EngineError::Save(format!("{e:?}")))?;
-            (id, session)
+            // the fragment before the range is needed to rebuild the first audio packet exactly: it is protected now, under the same lock, before any rotation
+            let mut shadow = None;
+            if inner.strategy() != ExportStrategy::WholeFragments && t_us >= x_us {
+                let frag = u64::from(inner.cfg.fragment_seconds) * 1_000_000;
+                if let Ok(s) = g.buffer.request_save(t_us - x_us, frag) {
+                    match g.buffer.resolve_save(s, true) {
+                        Ok(_) => shadow = Some(s),
+                        Err(_) => {
+                            // nothing before the range: no pre-roll (the first packet of the decode is then the first packet that exists)
+                            let _ = g.buffer.release_save(s, SaveOutcome::Cancelled);
+                        }
+                    }
+                }
+            }
+            inner.active_exports.fetch_add(1, Ordering::SeqCst);
+            (id, session, shadow)
         };
-        inner.active_exports.fetch_add(1, Ordering::SeqCst);
         let slot: Arc<(Mutex<Option<SaveReport>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let handle = SaveHandle {
@@ -112,7 +141,8 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("mf-replay-export".into())
             .spawn(move || {
-                let report = run_export(&inner2, id, session, t_us, x_us, accepted_at, &out);
+                let report =
+                    run_export(&inner2, id, session, t_us, x_us, accepted_at, &out, shadow);
                 {
                     let mut g = lock(&inner2.shared);
                     if g.reports.len() >= 64 {
@@ -127,8 +157,10 @@ impl Engine {
         if spawned.is_err() {
             // the thread could not start: the protection must not stay behind
             let mut g = lock(&inner.shared);
-            if let Ok(ev) = g.buffer.release_save(id, SaveOutcome::Failed) {
-                apply_evictions(&mut g, ev);
+            for s in std::iter::once(id).chain(shadow) {
+                if let Ok(ev) = g.buffer.release_save(s, SaveOutcome::Failed) {
+                    apply_evictions(&mut g, ev);
+                }
             }
             drop(g);
             inner.active_exports.fetch_sub(1, Ordering::SeqCst);
@@ -138,7 +170,7 @@ impl Engine {
     }
 }
 
-fn failed(
+pub(crate) fn failed(
     id: SaveId,
     session: SessionId,
     t: Us,
@@ -161,9 +193,18 @@ fn failed(
         cause: Cause::ExportFailed,
         ready_ms: accepted_at.elapsed().as_millis() as u64,
         failure: Some(why.into()),
+        strategy: ExportStrategy::WholeFragments,
+        first_slot: None,
+        last_slot: None,
+        audio_true: None,
+        audio_preroll: false,
+        audio_tail_missing: 0,
+        export_ms: 0,
+        processes: 0,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_export(
     inner: &Inner,
     id: SaveId,
@@ -172,10 +213,12 @@ fn run_export(
     x: Us,
     accepted_at: Instant,
     out_dir: &Path,
+    shadow: Option<SaveId>,
 ) -> SaveReport {
     let mut guard = ReleaseGuard {
         inner,
         id,
+        shadow,
         outcome: SaveOutcome::Failed,
         reserved: 0,
     };
@@ -198,6 +241,12 @@ fn run_export(
             // the bound is real: a range that is still not readable when the wait is over is a failure, never an endless wait
             Ok(_) if force => return failed(id, session, t, x, accepted_at, "tail-not-ready"),
             Ok(_) | Err(BufferError::NotYet) => std::thread::sleep(Duration::from_millis(30)),
+            // nothing of the range is left in the history: the buffer was too short, the export did not fail
+            Err(BufferError::NothingToSave) => {
+                let mut rep = failed(id, session, t, x, accepted_at, "history-gone");
+                rep.cause = Cause::HistoryShort;
+                return rep;
+            }
             Err(e) => return failed(id, session, t, x, accepted_at, format!("{e:?}")),
         }
     };
@@ -207,7 +256,34 @@ fn run_export(
     while Instant::now() < delay && !inner.cancel_exports.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 2. the fragments: whole fragments inside [T - X, T) (the diagnostic strategy of Task 049; the exact strategies are Task 050)
+    if ticket.actual.1 <= ticket.actual.0 {
+        // nothing of the range is left in the history (it rotated out before the command was handled): the buffer was too short, the export did not fail
+        let mut rep = failed(id, session, t, x, accepted_at, "history-gone");
+        rep.cause = Cause::HistoryShort;
+        return rep;
+    }
+    if inner.strategy() != ExportStrategy::WholeFragments {
+        let inp = crate::exact::ExactInput {
+            inner,
+            id,
+            session,
+            t,
+            x,
+            accepted_at,
+            out_dir,
+            lo: ticket.actual.0,
+            hi: ticket.actual.1,
+            ticket_complete: ticket.complete,
+            head_shortfall: ticket.head_shortfall,
+            tail_shortfall: ticket.tail_shortfall,
+        };
+        let rep = crate::exact::export_exact(&inp, inner.strategy());
+        if rep.failure.is_none() {
+            guard.outcome = SaveOutcome::Completed;
+        }
+        return rep;
+    }
+    // 2. the fragments: whole fragments inside [T - X, T) (the diagnostic strategy of Task 049)
     let (init_bytes, frags): (Vec<u8>, Vec<SegFile>) = {
         let g = lock(&inner.shared);
         let Some((init, _)) = g.init.clone() else {
@@ -305,10 +381,18 @@ fn run_export(
         cause: if complete { Cause::None } else { cause },
         ready_ms: accepted_at.elapsed().as_millis() as u64,
         failure: None,
+        strategy: ExportStrategy::WholeFragments,
+        first_slot: None,
+        last_slot: None,
+        audio_true: None,
+        audio_preroll: false,
+        audio_tail_missing: 0,
+        export_ms: 0,
+        processes: 2,
     }
 }
 
-fn unique_stem(out_dir: &Path) -> String {
+pub(crate) fn unique_stem(out_dir: &Path) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -417,7 +501,7 @@ fn remux(inner: &Inner, init: &[u8], frags: &[SegFile], part: &Path) -> Result<(
 }
 
 /// An independent look at the finished file: the streams exist and the video packet count is what the fragments announced.
-fn verify(inner: &Inner, path: &Path, expected_video: u64) -> Result<(), String> {
+pub(crate) fn verify(inner: &Inner, path: &Path, expected_video: u64) -> Result<(), String> {
     log_call(&inner.cfg, &inner.calls, "export-verify");
     let out = Command::new(&inner.cfg.ffprobe)
         .args([
@@ -461,7 +545,7 @@ fn verify(inner: &Inner, path: &Path, expected_video: u64) -> Result<(), String>
 }
 
 /// Moves the finished temporary file to a name that did not exist (never overwrites).
-fn publish(part: &Path, out_dir: &Path, stem: &str) -> Result<(PathBuf, u64), String> {
+pub(crate) fn publish(part: &Path, out_dir: &Path, stem: &str) -> Result<(PathBuf, u64), String> {
     let bytes = fs::metadata(part).map_err(|e| format!("part: {e}"))?.len();
     for n in 0..1000u32 {
         let name = if n == 0 {

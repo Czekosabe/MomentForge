@@ -8,9 +8,11 @@
 #![forbid(unsafe_code)]
 
 pub mod avi;
+pub mod exact;
 pub mod export;
 pub mod guard;
 pub mod isobmff;
+pub mod plan;
 pub mod session;
 pub mod synth;
 pub mod types;

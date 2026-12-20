@@ -16,11 +16,11 @@ pub fn ffmpeg_dir() -> PathBuf {
         .join("bin")
 }
 
-/// A fresh working folder under the git-ignored `perf-results/task049/it` (never inside a library root).
+/// A fresh working folder under the git-ignored `perf-results/task050/it` (never inside a library root).
 pub fn work_dir(tag: &str) -> PathBuf {
     let d = repo_root()
         .join("perf-results")
-        .join("task049")
+        .join("task050")
         .join("it")
         .join(format!("{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -51,5 +51,6 @@ pub fn config(root: &Path, library: &Path, call_log: &Path) -> EngineConfig {
         call_log: Some(call_log.to_path_buf()),
         keep_buffer: false,
         verify_encoder: true,
+        strategy: replay_engine::ExportStrategy::WholeFragments,
     }
 }

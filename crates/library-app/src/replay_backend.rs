@@ -155,6 +155,7 @@ impl EngineBackend {
             call_log: s.call_log.clone(),
             keep_buffer: false,
             verify_encoder: true,
+            strategy: replay_engine::ExportStrategy::Exact,
         }
     }
 

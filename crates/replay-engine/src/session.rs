@@ -34,6 +34,11 @@ pub(crate) struct SegFile {
     pub(crate) start_us: Us,
     pub(crate) end_us: Us,
     pub(crate) info: FragmentInfo,
+    /// The first picture (slot) of the fragment and the pictures it holds; the decoded-sample position of its first audio packet and the samples it holds.
+    pub(crate) slot0: u64,
+    pub(crate) frames: u32,
+    pub(crate) audio_sample0: u64,
+    pub(crate) audio_samples: u64,
 }
 
 #[derive(Debug)]
@@ -75,7 +80,23 @@ pub(crate) struct Inner {
     pub(crate) active_exports: AtomicU64,
     /// Test hook: a controlled delay of the export path (milliseconds), applied after the clip is resolved and pinned.
     pub(crate) export_delay_ms: AtomicU64,
+    /// Test hook: the fragment with this file number (+ 1; 0 = none) is treated as damaged when it is found (a controlled gap).
+    pub(crate) drop_fragment: AtomicU64,
+    /// Test hook: the strategy of the next exports (0 = the configured one, 1 = whole fragments, 2 = exact, 3 = full re-encode).
+    pub(crate) strategy_override: AtomicU64,
     pub(crate) done: (Mutex<bool>, Condvar),
+}
+
+impl Inner {
+    /// The strategy of the exports: the configured one unless a test chose another.
+    pub(crate) fn strategy(&self) -> crate::ExportStrategy {
+        match self.strategy_override.load(Ordering::SeqCst) {
+            1 => crate::ExportStrategy::WholeFragments,
+            2 => crate::ExportStrategy::Exact,
+            3 => crate::ExportStrategy::FullReencode,
+            _ => self.cfg.strategy,
+        }
+    }
 }
 
 /// The running session.
@@ -330,6 +351,15 @@ pub(crate) fn scan_fragments(inner: &Inner) -> bool {
             }
             break;
         };
+        if inner.drop_fragment.load(Ordering::SeqCst) == next + 1 {
+            let mut g = lock(&inner.shared);
+            g.stats.fragments_rejected += 1;
+            g.event(format!("fragment-dropped-by-test {next}"));
+            g.next_file += 1;
+            let _ = fs::remove_file(&path);
+            accepted_any = true;
+            continue;
+        }
         // evidence 1: the playlist lists it (written after the segment file was closed); evidence 2: the boxes tile the file exactly
         if !read_playlist_names(&inner.dir).contains(&name) {
             break;
@@ -396,6 +426,28 @@ pub(crate) fn scan_fragments(inner: &Inner) -> bool {
         let start = us_of(vf.base_dts.saturating_sub(base), video.timescale);
         let end = start + us_of(vf.duration, video.timescale);
         let bytes = data.len() as u64;
+        // the position of the fragment in pictures and audio samples (exact integers: the grid of the encoder, never a rounded time)
+        let tpf = u64::from(video.timescale) / u64::from(inner.cfg.fps.max(1));
+        let slot0 = if tpf == 0 {
+            0
+        } else {
+            if !vf.base_dts.is_multiple_of(tpf) {
+                g.event(format!("fragment-off-grid {next}: {} % {tpf}", vf.base_dts));
+            }
+            (vf.base_dts + tpf / 2) / tpf
+        };
+        let (audio_sample0, audio_samples) = init
+            .audio()
+            .first()
+            .and_then(|a| info.track(a.id).map(|t| (a, t)))
+            .map_or((0, 0), |(a, t)| {
+                if a.timescale == 48_000 {
+                    (t.base_dts, t.duration)
+                } else {
+                    (0, 0)
+                }
+            });
+        let frames = vf.samples;
         let opened = g.buffer.open_segment(start);
         match opened {
             Ok((no, ev)) => {
@@ -417,6 +469,10 @@ pub(crate) fn scan_fragments(inner: &Inner) -> bool {
                                 start_us: start,
                                 end_us: end,
                                 info,
+                                slot0,
+                                frames,
+                                audio_sample0,
+                                audio_samples,
                             },
                         );
                         g.stats.fragments_accepted += 1;
@@ -470,10 +526,13 @@ impl Engine {
         // a folder written within the last 30 s may be the live session of another instance: never touched
         guard::sweep_stale(&cfg.root, Some(&dir), Duration::from_secs(30));
         let limits = Limits {
-            history: cfg.history.as_micros() as Us,
+            // one fragment more than the history is kept: the audio of the first picture of a full-length clip needs the packet before it (Task 050)
+            history: (cfg.history + Duration::from_secs(u64::from(cfg.fragment_seconds)))
+                .as_micros() as Us,
             max_bytes: cfg.max_bytes,
             max_segments: cfg.max_segments,
-            max_saves: cfg.max_saves,
+            // every export holds two saves of the model (its range and the audio pre-roll)
+            max_saves: cfg.max_saves * 2,
         };
         let mut buffer =
             Buffer::new(limits).map_err(|e| EngineError::Io(format!("limits: {e:?}")))?;
@@ -525,6 +584,8 @@ impl Engine {
             calls,
             active_exports: AtomicU64::new(0),
             export_delay_ms: AtomicU64::new(0),
+            drop_fragment: AtomicU64::new(0),
+            strategy_override: AtomicU64::new(0),
             done: (Mutex::new(false), Condvar::new()),
         });
         let child = Arc::new(Mutex::new(Some(child)));
@@ -617,6 +678,21 @@ impl Engine {
         self.inner
             .export_delay_ms
             .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Test hook: chooses the strategy of the exports requested from now on (the measurements compare them on the same material).
+    pub fn set_strategy_for_test(&self, s: crate::ExportStrategy) {
+        let v = match s {
+            crate::ExportStrategy::WholeFragments => 1,
+            crate::ExportStrategy::Exact => 2,
+            crate::ExportStrategy::FullReencode => 3,
+        };
+        self.inner.strategy_override.store(v, Ordering::SeqCst);
+    }
+
+    /// Test hook: the fragment with file number `no` is treated as damaged when the watcher finds it (it is deleted and counted): a controlled gap.
+    pub fn drop_fragment_for_test(&self, no: u64) {
+        self.inner.drop_fragment.store(no + 1, Ordering::SeqCst);
     }
 
     /// Called when a library folder is added while the session runs: refuses a folder that overlaps the buffer.
@@ -882,6 +958,7 @@ mod tests {
             call_log: None,
             keep_buffer: false,
             verify_encoder: false,
+            strategy: crate::ExportStrategy::WholeFragments,
         }
     }
 

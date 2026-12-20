@@ -57,6 +57,20 @@ pub struct EngineConfig {
     pub keep_buffer: bool,
     /// Confirm the encoder with a real one-frame encode before the session starts (one FFmpeg call).
     pub verify_encoder: bool,
+    /// How a clip is cut (Task 050). Chosen from the measurements; the product never falls back to a more expensive strategy by itself.
+    pub strategy: ExportStrategy,
+}
+
+/// How the clip of a Save Clip is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportStrategy {
+    /// Whole fragments strictly inside `[T - X, T)` (the diagnostic control of Task 049; never exact, rejected as the default by ADR 0075).
+    WholeFragments,
+    /// Boundary processing: whole fragments are copied, at most one fragment at each end is re-encoded from a new IDR, the audio of every track is cut to the
+    /// exact sample range and encoded once (no seams).
+    Exact,
+    /// Everything re-encoded in one pass: the exact reference of the measurements, expensive; never an automatic fallback.
+    FullReencode,
 }
 
 impl EngineConfig {
@@ -184,6 +198,20 @@ pub struct SaveReport {
     /// Milliseconds from the acceptance of the command to the finished clip (or to the failure).
     pub ready_ms: u64,
     pub failure: Option<String>,
+    pub strategy: ExportStrategy,
+    /// The first and the last picture (slot numbers on the session axis) of the clip, per the frozen frame rule; `None` for whole fragments / failures.
+    pub first_slot: Option<u64>,
+    pub last_slot: Option<u64>,
+    /// The true audio samples (session axis) the clip's audio covers: `(from, to)`.
+    pub audio_true: Option<(u64, u64)>,
+    /// The packet before the first wanted audio packet was available (the start of the audio is exact).
+    pub audio_preroll: bool,
+    /// Audio samples at the end that had not arrived (0 = complete).
+    pub audio_tail_missing: u64,
+    /// Milliseconds of the export itself (from the moment the range was readable to the published clip).
+    pub export_ms: u64,
+    /// FFmpeg processes the export started.
+    pub processes: u32,
 }
 
 /// Why a clip is shorter than requested (never "full" when something is missing; a failure is never reported as a short buffer).
