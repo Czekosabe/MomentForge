@@ -465,6 +465,8 @@ pub struct App {
     recorder: crate::recorder_ui::Recorder,
     /// Task 035 (ADR 0067): the global hotkeys (settings panel + dispatcher); nothing is registered unless the settings switch hotkeys on.
     hotkeys: crate::hotkey_ui::HotkeyPanel,
+    /// Task 048 (ADR 0076): the Instant Replay section (state, controls, the two replay hotkeys); in this version its backend is "not released".
+    replay: crate::replay_ui::ReplayPanel,
     /// Task 037 (LOC-1, ADR 0069): the interface language (setting, automatic choice, window).
     language: crate::language_ui::Language,
     /// The language the window title was last set in (the title follows a switch without a restart).
@@ -661,6 +663,7 @@ impl App {
             about: crate::about::About::default(),
             recorder: crate::recorder_ui::Recorder::new(args.recorder.clone()),
             hotkeys: crate::hotkey_ui::HotkeyPanel::new(&args.dirs.settings),
+            replay: crate::replay_ui::ReplayPanel::new(&args.dirs.settings),
             language,
             title_lang: None,
             seek_series: SeekSeries::default(),
@@ -1596,6 +1599,13 @@ impl App {
             id(ui, &r, "mf.nav.hotkeys");
             if r.clicked() {
                 self.hotkeys.toggle();
+            }
+            let r = ui
+                .button(t("nav.replay"))
+                .on_hover_text(t("nav.replay.hint"));
+            id(ui, &r, "mf.nav.replay");
+            if r.clicked() {
+                self.replay.toggle();
             }
             let r = ui.button(t("nav.about")).on_hover_text(t("nav.about.hint"));
             id(ui, &r, "mf.nav.about");
@@ -4221,13 +4231,20 @@ impl eframe::App for App {
                         ctx,
                     );
                 }
-                // not implemented: never registered, so never triggered (ADR 0067 §1)
+                // the same contract as the buttons of the Instant Replay window; the actions are registered only when Instant Replay is released
                 crate::hotkeys::HotkeyAction::SaveReplay
-                | crate::hotkeys::HotkeyAction::ToggleReplay
-                | crate::hotkeys::HotkeyAction::ToggleMicMute => {}
+                | crate::hotkeys::HotkeyAction::ToggleReplay => {
+                    self.replay.on_hotkey(action, std::time::Instant::now());
+                }
+                // not implemented: never registered, so never triggered (ADR 0067 §1)
+                crate::hotkeys::HotkeyAction::ToggleMicMute => {}
             }
         }
         for (kind, fields) in self.hotkeys.take_log() {
+            self.recorder.log_event(&kind, &fields);
+        }
+        self.replay.tick(std::time::Instant::now());
+        for (kind, fields) in self.replay.take_log() {
             self.recorder.log_event(&kind, &fields);
         }
         self.recorder.pump();
@@ -4370,6 +4387,7 @@ impl eframe::App for App {
         self.about.show(ui.ctx());
         self.recorder.show(ui.ctx());
         self.hotkeys.show(ui.ctx());
+        self.replay.show(ui.ctx());
         self.language.show(ui.ctx());
         for (kind, fields) in self.language.take_log() {
             self.recorder.log_event(&kind, &fields);

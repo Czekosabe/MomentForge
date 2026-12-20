@@ -40,6 +40,10 @@ mod png_out;
 mod recorder_ui;
 mod recovery_script;
 mod renderprobe;
+mod replay_model;
+#[cfg(test)]
+mod replay_synth;
+mod replay_ui;
 mod rule_editor;
 mod theme;
 mod thumbgen;

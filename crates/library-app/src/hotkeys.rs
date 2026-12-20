@@ -15,6 +15,8 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::replay_model::INSTANT_REPLAY_RELEASED;
+
 /// `MOD_ALT`, `MOD_CONTROL`, `MOD_SHIFT`, `MOD_WIN` of `RegisterHotKey` (Microsoft Learn, read 2026-12-12).
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
@@ -40,9 +42,10 @@ const MAX_FILE_BYTES: u64 = 16 * 1024;
 pub enum HotkeyAction {
     /// Start or stop the recording of the window chosen in "Nagrywanie okna" (the same action as the buttons).
     ToggleRecording,
-    /// Future: save Instant Replay. Not implemented: never registered.
+    /// Save the last X of Instant Replay (X = the "Save last" length of the Instant Replay settings). Available (configurable, registered) only when
+    /// Instant Replay is released (`INSTANT_REPLAY_RELEASED`, Task 048); until then it is never registered.
     SaveReplay,
-    /// Future: switch Instant Replay on/off. Not implemented: never registered.
+    /// Switch Instant Replay on/off. Available only when Instant Replay is released (Task 048); until then it is never registered.
     ToggleReplay,
     /// Future: mute/unmute the microphone. Not implemented: never registered.
     ToggleMicMute,
@@ -79,10 +82,26 @@ impl HotkeyAction {
 
     /// Whether the function exists in the product. Only an implemented action can be enabled, edited or registered.
     pub fn implemented(self) -> bool {
-        matches!(self, HotkeyAction::ToggleRecording)
+        self.implemented_with(INSTANT_REPLAY_RELEASED)
     }
 
-    /// The default combination (a direction approved by the coordinator, Task 035 §3; not guaranteed to be free).
+    /// The same for a given release state of Instant Replay (the configuration and its tests carry the state they were built for).
+    pub fn implemented_with(self, replay_released: bool) -> bool {
+        match self {
+            HotkeyAction::ToggleRecording => true,
+            HotkeyAction::SaveReplay | HotkeyAction::ToggleReplay => replay_released,
+            HotkeyAction::ToggleMicMute => false,
+        }
+    }
+
+    /// An action of Instant Replay: added to the settings file after the first format-1 files were written, so a file without its lines is
+    /// still a good file (its defaults are used, nothing the user set is lost).
+    pub fn is_replay(self) -> bool {
+        matches!(self, HotkeyAction::SaveReplay | HotkeyAction::ToggleReplay)
+    }
+
+    /// The default combination (a direction approved by the coordinator, Task 035 §3 and Task 048 §2: Ctrl+Shift+F8 Instant Replay on/off, F9 manual
+    /// recording, F10 save the last X; the microphone, which does not exist yet, takes F11; not guaranteed to be free).
     pub fn default_binding(self) -> Binding {
         let f = |n: u8| Binding {
             mods: MOD_CONTROL | MOD_SHIFT,
@@ -91,8 +110,8 @@ impl HotkeyAction {
         match self {
             HotkeyAction::ToggleRecording => f(9),
             HotkeyAction::SaveReplay => f(10),
-            HotkeyAction::ToggleReplay => f(11),
-            HotkeyAction::ToggleMicMute => f(8),
+            HotkeyAction::ToggleReplay => f(8),
+            HotkeyAction::ToggleMicMute => f(11),
         }
     }
 
@@ -306,6 +325,8 @@ pub struct ActionConfig {
 /// The wanted hotkey configuration (what the user asked for; what is really registered is reported by the registrar).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyConfig {
+    /// Whether the actions of Instant Replay are part of this configuration (`INSTANT_REPLAY_RELEASED`; tests build both).
+    pub replay: bool,
     /// The master switch of all configurable global hotkeys.
     pub master: bool,
     /// One entry per implemented action, in [`HotkeyAction::ALL`] order.
@@ -316,11 +337,19 @@ impl Default for HotkeyConfig {
     /// First start: every implemented action has its default combination and its own switch on, but the master switch is OFF — the user
     /// switches global hotkeys on consciously (Task 035 §3).
     fn default() -> Self {
+        Self::default_for(INSTANT_REPLAY_RELEASED)
+    }
+}
+
+impl HotkeyConfig {
+    /// The first-start configuration for a given release state of Instant Replay.
+    pub fn default_for(replay_released: bool) -> Self {
         HotkeyConfig {
+            replay: replay_released,
             master: false,
             actions: HotkeyAction::ALL
                 .into_iter()
-                .filter(|a| a.implemented())
+                .filter(|a| a.implemented_with(replay_released))
                 .map(|a| ActionConfig {
                     action: a,
                     binding: Some(a.default_binding()),
@@ -380,7 +409,9 @@ impl HotkeyConfig {
     pub fn wanted(&self) -> Vec<(HotkeyAction, Binding)> {
         self.actions
             .iter()
-            .filter(|c| c.action.implemented() && self.inactive_reason(c.action).is_none())
+            .filter(|c| {
+                c.action.implemented_with(self.replay) && self.inactive_reason(c.action).is_none()
+            })
             .filter_map(|c| c.binding.map(|b| (c.action, b)))
             .collect()
     }
@@ -412,10 +443,16 @@ impl HotkeyConfig {
     /// Reads the text of the settings file. Strict: an unknown key, a repeated key, a bad value, a combination that may not be used or a missing
     /// line makes the whole file damaged (the caller then uses the defaults with the master switch OFF).
     pub fn decode(text: &str) -> Result<HotkeyConfig, LoadProblem> {
+        Self::decode_for(text, INSTANT_REPLAY_RELEASED)
+    }
+
+    /// [`HotkeyConfig::decode`] for a given release state of Instant Replay. A file written before the Instant Replay actions existed (no lines of
+    /// theirs) is a good file: those actions get their defaults, except that a default never takes a combination the file already assigns.
+    pub fn decode_for(text: &str, replay_released: bool) -> Result<HotkeyConfig, LoadProblem> {
         let mut seen: Vec<String> = Vec::new();
         let mut format = None;
         let mut master = None;
-        let mut cfg = HotkeyConfig::default();
+        let mut cfg = HotkeyConfig::default_for(replay_released);
         let mut set_binding = vec![false; cfg.actions.len()];
         let mut set_enabled = vec![false; cfg.actions.len()];
         for (no, raw) in text.lines().enumerate() {
@@ -478,10 +515,30 @@ impl HotkeyConfig {
         let Some(master) = master else {
             return Err(LoadProblem::Damaged("missing-master-line".into()));
         };
-        if set_binding.iter().chain(&set_enabled).any(|s| !s) {
-            return Err(LoadProblem::Damaged("missing-action-settings".into()));
+        let mut added_later = Vec::new();
+        for (i, c) in cfg.actions.iter().enumerate() {
+            match (set_binding[i], set_enabled[i]) {
+                (true, true) => {}
+                (false, false) if c.action.is_replay() => added_later.push(i),
+                _ if c.action.is_replay() => {
+                    return Err(LoadProblem::Damaged("incomplete-action-settings".into()));
+                }
+                _ => return Err(LoadProblem::Damaged("missing-action-settings".into())),
+            }
         }
         cfg.master = master;
+        for i in added_later {
+            let default = cfg.actions[i].binding;
+            if cfg
+                .actions
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && o.binding == default)
+            {
+                // the user's combination wins: the new action starts without one (shown as such) instead of silencing an existing hotkey
+                cfg.actions[i].binding = None;
+            }
+        }
         Ok(cfg)
     }
 }
@@ -1062,6 +1119,133 @@ mod tests {
             HotkeyConfig::decode(&text.replace("format=1", "format=2")),
             Err(LoadProblem::Unsupported(2))
         );
+    }
+
+    #[test]
+    fn instant_replay_actions_join_the_configuration_only_when_released() {
+        // the product today: Instant Replay is not released, its hotkeys do not exist
+        assert!(!std::hint::black_box(INSTANT_REPLAY_RELEASED));
+        let c = HotkeyConfig::default();
+        assert!(!c.replay);
+        assert!(c.get(HotkeyAction::ToggleReplay).is_none());
+        assert!(c.get(HotkeyAction::SaveReplay).is_none());
+        // a configuration built for a released Instant Replay: the three approved defaults, master switch OFF
+        let c = HotkeyConfig::default_for(true);
+        let actions: Vec<_> = c.actions.iter().map(|a| a.action).collect();
+        assert_eq!(
+            actions,
+            vec![T, HotkeyAction::SaveReplay, HotkeyAction::ToggleReplay]
+        );
+        let bound = |a| c.get(a).and_then(|x| x.binding);
+        assert_eq!(bound(T), Some(b("Ctrl+Shift+F9")));
+        assert_eq!(bound(HotkeyAction::SaveReplay), Some(b("Ctrl+Shift+F10")));
+        assert_eq!(bound(HotkeyAction::ToggleReplay), Some(b("Ctrl+Shift+F8")));
+        assert_eq!(
+            HotkeyAction::ToggleMicMute.default_binding(),
+            b("Ctrl+Shift+F11")
+        );
+        assert!(!c.master && c.wanted().is_empty());
+        let on = HotkeyConfig {
+            master: true,
+            ..c.clone()
+        };
+        assert_eq!(on.wanted().len(), 3);
+    }
+
+    #[test]
+    fn each_replay_hotkey_can_be_disabled_changed_and_conflicts_are_found() {
+        let (save, toggle) = (HotkeyAction::SaveReplay, HotkeyAction::ToggleReplay);
+        let mut c = HotkeyConfig {
+            master: true,
+            ..HotkeyConfig::default_for(true)
+        };
+        c.get_mut(toggle).expect("x").enabled = false;
+        assert_eq!(c.inactive_reason(toggle), Some(Inactive::Disabled));
+        assert_eq!(c.wanted().len(), 2);
+        c.get_mut(toggle).expect("x").enabled = true;
+        // a conflict leaves out both actions: no silent winner
+        c.get_mut(save).expect("x").binding = Some(b("Ctrl+Shift+F9"));
+        assert_eq!(c.inactive_reason(save), Some(Inactive::Duplicate(T)));
+        assert_eq!(c.inactive_reason(T), Some(Inactive::Duplicate(save)));
+        assert_eq!(c.wanted(), vec![(toggle, b("Ctrl+Shift+F8"))]);
+        // a combination that may not be used is not registered
+        c.get_mut(save).expect("x").binding = Some(Binding {
+            mods: MOD_CONTROL,
+            vk: 0x20,
+        });
+        assert!(matches!(
+            c.inactive_reason(save),
+            Some(Inactive::Invalid(_))
+        ));
+        // the master switch stops all of them and keeps the assignments
+        c.get_mut(save).expect("x").binding = Some(b("Ctrl+Alt+F10"));
+        assert_eq!(c.wanted().len(), 3);
+        c.master = false;
+        assert!(c.wanted().is_empty());
+        assert_eq!(c.get(save).and_then(|x| x.binding), Some(b("Ctrl+Alt+F10")));
+    }
+
+    #[test]
+    fn a_settings_file_from_before_instant_replay_keeps_everything_the_user_set() {
+        let mut old = HotkeyConfig {
+            master: true,
+            ..HotkeyConfig::default()
+        };
+        old.get_mut(T).expect("t").binding = Some(b("Ctrl+Alt+Shift+F23"));
+        old.get_mut(T).expect("t").enabled = false;
+        let text = old.encode();
+        assert!(!text.contains("replay"), "a file written by this version");
+        let c = HotkeyConfig::decode_for(&text, true).expect("a good file");
+        assert!(c.master);
+        assert_eq!(
+            c.get(T),
+            old.get(T),
+            "the binding and the switch of the user"
+        );
+        assert_eq!(
+            c.get(HotkeyAction::ToggleReplay).and_then(|a| a.binding),
+            Some(b("Ctrl+Shift+F8"))
+        );
+        assert!(c.get(HotkeyAction::ToggleReplay).expect("x").enabled);
+        // the user already uses the default of a new action: the user's combination wins and nothing is silenced
+        let mut old = HotkeyConfig::default();
+        old.get_mut(T).expect("t").binding = Some(b("Ctrl+Shift+F8"));
+        let c = HotkeyConfig::decode_for(&old.encode(), true).expect("ok");
+        assert_eq!(c.get(T).and_then(|a| a.binding), Some(b("Ctrl+Shift+F8")));
+        assert_eq!(
+            c.get(HotkeyAction::ToggleReplay).and_then(|a| a.binding),
+            None
+        );
+        let on = HotkeyConfig { master: true, ..c };
+        assert_eq!(
+            on.wanted(),
+            vec![
+                (T, b("Ctrl+Shift+F8")),
+                (HotkeyAction::SaveReplay, b("Ctrl+Shift+F10"))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_file_with_replay_actions_round_trips_and_half_written_settings_are_damaged() {
+        let mut c = HotkeyConfig {
+            master: true,
+            ..HotkeyConfig::default_for(true)
+        };
+        c.get_mut(HotkeyAction::SaveReplay).expect("x").binding = Some(b("Ctrl+Alt+F10"));
+        let text = c.encode();
+        assert_eq!(HotkeyConfig::decode_for(&text, true), Ok(c.clone()));
+        // one line of an action without the other
+        let half = text.replace("toggle-replay.enabled=on\n", "");
+        assert!(matches!(
+            HotkeyConfig::decode_for(&half, true),
+            Err(LoadProblem::Damaged(_))
+        ));
+        // a build in which Instant Replay is not released does not know these lines: damaged, so the defaults with the master switch OFF
+        assert!(matches!(
+            HotkeyConfig::decode_for(&text, false),
+            Err(LoadProblem::Damaged(_))
+        ));
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {

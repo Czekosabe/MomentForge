@@ -1444,6 +1444,7 @@ dependencies = [
  "proc-job",
  "raw-window-handle",
  "recording-core",
+ "replay-buffer",
  "window-preview",
  "windows",
  "windows-core",

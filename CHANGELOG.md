@@ -4,6 +4,10 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-20 (sesja 11, Task 048) — Instant Replay: sekcja interfejsu, stany i kontrakt skrótów (D-310, ADR 0076, L-323…L-325)
+- Nowe moduły `replay_model` (stany, odmowy, polecenia, ustawienia `replay.txt`, kontroler), `replay_ui` (okno „Instant Replay”, identyfikatory `mf.rp.*`), `replay_synth` (backend testowy, tylko `#[cfg(test)]`); akcje skrótów przełączania Instant Replay i zapisu ostatnich X (rejestracja wyłączona stałą `INSTANT_REPLAY_RELEASED = false`); klucze PL/EN `rp.*`.
+- Sekcja widoczna, ale „niedostępna w tej wersji” (produkcyjny backend nie istnieje). 47 testów (reguły kontraktu, scenariusze stanów, 5-minutowy zapis na modelu, lokalizacja, skróty), 28/28 mutantów wykrytych, clippy `-D warnings` czysty. Bez przechwytywania, bez nowych źródeł, bez zmian zachowania nagrywania.
+
 ### 2026-12-20 (sesja 10, Task 047) — potok medialny Instant Replay: pomiary na zakodowanych segmentach (D-309, ADR 0075, L-319…L-321)
 - Eksperymenty `poc/instant-replay-media` (źródła syntetyczne, licznik wywołań FFmpeg 161/180): dryf A/V przy sklejaniu niezależnych plików `concat` (≈ 8,7 ms/s) i jego brak przy ciągłym fMP4 z zapisem przez sklejenie bajtów (klipy 15 s…5 min: dokładne klatki, A/V 0 ±1 ms); warianty granic A1/A2/A3/B/C/D; trzy niezależne ścieżki audio; koszt zasobów A–D; VLC otwiera klipy.
 - ADR 0075 (PROPONOWANY), raport fazy, D-309; bez zmian kodu produktu.
