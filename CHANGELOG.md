@@ -4,6 +4,10 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-20 (sesja 14, Task 051) — Instant Replay: aplikacja, odporność, koszt, WGC własnego okna, automatyzacja próby 8 h (D-313, L-336…L-340)
+- `replay-engine`: suma FNV-1a fragmentu zapisana przy przyjęciu i sprawdzana przy eksporcie (`Exact` i remux; `fragment-changed`); testy procesowe `failures_it` (uszkodzony fragment, skasowany indeks + uszkodzony init, odmowa zapisu, zamknięcie w trakcie zapisu), `cost_it` (koszt źródło/bufor/bufor+zapisy), `soak_it` (harmonogram, strażnicy, krótki test dymny; 12 mutantów KILLED). `library-app`: test panelu + kontrolera + prawdziwego silnika w PL i EN. `capture-win`: test `wgc_replay_it` — dwa klipy 30 s własnego okna WGC obraz po obrazie.
+- Skrypty: `run-replay-soak.ps1` (próba 8 h odmawia bez decyzji), `sample-replay-cost.ps1`, cele `app|soak|wgc|cost` w `test-replay-engine.ps1`. Raport fazy, D-313, L-336…L-340; plan 8 h uzupełniony. Próba 8 h NOT RUN.
+
 ### 2026-12-20 (sesja 13, Task 050) — Instant Replay: dokładny Save Clip (D-312, L-331…L-335)
 - `replay-engine`: strategia `Exact` (całe fragmenty kopiowane, ≤ 2 fragmenty graniczne kodowane od nowego IDR, audio dekodowane z pre-rollem i kodowane do AAC raz, składanie na osi zerowej), `FullReencode` jako wzorzec, `WholeFragments` jako diagnostyka; planista `plan.rs` (reguła `T−X ≤ n/fps < T`), narzędzia ISO BMFF, analizator audio (przesunięcie, dryf, brakujące okresy, wycieki), haki testowe. Pre-roll przypięty drugim zapisem modelu; limit eksportów atomowo; pliki pośrednie w prywatnym katalogu sesji.
 - Test 345 s: dwa klipy 18 000 obrazów (631…18 630 i 1 232…19 231 dla rzeczywistego `T`), 0 przerw, 3 ścieżki audio z przesunięciem 0 i bez szwów, jeden koder; 15 mutantów planisty KILLED; przypadki krótkie, luka, cisza ścieżki, utrata źródła, nakładanie zapisów PASS. Czas do gotowości klipu 5-min 33–92 s (L-332); wywołania FFmpeg ≈ 253/180 (L-331).

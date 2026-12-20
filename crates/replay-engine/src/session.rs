@@ -39,6 +39,8 @@ pub(crate) struct SegFile {
     pub(crate) frames: u32,
     pub(crate) audio_sample0: u64,
     pub(crate) audio_samples: u64,
+    /// A checksum of the bytes the watcher verified: an export that reads different bytes (a damaged or replaced file) fails instead of using them.
+    pub(crate) hash: u64,
 }
 
 #[derive(Debug)]
@@ -365,6 +367,8 @@ pub(crate) fn scan_fragments(inner: &Inner) -> bool {
             break;
         }
         let Ok(data) = fs::read(&path) else { break };
+        // the checksum is computed here, outside the shared lock (a fragment of a high-bitrate session is megabytes)
+        let hash = crate::isobmff::fnv1a(&data);
         let info = match isobmff::parse_fragment(&data) {
             Ok(i) if i.bytes == meta.len() => i,
             Ok(_) | Err(_) => {
@@ -473,6 +477,7 @@ pub(crate) fn scan_fragments(inner: &Inner) -> bool {
                                 frames,
                                 audio_sample0,
                                 audio_samples,
+                                hash,
                             },
                         );
                         g.stats.fragments_accepted += 1;

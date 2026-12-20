@@ -1015,4 +1015,261 @@ mod tests {
             assert!(used.contains(base), "unused text: {base}");
         }
     }
+
+    // -----------------------------------------------------------------------------------------------------------------------------------------------
+    // Task 051: the panel and the controller on top of the REAL engine (real FFmpeg/NVENC, synthetic generator, own test library). Not part of the
+    // distributed build: `#[ignore]`, run by scripts/test-replay-engine.ps1. Hotkey events come from a separate thread through a channel (a driver
+    // test of the event path, NOT a physical keypress; no system hotkey is registered).
+    // -----------------------------------------------------------------------------------------------------------------------------------------------
+
+    fn ffmpeg_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tools")
+            .join("ffmpeg-lgpl")
+            .join("n8.1")
+            .join("ffmpeg-n8.1-latest-win64-lgpl-shared-8.1")
+            .join("bin")
+    }
+
+    fn real_work(tag: &str) -> PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("perf-results")
+            .join("task051")
+            .join("it")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("work");
+        std::fs::canonicalize(&d).expect("canonical")
+    }
+
+    fn real_backend(w: &Path, history_s: u32) -> (crate::replay_backend::EngineBackend, PathBuf) {
+        use crate::replay_backend::{EngineBackend, EngineSettings, ProviderFactory};
+        let library = w.join("Library");
+        let clips = library.join("Clips");
+        std::fs::create_dir_all(&clips).expect("clips");
+        let settings = EngineSettings {
+            ffmpeg: ffmpeg_dir().join("ffmpeg.exe"),
+            ffprobe: ffmpeg_dir().join("ffprobe.exe"),
+            buffer_root: w.join("buffer"),
+            clips_dir: clips.clone(),
+            library_roots: vec![library],
+            width: 640,
+            height: 360,
+            fps: 60,
+            tracks: vec!["game".into(), "messenger".into(), "microphone".into()],
+            video_kbps: 4000,
+            call_log: Some(w.join("calls.log")),
+        };
+        let factory: ProviderFactory = Box::new(|| {
+            let (p, _c) = replay_engine::synth::SynthProvider::new(
+                640,
+                360,
+                60,
+                3,
+                Some(60 * 120),
+                Duration::from_millis(1200),
+                7,
+            );
+            Ok(Box::new(p) as Box<dyn replay_engine::MediaProvider>)
+        });
+        let mut b = EngineBackend::new(settings, factory, history_s);
+        b.set_source_label("Own test window");
+        (b, clips)
+    }
+
+    #[test]
+    #[ignore = "real FFmpeg/NVENC for ~2.5 minutes; scripts/test-replay-engine.ps1"]
+    fn the_panel_runs_the_real_engine_in_both_languages_through_language_changes_hidden_frames_and_a_restart()
+     {
+        use std::sync::mpsc;
+        for lang in [Lang::PL, Lang::EN] {
+            localization::set_current(lang);
+            let w = real_work(&format!("panel-{}", lang.tag()));
+            let sd = w.join("settings");
+            std::fs::create_dir_all(&sd).expect("settings dir");
+            std::fs::write(
+                sd.join(model::FILE_NAME),
+                ReplaySettings {
+                    history_s: 30,
+                    save_s: 15,
+                }
+                .encode(),
+            )
+            .expect("settings");
+            let (backend, clips) = real_backend(&w, 30);
+            let mut p = ReplayPanel::with_backend(&sd, Box::new(backend));
+            p.open = true;
+            let ctx = egui::Context::default();
+            // the driver: a separate thread that posts the events the global-hotkey thread would post
+            let (tx, rx) = mpsc::channel::<(u64, HotkeyAction)>();
+            let driver = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                for (at_s, a) in [
+                    (0u64, HotkeyAction::ToggleReplay),
+                    (34, HotkeyAction::SaveReplay),
+                    (44, HotkeyAction::SaveReplay),
+                ] {
+                    let due = t0 + Duration::from_secs(at_s);
+                    while Instant::now() < due {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = tx.send((at_s, a));
+                }
+            });
+            let t0 = Instant::now();
+            let mut outcomes: Vec<(u64, Option<Outcome>)> = Vec::new();
+            let mut seen_states = std::collections::BTreeSet::new();
+            let mut switched = (false, false);
+            let mut shown_during_export = false;
+            let mut last_shown = Instant::now() - Duration::from_secs(10);
+            let mut lang_now = lang;
+            while t0.elapsed() < Duration::from_secs(66) {
+                while let Ok((at, a)) = rx.try_recv() {
+                    let o = p.on_hotkey(a, Instant::now());
+                    outcomes.push((at, o));
+                }
+                p.tick(Instant::now());
+                let el = t0.elapsed().as_secs();
+                seen_states.insert(p.ctl.status().state.key());
+                // language change while buffering (12 s) and again while the second clip is being written (46 s)
+                if el >= 12 && !switched.0 {
+                    lang_now = if lang == Lang::PL { Lang::EN } else { Lang::PL };
+                    localization::set_current(lang_now);
+                    switched.0 = true;
+                }
+                if el >= 46 && !switched.1 {
+                    lang_now = lang;
+                    localization::set_current(lang_now);
+                    switched.1 = true;
+                }
+                // the window is hidden (no frames drawn) between 14 s and 24 s: capture must not depend on drawing
+                let hidden = (14..24).contains(&el);
+                if !hidden && last_shown.elapsed() >= Duration::from_millis(500) {
+                    let ids = frame_ids(&ctx, &mut p);
+                    last_shown = Instant::now();
+                    let st = p.ctl.status();
+                    let shown = text_of(&ids, "mf.rp.state").expect("state label");
+                    assert_eq!(
+                        shown,
+                        st.state.msg().render_in(lang_now),
+                        "{lang:?} at {el} s"
+                    );
+                    if st.state == ReplayState::SavingClip {
+                        shown_during_export = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            driver.join().expect("driver");
+            println!("PANEL {} outcomes {outcomes:?}", lang.tag());
+            println!("PANEL {} states seen {seen_states:?}", lang.tag());
+            assert_eq!(
+                outcomes.len(),
+                3,
+                "all three driver events arrived and were handled: {outcomes:?}"
+            );
+            assert!(
+                matches!(outcomes[0].1, Some(Outcome::Enabled)),
+                "{outcomes:?}"
+            );
+            for (at, o) in &outcomes[1..] {
+                assert!(
+                    matches!(
+                        o,
+                        Some(Outcome::SaveAccepted {
+                            requested_ms: 15_000,
+                            ..
+                        })
+                    ),
+                    "save at {at} s: {o:?}"
+                );
+            }
+            assert!(
+                seen_states.contains("buffering") || seen_states.contains("history-available"),
+                "{seen_states:?}"
+            );
+            assert!(
+                shown_during_export,
+                "the saving state was shown at least once"
+            );
+            // the second save may still be running: wait (bounded) for both
+            let until = Instant::now() + Duration::from_secs(60);
+            let mut finished = 0;
+            while Instant::now() < until {
+                p.tick(Instant::now());
+                finished = std::fs::read_dir(&clips)
+                    .expect("clips")
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".mp4"))
+                    .count();
+                if finished >= 2 && p.ctl.status().state != ReplayState::SavingClip {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(finished, 2, "two clips in the test library");
+            for e in std::fs::read_dir(&clips).expect("clips").flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                assert!(
+                    !n.starts_with('.') && n.ends_with(".mp4"),
+                    "technical file: {n}"
+                );
+                let frames = replay_engine::verify::read_frames(
+                    &ffmpeg_dir().join("ffmpeg.exe"),
+                    &e.path(),
+                    Some(&w.join("calls.log")),
+                )
+                .expect("decode");
+                let seq = replay_engine::verify::check_sequence(&frames);
+                println!("PANEL {} clip {n}: {seq:?}", lang.tag());
+                assert_eq!(seq.frames, 900, "15 s of pictures at 60 fps: {seq:?}");
+                assert_eq!(
+                    (seq.gaps, seq.repeats, seq.unreadable, seq.out_of_order),
+                    (0, 0, 0, 0)
+                );
+            }
+            let st = p.ctl.status();
+            assert!(
+                st.state.capturing(),
+                "capture went on through both saves and both language changes: {:?}",
+                st.state
+            );
+            let encoder_starts = std::fs::read_to_string(w.join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("\"tag\":\"session\""))
+                .count();
+            assert_eq!(encoder_starts, 1, "one encoder for the whole session");
+            // closing the application: disable, then a new panel reads the same settings and starts OFF (no autostart)
+            p.apply(Act::TurnOff);
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until && p.ctl.status().state != ReplayState::Disabled {
+                p.tick(Instant::now());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(p.ctl.status().state, ReplayState::Disabled);
+            drop(p);
+            let left: Vec<_> = std::fs::read_dir(w.join("buffer"))
+                .map(|r| r.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            assert!(
+                left.is_empty(),
+                "the private buffer is gone after the close: {left:?}"
+            );
+            let (b2, _) = real_backend(&w, 30);
+            let p2 = ReplayPanel::with_backend(&sd, Box::new(b2));
+            assert_eq!(
+                p2.ctl.status().state,
+                ReplayState::Disabled,
+                "autostart is off after a restart"
+            );
+            assert_eq!(p2.ctl.settings().history_s, 30);
+            assert_eq!(p2.ctl.settings().save_s, 15);
+            localization::set_current(Lang::EN);
+        }
+    }
 }

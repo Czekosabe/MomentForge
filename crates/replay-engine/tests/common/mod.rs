@@ -16,11 +16,11 @@ pub fn ffmpeg_dir() -> PathBuf {
         .join("bin")
 }
 
-/// A fresh working folder under the git-ignored `perf-results/task050/it` (never inside a library root).
+/// A fresh working folder under the git-ignored `perf-results/<task>/it` (the task of `MF_REPLAY_IT_TASK`, default `task051`) (never inside a library root).
 pub fn work_dir(tag: &str) -> PathBuf {
     let d = repo_root()
         .join("perf-results")
-        .join("task050")
+        .join(std::env::var("MF_REPLAY_IT_TASK").unwrap_or_else(|_| "task051".into()))
         .join("it")
         .join(format!("{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

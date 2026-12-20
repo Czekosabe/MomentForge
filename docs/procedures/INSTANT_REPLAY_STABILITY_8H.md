@@ -37,3 +37,10 @@ Status: **NOT RUN** (przygotowanie: Task 046–047, 2026-12-19). Polecenie koord
 
 ## 6. Czego plan nie obejmuje
 Rzeczywiste gry, mikrofon, dźwięk systemu, pulpit — wymagają osobnej autoryzacji właściciela. Wynik testu na źródłach syntetycznych nie jest dowodem stabilności pod grą (ryzyko: rywalizacja o GPU/encoder).
+
+## 7. Stan automatyzacji (Task 051, 2026-12-20) — próba rzeczywista nadal NIE URUCHOMIONA
+
+- Silnik + generator: `crates/replay-engine/tests/soak_it.rs`; uruchomienie `scripts/run-replay-soak.ps1` (`-Mode Smoke` 135 s: PASS; `-Mode Full` wymaga `-DecisionId` i `MF_SOAK_FULL`, inaczej odmowa). Próbnik: `scripts/sample-replay-cost.ps1` (CPU, pamięć, uchwyty, I/O, GPU, VRAM drzewa procesów).
+- **Dwa różne harmonogramy** (nie mylić): `Every` — zapis co 7 min ⇒ **68 zapisów** w 8 h; `Count` — **100 zapisów** równomiernie (co ≈ 288 s). Co 10. zapis nakłada się na poprzedni; długości 15/30/60/120/300 s.
+- Strażnicy w teście: twardy limit czasu (8 h 30 min), wolne miejsce ≥ 20 GB, bufor ≤ 1,25 × limit; po przebiegu: jeden koder, 0 odrzuconych fragmentów, 0 przypięć, 0 resztek; każdy klip wg zamrożonej reguły `[T−X, T)`.
+- **Nie zautomatyzowane (do dodania przed próbą):** zdarzenia co 2/3/5/6 h (zmiana źródła, zabicie kodera, zabicie aplikacji, brak miejsca), warunek A/B (30 min bez IR), strażnik gier/pełnego ekranu, analiza audio każdego klipu (w teście tylko obrazy), źródło `mf-capwin` (okno WGC; adapter jest tylko w teście `capture-win`). Źródło próby w Task 051 = generator w potoku.

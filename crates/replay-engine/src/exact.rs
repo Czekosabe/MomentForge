@@ -30,6 +30,8 @@ pub(crate) enum Feed {
         retime: Option<(u32, u64)>,
         /// The track whose track fragment is rewritten (`None`: the only one).
         select: Option<u32>,
+        /// The checksum the watcher recorded (`None`: not checked): other bytes are a damaged or replaced file.
+        hash: Option<u64>,
     },
 }
 
@@ -93,8 +95,14 @@ pub(crate) fn run_ffmpeg(
                         path,
                         retime,
                         select,
+                        hash,
                     } => {
                         let mut b = fs::read(&path).map_err(|e| format!("fragment-read: {e}"))?;
+                        if hash.is_some_and(|h| isobmff::fnv1a(&b) != h) {
+                            return Err(
+                                "fragment-changed: the bytes differ from what was verified".into(),
+                            );
+                        }
                         if let Some((id, base)) = retime {
                             isobmff::retime_fragment(&mut b, select, id, base)
                                 .map_err(|e| format!("retime: {e}"))?;
@@ -448,6 +456,7 @@ fn full_reencode(
         path: f.path.clone(),
         retime: None,
         select: None,
+        hash: Some(f.hash),
     }));
     *processes += 1;
     run_ffmpeg(inner, "export-full", &args, feeds, Duration::from_secs(900))
@@ -500,6 +509,7 @@ fn boundary(
                 path: all[*i].path.clone(),
                 retime: None,
                 select: None,
+                hash: Some(all[*i].hash),
             });
         }
         let mut a = base_args();
@@ -583,6 +593,7 @@ fn boundary(
                     path: f.path.clone(),
                     retime: None,
                     select: None,
+                    hash: Some(f.hash),
                 }),
         );
         *processes += 1;
@@ -604,6 +615,7 @@ fn boundary(
                 path: f.path.clone(),
                 retime: Some((video.id, (f.slot0 - plan.first_slot) * tpf)),
                 select: Some(video.id),
+                hash: Some(f.hash),
             }),
             Piece::Cut { from, .. } => {
                 let mut b = cut_iter.next().ok_or("boundary-fragment-missing")?;

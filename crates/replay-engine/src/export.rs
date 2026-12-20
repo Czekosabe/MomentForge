@@ -451,7 +451,7 @@ fn remux(inner: &Inner, init: &[u8], frags: &[SegFile], part: &Path) -> Result<(
         }
         s
     });
-    let paths: Vec<PathBuf> = frags.iter().map(|f| f.path.clone()).collect();
+    let paths: Vec<(PathBuf, u64)> = frags.iter().map(|f| (f.path.clone(), f.hash)).collect();
     let init = init.to_vec();
     let cancel = &inner.cancel_exports;
     let feed = std::thread::scope(|sc| {
@@ -459,11 +459,14 @@ fn remux(inner: &Inner, init: &[u8], frags: &[SegFile], part: &Path) -> Result<(
             stdin
                 .write_all(&init)
                 .map_err(|e| format!("remux-pipe: {e}"))?;
-            for p in &paths {
+            for (p, hash) in &paths {
                 if cancel.load(Ordering::SeqCst) {
                     return Err("cancelled-by-stop".into());
                 }
                 let b = fs::read(p).map_err(|e| format!("fragment-read: {e}"))?;
+                if crate::isobmff::fnv1a(&b) != *hash {
+                    return Err("fragment-changed: the bytes differ from what was verified".into());
+                }
                 stdin
                     .write_all(&b)
                     .map_err(|e| format!("remux-pipe: {e}"))?;

@@ -46,6 +46,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Task 051: the whole-path test of Instant Replay on our own WGC test window (integration test only; never part of the product build)
+replay-engine = { path = "../replay-engine", version = "0.0.0" }
+replay-buffer = { path = "../replay-buffer", version = "0.0.0" }
+
 [lints]
 workspace = true
 

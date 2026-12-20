@@ -478,6 +478,17 @@ pub fn retime_fragment(
     Ok(old)
 }
 
+/// FNV-1a 64-bit: a fast checksum of a fragment file (detects damage and replacement; not a security hash).
+#[must_use]
+pub fn fnv1a(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// Splits a byte stream that holds an init segment followed by whole fragments (`moof`+`mdat` pairs) into the init part and the fragments.
 pub fn split_fragments(data: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), BoxError> {
     let mut at = 0usize;
@@ -510,6 +521,22 @@ pub fn split_fragments(data: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), BoxError>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_checksum_of_a_fragment_detects_any_changed_byte_and_a_changed_length() {
+        // the published test vectors of FNV-1a 64
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+        let mut data = vec![7u8; 4096];
+        let base = fnv1a(&data);
+        for at in [0usize, 1, 2047, 4095] {
+            data[at] ^= 1;
+            assert_ne!(fnv1a(&data), base, "byte {at}");
+            data[at] ^= 1;
+        }
+        assert_ne!(fnv1a(&data[..4095]), base, "a shorter file");
+    }
+
     use super::*;
 
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
