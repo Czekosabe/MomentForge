@@ -4,6 +4,9 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-22 (Task 056C) — galeria interfejsu na GitHubie (tylko dokumentacja)
+- Nowe: `docs/ui-review/README.md` i 19 obrazów PNG w `docs/ui-review/screens/` — podgląd wersji roboczej interfejsu (własny render UI, dane fikcyjne, neutralne etykiety zamiast ścieżek dysku); opis stanu każdego widoku (działa / symulowane / niedostępne), rozmiaru, skali i drogi od uruchomienia. Bez zmian w kodzie produktu i testach; kod kandydata 052–056 pozostaje lokalny i nieopublikowany.
+
 ### 2026-12-20 (sesja 14, Task 051) — Instant Replay: aplikacja, odporność, koszt, WGC własnego okna, automatyzacja próby 8 h (D-313, L-336…L-340)
 - `replay-engine`: suma FNV-1a fragmentu zapisana przy przyjęciu i sprawdzana przy eksporcie (`Exact` i remux; `fragment-changed`); testy procesowe `failures_it` (uszkodzony fragment, skasowany indeks + uszkodzony init, odmowa zapisu, zamknięcie w trakcie zapisu), `cost_it` (koszt źródło/bufor/bufor+zapisy), `soak_it` (harmonogram, strażnicy, krótki test dymny; 12 mutantów KILLED). `library-app`: test panelu + kontrolera + prawdziwego silnika w PL i EN. `capture-win`: test `wgc_replay_it` — dwa klipy 30 s własnego okna WGC obraz po obrazie.
 - Skrypty: `run-replay-soak.ps1` (próba 8 h odmawia bez decyzji), `sample-replay-cost.ps1`, cele `app|soak|wgc|cost` w `test-replay-engine.ps1`. Raport fazy, D-313, L-336…L-340; plan 8 h uzupełniony. Próba 8 h NOT RUN.
