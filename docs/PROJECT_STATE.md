@@ -67,7 +67,8 @@
 ## Git (stan faktyczny)
 
 Gałąź: `main`; jedyne zdalne repozytorium `origin` = `https://github.com/Czekosabe/MomentForge.git` (publiczne, bez licencji, GitHub Actions wyłączone).
-Liczba commitów: 47
+Liczba commitów: 48
+Commit 48 (Task 057C): wyłącznie galeria `docs/ui-review/` (35 obrazów kandydata kodu 052–057, który **nie jest opublikowany**); kod produktu na `main` bez zmian.
 **Uwaga do liczby commitów:** 38 = stan faktyczny po publikacji commita 38 (Task 041); kolejny commit deklaruje się z `-CommitDelta 1` (L-125: skrót commita w dokumentach dopiero w następnym commicie). Historia wcześniejszych liczników i commitów 1–29: [archiwum stanu](archive/2026-12-11/PROJECT_STATE-to-2026-12-11.md#git-stan-faktyczny), [BASELINES.md](BASELINES.md), `git log`.
 
 ## Stan komponentów (kod w `crates/`, eksperymenty w `poc/`)

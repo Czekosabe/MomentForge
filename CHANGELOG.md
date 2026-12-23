@@ -4,6 +4,9 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-23 (Task 057C) — galeria kandydata interfejsu (tylko dokumentacja)
+- `docs/ui-review/`: 35 obrazów (31 wyrenderowanych w 057C, 4 widoki odtwarzacza z 057) i nowy opis. Publikacja na polecenie właściciela, aby koordynator mógł ocenić wygląd. Kod pokazany na obrazach pozostaje lokalny i nieopublikowany; `main` nie zawiera tego interfejsu.
+
 ### 2026-12-22 (Task 056C) — galeria interfejsu na GitHubie (tylko dokumentacja)
 - Nowe: `docs/ui-review/README.md` i 19 obrazów PNG w `docs/ui-review/screens/` — podgląd wersji roboczej interfejsu (własny render UI, dane fikcyjne, neutralne etykiety zamiast ścieżek dysku); opis stanu każdego widoku (działa / symulowane / niedostępne), rozmiaru, skali i drogi od uruchomienia. Bez zmian w kodzie produktu i testach; kod kandydata 052–056 pozostaje lokalny i nieopublikowany.
 
