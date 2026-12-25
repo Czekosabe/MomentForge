@@ -572,8 +572,8 @@ impl Reader {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// The query plan SQLite chooses for the count and the first page of `q` (diagnostics and the scale tests: filters by tag or collection must
-    /// SEARCH an index, never SCAN an organisation table).
+    /// The query plan SQLite chooses for the COUNT of `q` only (diagnostics and the scale tests: filters by tag or collection must SEARCH an index,
+    /// never SCAN an organisation table). The plan of the page query is [`Reader::explain_page`] (L-357: this method used to claim both).
     ///
     /// # Errors
     /// SQLite errors.
@@ -586,6 +586,23 @@ impl Reader {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// The query plan SQLite chooses for the PAGE query that [`Reader::page`] runs for the same arguments (same SQL text and parameters; diagnostics, L-357).
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn explain_page(&self, q: &ClipQuery, offset: i64, limit: i64) -> Result<Vec<String>> {
+        let (w, mut p) = q.where_clause();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT {ROW_COLUMNS} FROM clips c LEFT JOIN user_data u ON u.identity = c.identity{}{w}{} LIMIT ? OFFSET ?",
+            q.group_joins(),
+            q.order_clause()
+        );
+        p.push(Value::Integer(limit.clamp(0, 1000)));
+        p.push(Value::Integer(offset.max(0)));
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(p.iter()), |r| r.get::<_, String>(3))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
     /// One clip by id.
     ///
     /// # Errors

@@ -9,6 +9,7 @@
 //!   `recreate` (Task 033, GDI only) destroys the window and creates a new one of the same class and title in the same process (a new handle, the way an
 //!   application re-creates its window); its pictures carry a different number range (`--index-base` + 0x0100_0000) and it prints `RECREATED hwnd=..`.
 //! * `--index-base N` (Task 033) adds N to every painted picture number, so that the pictures of two test windows can be told apart in a recording.
+//! * `--gpu-load N` (Task 055, d3d only): N extra full-size GPU copy round trips per picture (a heavier scene).
 //! * It ends on its own after `--seconds` (hard cap 400). Prints `READY pid=.. hwnd=.. nonce=..` when the first picture is painted and a `DONE {json}`.
 //! * Task 034 (window picker tests): `--second-window` (GDI only) opens a SECOND window of the same class and the SAME title in the same process, 40 px lower
 //!   right, whose pictures carry `--index-base` + 0x0200_0000; it prints `READY2 hwnd=..` and is not affected by `--script`. `--icon` gives the window class
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, HWND as WinHwnd};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -229,6 +231,9 @@ struct D3dPainter {
     last_seen: u32,
     local: bool,
     flash: Option<u32>,
+    /// Task 055: extra GPU work of a heavier scene: `load` round trips of a full-size copy between two textures per picture (`--gpu-load N`, 0 = none).
+    load: u32,
+    scratch: Option<(ID3D11Texture2D, ID3D11Texture2D)>,
 }
 
 impl D3dPainter {
@@ -238,6 +243,7 @@ impl D3dPainter {
         h: i32,
         local: bool,
         flash: Option<u32>,
+        load: u32,
     ) -> Result<D3dPainter, String> {
         let levels = [D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
@@ -284,7 +290,40 @@ impl D3dPainter {
         let sc =
             unsafe { factory.CreateSwapChainForHwnd(&device, WinHwnd(hwnd), &desc, None, None) }
                 .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+        let scratch = if load > 0 {
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: w as u32,
+                Height: h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut a: Option<ID3D11Texture2D> = None;
+            let mut b: Option<ID3D11Texture2D> = None;
+            // SAFETY: valid device and a live descriptor; the outputs are live locals.
+            unsafe {
+                device
+                    .CreateTexture2D(&tex_desc, None, Some(&mut a))
+                    .map_err(|e| format!("CreateTexture2D: {e}"))?;
+                device
+                    .CreateTexture2D(&tex_desc, None, Some(&mut b))
+                    .map_err(|e| format!("CreateTexture2D: {e}"))?;
+            }
+            a.zip(b)
+        } else {
+            None
+        };
         Ok(D3dPainter {
+            load,
+            scratch,
             ctx,
             sc,
             w: w as usize,
@@ -314,6 +353,12 @@ impl D3dPainter {
                     (self.w * 4) as u32,
                     0,
                 );
+            }
+            if let Some((a, b)) = &self.scratch {
+                for _ in 0..self.load {
+                    self.ctx.CopyResource(b, a);
+                    self.ctx.CopyResource(a, b);
+                }
             }
             let _ = self.sc.Present(1, DXGI_PRESENT(0));
             self.sc.GetLastPresentCount().unwrap_or(0)
@@ -488,7 +533,14 @@ fn main() {
         flash,
     };
     let mut d3d = if use_d3d {
-        match D3dPainter::new(hwnd, w, h, local, flash) {
+        match D3dPainter::new(
+            hwnd,
+            w,
+            h,
+            local,
+            flash,
+            num("--gpu-load", 0).clamp(0, 2000) as u32,
+        ) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("the d3d renderer could not start: {e}");

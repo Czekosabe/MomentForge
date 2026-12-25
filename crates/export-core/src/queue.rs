@@ -10,6 +10,7 @@
 //! - closing the application: every pending job becomes cancelled, the active one is asked to stop (its own save protocol removes the unfinished temporary file).
 //!
 //! The queue is in memory only (a persistent queue is a separate requirement; the crash-recovery registry of Task 014 already covers an interrupted active job).
+use crate::lang::MsgLang;
 
 /// Most entries (waiting + running + finished history) the queue holds.
 pub const MAX_JOBS: usize = 16;
@@ -45,6 +46,19 @@ impl JobStatus {
             JobStatus::Done => "gotowe",
             JobStatus::Cancelled => "anulowano",
             JobStatus::Failed(_) => "błąd",
+        }
+    }
+
+    /// [`JobStatus::label`] in the language the caller names.
+    #[must_use]
+    pub fn label_in(&self, lang: MsgLang) -> &'static str {
+        match (lang, self) {
+            (MsgLang::Pl, s) => s.label(),
+            (MsgLang::En, JobStatus::Pending) => "waiting",
+            (MsgLang::En, JobStatus::Active) => "running",
+            (MsgLang::En, JobStatus::Done) => "done",
+            (MsgLang::En, JobStatus::Cancelled) => "cancelled",
+            (MsgLang::En, JobStatus::Failed(_)) => "failed",
         }
     }
 }

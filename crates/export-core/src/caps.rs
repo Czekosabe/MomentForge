@@ -10,6 +10,7 @@
 //! version, the encoders that exist, the encoders that really start here) and withdraws every entry that does not hold on this machine. The table says what
 //! was demonstrated on the evidence machine; it is not a promise about every GPU, and the size limit never depends on it (the file is measured).
 
+use crate::lang::MsgLang;
 use std::fmt;
 
 use crate::request::{
@@ -228,7 +229,7 @@ impl Capabilities {
             let name = e.id.ffmpeg_name();
             let down = |v: &mut Verification, to: Verification| *v = to;
             if !env.encoders_present.iter().any(|n| n == name) {
-                let gone = Verification::Unsupported("tego kodera nie ma w używanej wersji FFmpeg");
+                let gone = Verification::Unsupported(NOT_IN_BUILD);
                 for v in [
                     &mut e.quality,
                     &mut e.bitrate,
@@ -238,9 +239,7 @@ impl Capabilities {
                     down(v, gone);
                 }
             } else if !env.encoders_working.iter().any(|n| n == name) {
-                let gone = Verification::Unsupported(
-                    "koder nie uruchamia się na tym komputerze (brak odpowiedniego sprzętu lub sterownika)",
-                );
+                let gone = Verification::Unsupported(DOES_NOT_START);
                 for v in [
                     &mut e.quality,
                     &mut e.bitrate,
@@ -341,18 +340,50 @@ pub enum Problem {
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text(MsgLang::Pl))
+    }
+}
+
+impl Problem {
+    /// The message in the language the caller names; the explanation inside is the one [`validate_in`] wrote for the same language.
+    #[must_use]
+    pub fn text(&self, lang: MsgLang) -> String {
+        let en = lang == MsgLang::En;
         match self {
-            Problem::IncompatibleCombination { why } => write!(f, "Niedozwolona kombinacja: {why}"),
-            Problem::NotVerified { what } => write!(
-                f,
+            Problem::IncompatibleCombination { why } if en => {
+                format!("Combination not allowed: {why}")
+            }
+            Problem::IncompatibleCombination { why } => format!("Niedozwolona kombinacja: {why}"),
+            Problem::NotVerified { what } if en => format!(
+                "Not available: {what} has not been verified in this version (it is not offered until it passes a test)"
+            ),
+            Problem::NotVerified { what } => format!(
                 "Niedostępne: {what} nie zostało zweryfikowane w tej wersji (nie jest oferowane, dopóki nie przejdzie testu)"
             ),
-            Problem::NoEncoder { why } => write!(f, "Brak kodera: {why}"),
-            Problem::SourceNotSupported { why } => write!(f, "Źródło nieobsługiwane: {why}"),
-            Problem::OutOfRange { what } => write!(f, "Wartość poza zakresem: {what}"),
+            Problem::NoEncoder { why } if en => format!("No encoder: {why}"),
+            Problem::NoEncoder { why } => format!("Brak kodera: {why}"),
+            Problem::SourceNotSupported { why } if en => format!("Source not supported: {why}"),
+            Problem::SourceNotSupported { why } => format!("Źródło nieobsługiwane: {why}"),
+            Problem::OutOfRange { what } if en => format!("Value out of range: {what}"),
+            Problem::OutOfRange { what } => format!("Wartość poza zakresem: {what}"),
         }
     }
 }
+
+/// The reasons the table itself stores (`Verification::Unsupported`) are fixed texts; the two Polish ones have an English form.
+fn table_reason(why: &'static str, lang: MsgLang) -> &'static str {
+    match why {
+        NOT_IN_BUILD if lang == MsgLang::En => "the FFmpeg version in use has no such encoder",
+        DOES_NOT_START if lang == MsgLang::En => {
+            "the encoder does not start on this computer (no suitable hardware or driver)"
+        }
+        other => other,
+    }
+}
+
+const NOT_IN_BUILD: &str = "tego kodera nie ma w używanej wersji FFmpeg";
+const DOES_NOT_START: &str =
+    "koder nie uruchamia się na tym komputerze (brak odpowiedniego sprzętu lub sterownika)";
 
 /// The request after validation: the encoder is chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +403,17 @@ pub fn validate(
     source: &Source,
     caps: &Capabilities,
 ) -> Result<Validated, Vec<Problem>> {
+    validate_in(req, source, caps, MsgLang::Pl)
+}
+
+/// [`validate`] with the explanations in the language the caller names.
+pub fn validate_in(
+    req: &ExportRequest,
+    source: &Source,
+    caps: &Capabilities,
+    lang: MsgLang,
+) -> Result<Validated, Vec<Problem>> {
+    let en = lang == MsgLang::En;
     let mut problems = Vec::new();
 
     // source: no implicit colour conversion, no silent codec change
@@ -379,29 +421,51 @@ pub fn validate(
     // H.264 since Task 014; HEVC (Main, 8-bit, SDR, 4:2:0 - the checks below stay in force) since Task 024 (HEVC-EXP-R)
     if !matches!(v.codec.as_str(), "h264" | "hevc") {
         problems.push(Problem::SourceNotSupported {
-            why: format!(
-                "wideo źródłowe to {} (eksport w tej wersji obsługuje źródła H.264 i HEVC; zapis szybki działa dla innych kodeków)",
-                v.codec
-            ),
+            why: if en {
+                format!(
+                    "the source video is {} (export in this version takes H.264 and HEVC sources; fast save works for other codecs)",
+                    v.codec
+                )
+            } else {
+                format!(
+                    "wideo źródłowe to {} (eksport w tej wersji obsługuje źródła H.264 i HEVC; zapis szybki działa dla innych kodeków)",
+                    v.codec
+                )
+            },
         });
     }
     if v.bit_depth != 8 {
         problems.push(Problem::SourceNotSupported {
-            why: format!(
-                "{} bitów na składową; konwersja do 8 bitów zmieniłaby wygląd filmu i nie jest wykonywana niejawnie",
-                v.bit_depth
-            ),
+            why: if en {
+                format!(
+                    "{} bits per component; converting to 8 bits would change how the film looks and is not done silently",
+                    v.bit_depth
+                )
+            } else {
+                format!(
+                    "{} bitów na składową; konwersja do 8 bitów zmieniłaby wygląd filmu i nie jest wykonywana niejawnie",
+                    v.bit_depth
+                )
+            },
         });
     }
     if v.hdr {
         problems.push(Problem::SourceNotSupported {
-            why: "film HDR; konwersja do SDR zmieniłaby wygląd i nie jest obsługiwana".into(),
+            why: if en {
+                "HDR film; converting to SDR would change how it looks and is not supported".into()
+            } else {
+                "film HDR; konwersja do SDR zmieniłaby wygląd i nie jest obsługiwana".into()
+            },
         });
     }
     if !v.chroma_420 {
         problems.push(Problem::SourceNotSupported {
-            why: "format próbkowania barw inny niż 4:2:0; konwersja nie jest wykonywana niejawnie"
-                .into(),
+            why: if en {
+                "chroma format other than 4:2:0; it is not converted silently".into()
+            } else {
+                "format próbkowania barw inny niż 4:2:0; konwersja nie jest wykonywana niejawnie"
+                    .into()
+            },
         });
     }
 
@@ -417,9 +481,10 @@ pub fn validate(
         }),
         Verification::Unsupported(why) => problems.push(Problem::IncompatibleCombination {
             why: format!(
-                "{} + {} ({why})",
+                "{} + {} ({})",
                 req.container.label(),
-                req.video_codec.label()
+                req.video_codec.label(),
+                table_reason(why, lang)
             ),
         }),
     }
@@ -427,20 +492,35 @@ pub fn validate(
     // numbers
     if req.max_attempts == 0 || req.max_attempts > crate::request::MAX_ATTEMPTS {
         problems.push(Problem::OutOfRange {
-            what: format!(
-                "liczba prób kodowania {} (dozwolone 1..={})",
-                req.max_attempts,
-                crate::request::MAX_ATTEMPTS
-            ),
+            what: if en {
+                format!(
+                    "number of encoding attempts {} (allowed 1..={})",
+                    req.max_attempts,
+                    crate::request::MAX_ATTEMPTS
+                )
+            } else {
+                format!(
+                    "liczba prób kodowania {} (dozwolone 1..={})",
+                    req.max_attempts,
+                    crate::request::MAX_ATTEMPTS
+                )
+            },
         });
     }
     let (alo, ahi) = AUDIO_KBPS_RANGE;
-    let mut audio_rates = vec![("domyślny".to_string(), req.audio_kbps)];
+    let mut audio_rates = vec![(
+        if en { "default" } else { "domyślny" }.to_string(),
+        req.audio_kbps,
+    )];
     audio_rates.extend(req.audio_overrides.iter().cloned());
     for (t, k) in audio_rates {
         if !(alo..=ahi).contains(&k) {
             problems.push(Problem::OutOfRange {
-                what: format!("bitrate audio {k} kbit/s ({t}), dozwolone {alo}..={ahi}"),
+                what: if en {
+                    format!("audio bit rate {k} kbit/s ({t}), allowed {alo}..={ahi}")
+                } else {
+                    format!("bitrate audio {k} kbit/s ({t}), dozwolone {alo}..={ahi}")
+                },
             });
         }
     }
@@ -448,7 +528,11 @@ pub fn validate(
         let (lo, hi) = VIDEO_KBPS_RANGE;
         if !(lo..=hi).contains(&video_kbps) {
             problems.push(Problem::OutOfRange {
-                what: format!("bitrate obrazu {video_kbps} kbit/s, dozwolone {lo}..={hi}"),
+                what: if en {
+                    format!("picture bit rate {video_kbps} kbit/s, allowed {lo}..={hi}")
+                } else {
+                    format!("bitrate obrazu {video_kbps} kbit/s, dozwolone {lo}..={hi}")
+                },
             });
         }
     }
@@ -469,23 +553,40 @@ pub fn validate(
         .find(|e| e.mode(&req.quality).is_verified());
     if chosen.is_none() {
         if let Some(first) = candidates.first() {
-            let mode = match req.quality {
-                QualityMode::Preferred(_) => "sterowanie jakością",
-                QualityMode::TargetBitrate { .. } => "docelowy bitrate",
-                QualityMode::MaxSize(_) => "limit rozmiaru pliku",
+            let mode = match (en, req.quality) {
+                (false, QualityMode::Preferred(_)) => "sterowanie jakością",
+                (false, QualityMode::TargetBitrate { .. }) => "docelowy bitrate",
+                (false, QualityMode::MaxSize(_)) => "limit rozmiaru pliku",
+                (true, QualityMode::Preferred(_)) => "quality control",
+                (true, QualityMode::TargetBitrate { .. }) => "target bit rate",
+                (true, QualityMode::MaxSize(_)) => "file size limit",
             };
             problems.push(Problem::NotVerified {
-                what: format!(
-                    "{mode} dla kodera {} (koder go nie zapewnia w zweryfikowany sposób)",
-                    first.id.ffmpeg_name()
-                ),
+                what: if en {
+                    format!(
+                        "{mode} for the encoder {} (the encoder does not provide it in a verified way)",
+                        first.id.ffmpeg_name()
+                    )
+                } else {
+                    format!(
+                        "{mode} dla kodera {} (koder go nie zapewnia w zweryfikowany sposób)",
+                        first.id.ffmpeg_name()
+                    )
+                },
             });
         } else {
             problems.push(Problem::NoEncoder {
-                why: format!(
-                    "żaden koder tej wersji nie zapisuje {} z wybranymi ustawieniami kodera",
-                    req.video_codec.label()
-                ),
+                why: if en {
+                    format!(
+                        "no encoder of this version writes {} with the chosen encoder settings",
+                        req.video_codec.label()
+                    )
+                } else {
+                    format!(
+                        "żaden koder tej wersji nie zapisuje {} z wybranymi ustawieniami kodera",
+                        req.video_codec.label()
+                    )
+                },
             });
         }
     }

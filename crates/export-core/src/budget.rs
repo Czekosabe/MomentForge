@@ -12,6 +12,7 @@
 //! ([`OverheadModel::PROPOSAL`], [`DEFAULT_RESERVE_PERMILLE`]); they are corrected from measurements (docs/PERFORMANCE.md) and a wrong value costs an
 //! extra encode, never a file above the limit.
 
+use crate::lang::MsgLang;
 use crate::units::ByteLimit;
 
 /// Container overhead (bytes) of a file: the sample tables and headers that are not picture or sound.
@@ -113,21 +114,48 @@ pub enum BudgetError {
 
 impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(MsgLang::Pl))
+    }
+}
+
+impl BudgetError {
+    /// The message in the language the caller names.
+    #[must_use]
+    pub fn text(&self, lang: MsgLang) -> String {
+        if lang == MsgLang::En {
+            return self.english();
+        }
         match self {
-            BudgetError::NoDuration => f.write_str("plik wynikowy nie ma długości"),
+            BudgetError::NoDuration => "plik wynikowy nie ma długości".to_string(),
             BudgetError::AudioAndOverheadExhaustLimit {
                 needed_bytes,
                 limit_bytes,
-            } => write!(
-                f,
+            } => format!(
                 "same ścieżki audio i narzut kontenera potrzebują {needed_bytes} B, a limit to {limit_bytes} B: zwiększ limit, skróć film, obniż bitrate audio lub wyłącz ścieżki"
             ),
             BudgetError::VideoBelowMinimum {
                 available_kbps,
                 min_kbps,
-            } => write!(
-                f,
+            } => format!(
                 "na obraz zostaje {available_kbps} kbit/s, a minimum sensownego kodowania to {min_kbps} kbit/s: zwiększ limit, skróć film, obniż rozdzielczość lub bitrate audio"
+            ),
+        }
+    }
+
+    fn english(&self) -> String {
+        match self {
+            BudgetError::NoDuration => "the output file has no length".to_string(),
+            BudgetError::AudioAndOverheadExhaustLimit {
+                needed_bytes,
+                limit_bytes,
+            } => format!(
+                "the sound tracks and the container overhead alone need {needed_bytes} B and the limit is {limit_bytes} B: raise the limit, shorten the film, lower the audio bit rate or leave tracks out"
+            ),
+            BudgetError::VideoBelowMinimum {
+                available_kbps,
+                min_kbps,
+            } => format!(
+                "{available_kbps} kbit/s are left for the picture and the lowest sensible encoding is {min_kbps} kbit/s: raise the limit, shorten the film, lower the resolution or the audio bit rate"
             ),
         }
     }

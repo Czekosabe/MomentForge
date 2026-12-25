@@ -416,16 +416,20 @@ fn run(
     }
 }
 
-/// Number of kernel handles of this process (tests only: leak checks of the watcher).
+/// Number of kernel handles of this process (tests only: leak checks of the watcher). A failed reading is an error, never a number.
 #[cfg(test)]
-pub(crate) fn process_handle_count() -> u32 {
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+pub(crate) fn process_handle_count() -> std::io::Result<u32> {
+    // SAFETY: no arguments; returns the pseudo handle of the current process, which is never closed.
+    handle_count_of(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
+}
+
+#[cfg(test)]
+fn handle_count_of(process: HANDLE) -> std::io::Result<u32> {
     let mut n = 0u32;
-    // SAFETY: the pseudo handle of the current process and a live u32.
-    unsafe {
-        let _ = GetProcessHandleCount(GetCurrentProcess(), &mut n);
-    }
-    n
+    // SAFETY: the system checks the handle (an invalid one is reported as an error); `n` is a live u32.
+    unsafe { windows::Win32::System::Threading::GetProcessHandleCount(process, &raw mut n) }
+        .map_err(|e| std::io::Error::other(format!("GetProcessHandleCount: {e}")))?;
+    Ok(n)
 }
 
 /// Decodes a notification buffer (a chain of FILE_NOTIFY_INFORMATION records) into events. Bounds-checked: a malformed record ends the parse.
@@ -568,8 +572,12 @@ mod tests {
         (returned, names)
     }
 
+    fn scratch_path(tag: &str, pid: u32) -> PathBuf {
+        std::env::temp_dir().join(format!("mf-fswatch-{tag}-{pid}"))
+    }
+
     fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mf-fswatch-{tag}-{}", std::process::id()));
+        let d = scratch_path(tag, std::process::id());
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -712,28 +720,289 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// WATCH-R05 at the unit level: stopping while a call is pending (no change ever arrives) is quick, repeated start/stop leaves no handle
-    /// behind, and a stop right after start (the call was just issued) is safe. The handle count is PROCESS-wide and the other tests of the
-    /// binary run in parallel (the first version of this test, 60 cycles with a +12 tolerance, failed in the parallel gate run with +58), so the
-    /// test is robust against that noise without hiding a leak: a leak costs 3 handles per cycle (directory, io event, stop event), i.e. 600 over
-    /// 200 cycles, while the tolerance is 100 (a leak of a single handle per cycle would still be 200).
-    #[test]
-    fn stopping_with_a_pending_call_is_prompt_and_leaks_nothing() {
-        let dir = scratch("stop");
-        let before = process_handle_count();
-        for _ in 0..200 {
+    // ---- WATCH-R05 at the unit level: 200 start/stop cycles, measured in a process of their own (Task 057J, L-380) ----
+
+    /// Given ONLY to the child process of the test below: the evidence folder of the run, whose unique name identifies the run.
+    const ISOLATED: &str = "MF_FSWATCH_ISOLATED_RUN";
+    const CYCLES: u32 = 200;
+    const GROWTH_LIMIT: u32 = 100;
+    const STOP_LIMIT: Duration = Duration::from_secs(2);
+    const CHILD_LIMIT: Duration = Duration::from_secs(120);
+
+    /// The arguments of the child: exactly this one test, nothing beside it.
+    fn child_args() -> [&'static str; 3] {
+        const FULL: &str = concat!(
+            module_path!(),
+            "::stopping_with_a_pending_call_is_prompt_and_leaks_nothing"
+        );
+        let name = FULL.split_once("::").expect("crate name").1;
+        ["--exact", name, "--test-threads=1"]
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Measured {
+        before: u32,
+        after: u32,
+        cycles: u32,
+        slowest_stop: Duration,
+    }
+
+    impl Measured {
+        fn check(&self) -> Result<(), String> {
+            let Self {
+                before,
+                after,
+                cycles,
+                slowest_stop,
+            } = self;
+            if *cycles != CYCLES || *before == 0 || *after == 0 {
+                Err(format!("incomplete measurement: {self:?}"))
+            } else if *slowest_stop >= STOP_LIMIT {
+                Err(format!("stop must not hang: {slowest_stop:?}"))
+            } else if *after >= before + GROWTH_LIMIT {
+                Err(format!(
+                    "handles grew from {before} to {after} over {cycles} start/stop cycles"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn report(&self, run: &str, pid: u32) -> String {
+            format!(
+                "run={run} pid={pid} before={} after={} cycles={} slowest_stop_us={} end\n",
+                self.before,
+                self.after,
+                self.cycles,
+                self.slowest_stop.as_micros()
+            )
+        }
+
+        /// Accepts only the complete report of exactly this run and process.
+        fn parse(text: &str, run: &str, pid: u32) -> Result<Self, String> {
+            let field = |key: &str| {
+                text.split_whitespace()
+                    .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+                    .and_then(|v| v.parse::<u32>().ok())
+            };
+            (|| {
+                let m = Self {
+                    before: field("before")?,
+                    after: field("after")?,
+                    cycles: field("cycles")?,
+                    slowest_stop: Duration::from_micros(field("slowest_stop_us")?.into()),
+                };
+                (m.report(run, pid) == text).then_some(m)
+            })()
+            .ok_or_else(|| format!("not the report of run {run}, process {pid}: {text:?}"))
+        }
+    }
+
+    /// The scenario itself. Nothing but the cycles happens between the two readings.
+    fn measure(dir: &Path) -> Measured {
+        let before = process_handle_count().expect("handle count before the cycles");
+        let (mut cycles, mut slowest_stop) = (0, Duration::ZERO);
+        for _ in 0..CYCLES {
             let (tx, _rx) = sync_channel(16);
-            let mut w = FolderWatch::start(&dir, true, 9, tx, false).unwrap();
+            let mut w = FolderWatch::start(dir, true, 9, tx, false).unwrap();
             let t0 = std::time::Instant::now();
             w.stop();
-            assert!(t0.elapsed() < Duration::from_secs(2), "stop must not hang");
+            let took = t0.elapsed();
+            assert!(took < STOP_LIMIT, "stop must not hang: {took:?}");
+            slowest_stop = slowest_stop.max(took);
+            cycles += 1;
         }
-        let after = process_handle_count();
-        assert!(
-            after < before + 100,
-            "handles grew from {before} to {after} over 200 start/stop cycles"
-        );
+        let after = process_handle_count().expect("handle count after the cycles");
+        Measured {
+            before,
+            after,
+            cycles,
+            slowest_stop,
+        }
+    }
+
+    /// The child process: measures, leaves its report outside the watched folder and applies the limits itself.
+    fn isolated_run(run: &Path) {
+        use std::io::Write;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        assert_eq!(args, child_args(), "{ISOLATED} is for the child only");
+        let dir = scratch("stop");
+        let m = measure(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+        let name = run.file_name().unwrap().to_string_lossy();
+        std::fs::File::create_new(run.join("report.txt"))
+            .unwrap()
+            .write_all(m.report(&name, std::process::id()).as_bytes())
+            .unwrap();
+        m.check().unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// How the child ended (`Err`: a failure exit or the time limit), its id and its bounded output.
+    struct ChildRun {
+        end: Result<(), String>,
+        pid: u32,
+        stdout: String,
+        stderr: String,
+    }
+
+    /// Runs this test binary once more, in a job that ends the child and everything it started; time and output are bounded.
+    fn run_child(run: &Path, args: &[&str], limit: Duration) -> Result<ChildRun, String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        fn text(r: impl Read + Send + 'static) -> JoinHandle<String> {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                let _ = r.take(64 * 1024).read_to_end(&mut v);
+                String::from_utf8_lossy(&v).into_owned()
+            })
+        }
+        let job = proc_job::Job::new_kill_on_close().map_err(|e| format!("job: error {e}"))?;
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        cmd.args(args)
+            .env(ISOLATED, run)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = proc_job::spawn_in_job(&job, &mut cmd)?;
+        let pid = child.id();
+        let stdout = text(child.stdout.take().ok_or("no stdout")?);
+        let stderr = text(child.stderr.take().ok_or("no stderr")?);
+        let t0 = std::time::Instant::now();
+        let end = loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(s) if s.success() => break Ok(()),
+                Some(s) => break Err(format!("it failed: {s}")),
+                None if t0.elapsed() >= limit => break Err(format!("no end within {limit:?}")),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        job.terminate(1);
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(scratch_path("stop", pid));
+        Ok(ChildRun {
+            end,
+            pid,
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        })
+    }
+
+    /// The only way to a PASS: the child succeeded, ran exactly one test, and left the complete report of this run within the limits.
+    fn judge(c: &ChildRun, report: Result<String, String>, run: &str) -> Result<Measured, String> {
+        let m = report.and_then(|t| Measured::parse(&t, run, c.pid));
+        c.end.clone().map_err(|e| format!("{e}; {m:?}"))?;
+        let results: Vec<&str> = c
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("test result:"))
+            .collect();
+        if !matches!(results[..], [r] if r.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
+        {
+            return Err(format!("not exactly one executed test: {results:?}"));
+        }
+        if c.pid == std::process::id() {
+            return Err("measured in the process of the other tests".into());
+        }
+        let m = m?;
+        m.check()?;
+        Ok(m)
+    }
+
+    /// WATCH-R05 at the unit level: stopping while a call is pending (no change ever arrives) is quick, repeated start/stop leaves no handle
+    /// behind, and a stop right after start (the call was just issued) is safe. The handle count is PROCESS-wide, so among the parallel tests of
+    /// the binary it also counts THEIR handles (it grew by 58 in Task 017-V and by 466 in Task 057I; those handles were not traced). Hence the
+    /// whole scenario runs in one child process that runs nothing else. A leak costs 3 handles per cycle (directory, io event, stop event); a
+    /// single one per cycle would be 200 over the 200 cycles, the limit is 100. The report of every run stays in the evidence folder.
+    #[test]
+    fn stopping_with_a_pending_call_is_prompt_and_leaks_nothing() {
+        if let Some(run) = std::env::var_os(ISOLATED) {
+            return isolated_run(Path::new(&run));
+        }
+        let run = crate::test_evidence::fresh_dir("fswatch-stop");
+        let name = run.file_name().unwrap().to_string_lossy().into_owned();
+        let c = run_child(&run, &child_args(), CHILD_LIMIT).expect("the child process");
+        let report = std::fs::read_to_string(run.join("report.txt")).map_err(|e| e.to_string());
+        match judge(&c, report, &name) {
+            Ok(m) => println!(
+                "isolated process {} (parent {}): {m:?}",
+                c.pid,
+                std::process::id()
+            ),
+            Err(e) => {
+                // every line is marked, so that the failure digest of the gate does not read a second list of tests
+                let told: String = (c.stdout.lines().chain(c.stderr.lines()))
+                    .map(|l| format!("\n  child| {l}"))
+                    .collect();
+                panic!("isolated process {}: {e}{told}", c.pid);
+            }
+        }
+    }
+
+    /// The limits and the confirmation can fail: the first growth that is too much, a failed reading, and every way in which the child did not
+    /// measure although nothing complained.
+    #[test]
+    fn the_isolated_measurement_cannot_pass_by_accident() {
+        let m = |after, cycles, ms| Measured {
+            before: 50,
+            after,
+            cycles,
+            slowest_stop: Duration::from_millis(ms),
+        };
+        let good = m(149, CYCLES, 1999);
+        assert_eq!(good.check(), Ok(()), "+99");
+        assert!(m(150, CYCLES, 1).check().unwrap_err().contains("grew"));
+        assert!(m(50, CYCLES, 2000).check().unwrap_err().contains("hang"));
+        assert!(m(50, CYCLES - 1, 1).check().is_err());
+        assert!(m(0, CYCLES, 1).check().is_err());
+        let e = handle_count_of(HANDLE::default()).expect_err("no process");
+        assert!(e.to_string().contains("GetProcessHandleCount"), "{e}");
+
+        let one = "running 1 test\ntest x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n";
+        let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out\n";
+        let pid = std::process::id() + 1;
+        let try_ = |end: Result<(), String>, pid, stdout: &str, report: Result<String, String>| {
+            let c = ChildRun {
+                end,
+                pid,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            };
+            judge(&c, report, "run-7")
+        };
+        let text = good.report("run-7", pid);
+        assert_eq!(try_(Ok(()), pid, one, Ok(text.clone())), Ok(good.clone()));
+        let own = std::process::id();
+        for (what, r) in [
+            ("no test ran", try_(Ok(()), pid, none, Ok(text.clone()))),
+            (
+                "two results",
+                try_(Ok(()), pid, &one.repeat(2), Ok(text.clone())),
+            ),
+            ("no report", try_(Ok(()), pid, one, Err("not found".into()))),
+            (
+                "cut report",
+                try_(Ok(()), pid, one, Ok(text.replace(" end\n", ""))),
+            ),
+            (
+                "other run",
+                try_(Ok(()), pid, one, Ok(good.report("run-6", pid))),
+            ),
+            (
+                "other process",
+                try_(Ok(()), pid, one, Ok(good.report("run-7", pid + 1))),
+            ),
+            (
+                "own process",
+                try_(Ok(()), own, one, Ok(good.report("run-7", own))),
+            ),
+            ("failed", try_(Err("exit 101".into()), pid, one, Ok(text))),
+            (
+                "too many",
+                try_(Ok(()), pid, one, Ok(m(150, CYCLES, 1).report("run-7", pid))),
+            ),
+        ] {
+            assert!(r.is_err(), "{what}: {r:?}");
+        }
     }
 
     #[test]

@@ -215,7 +215,18 @@ pub struct AudioSource {
     pub state: AudioState,
 }
 
-/// The result of the last Save Clip.
+/// How many finished save commands the section remembers (the oldest is forgotten first): a bounded list, never a growing log.
+pub const RECENT_SAVES_MAX: usize = 8;
+
+/// One accepted save command and what became of it (Task 053): every accepted command ends in exactly one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveEntry {
+    /// The identifier the engine gave the command when it accepted it.
+    pub id: u64,
+    pub report: SaveReport,
+}
+
+/// The result of a Save Clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveReport {
     pub requested_ms: u64,
@@ -255,7 +266,10 @@ pub struct ReplayStatus {
     pub audio: Vec<AudioSource>,
     pub saves_running: u32,
     pub unavailable: Option<Unavailable>,
+    /// The save that finished LAST (by the moment it finished, not by the order it was collected in).
     pub last_save: Option<SaveReport>,
+    /// The finished saves, oldest first, at most [`RECENT_SAVES_MAX`]; clips still being saved are counted by `saves_running`.
+    pub recent_saves: Vec<SaveEntry>,
 }
 
 impl ReplayStatus {
@@ -273,6 +287,7 @@ impl ReplayStatus {
             saves_running: 0,
             unavailable,
             last_save: None,
+            recent_saves: Vec::new(),
         }
     }
 }

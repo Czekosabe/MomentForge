@@ -274,6 +274,13 @@ fn show_dialog(
 
 /// The folder dialog object as the system registration of the user provides it (a third-party replacement is honoured: its answers are
 /// interpreted like any other, never assumed). Must run on a thread with an initialised COM apartment.
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the in-memory and evidence builds never open a system dialog"
+    )
+)]
 fn system_dialog() -> Result<IFileOpenDialog, String> {
     // SAFETY: standard in-process creation of the system file dialog on a thread with an initialised apartment.
     unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
@@ -302,11 +309,49 @@ fn run_dialog(
 /// makes the dialog modal to the application; with any other foreground window the dialog has no owner (L-277).
 #[must_use]
 pub fn pick_folder(start: Option<PathBuf>) -> Receiver<Picked> {
+    // Task 056: the tests and the evidence build never open the system dialog; they get the scripted answer (cancel when none was given)
+    #[cfg(test)]
+    {
+        let _ = start;
+        let (tx, rx) = channel();
+        let _ = tx.send(scripted_pick::take().unwrap_or(Picked::Cancelled));
+        rx
+    }
+    #[cfg(not(test))]
     pick_folder_with_owner(OwnerWindow::foreground_of_this_process(), start)
+}
+
+/// The scripted answers of the folder dialog of the tests (one per `pick_folder` call, in order).
+#[cfg(test)]
+pub mod scripted_pick {
+    use super::Picked;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    static NEXT: Mutex<VecDeque<Picked>> = Mutex::new(VecDeque::new());
+
+    pub fn push(p: Picked) {
+        NEXT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(p);
+    }
+
+    pub fn take() -> Option<Picked> {
+        NEXT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
 }
 
 /// As `pick_folder`, with the owner chosen by the caller (`None` = no owner).
 #[must_use]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the in-memory and evidence builds never open a system dialog"
+    )
+)]
 pub fn pick_folder_with_owner(
     owner: Option<OwnerWindow>,
     start: Option<PathBuf>,

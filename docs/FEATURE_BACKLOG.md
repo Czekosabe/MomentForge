@@ -71,7 +71,7 @@ MomentForge jest przede wszystkim: (1) wydajnym menedżerem lokalnych klipów i 
 | REQ-PLY-09 | Podstawa pod podgląd wielu zaznaczonych fragmentów (pomijanie niezaznaczonych) | EDT-10 | SHOULD | EDT-08 | 03/04 | [K] | ZAPISANE |
 | REQ-PLY-10 | Niezależne miksowanie ścieżek z jawną polityką clippingu i headroomu | poprawność dźwięku | MUST | PLY-04 | 01-G → 03 | [K] | PoC WYKONANE (1/2/4/8 ścieżek, clipping liczony) |
 | REQ-PLY-11 | Odtwarzanie HEVC: decyzja o rozszerzeniu systemowym albo drugim backendzie (dekoder HEVC nieobecny na tej maszynie, zmierzone) | HEVC jako format przechowywania (STO-02) | MUST | P01-G (wynik), P01-H | po P01-H | [D] | ZAPISANE — decyzja otwarta |
-| REQ-PLY-12 | Zamknięcie odtwarzacza i przełączanie plików zwalnia zasoby (w tym `Flush` D3D11); brak trendu wzrostu w 50+ cyklach | znaleziony defekt: 8,5 MiB/cykl bez `Flush` | MUST | P01-G | 03 | [K] | PoC WYKONANE (0,07 MiB/cykl po poprawce) |
+| REQ-PLY-12 | Zamknięcie odtwarzacza i przełączanie plików zwalnia zasoby (w tym `Flush` D3D11); brak trendu wzrostu w 50+ cyklach | znaleziony defekt: 8,5 MiB/cykl bez `Flush` | MUST | P01-G | 03 | [K] | PoC WYKONANE (0,07 MiB/cykl po poprawce); niezamknięte: uchwyty po plikach MKV, L-383 |
 
 ## 7. Edytor wielofragmentowy
 

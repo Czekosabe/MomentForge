@@ -17,6 +17,7 @@ pub mod budget;
 pub mod caps;
 pub mod controller;
 pub mod geometry;
+pub mod lang;
 pub mod plan;
 pub mod queue;
 pub mod request;

@@ -1,0 +1,21 @@
+# ADR 0078 — Ekran Start i pasek nawigacji, zimna paleta grafitu, uczciwy stan zablokowanej funkcji (D-314)
+
+Status: **PROPONOWANY** (agent, Task 055, 2026-12-21; wykonawczy, krótki wg D-013; do oceny koordynatora). Wykonuje polecenie właściciela „zmiana priorytetów: wydajność w tle i nowy ekran Start” oraz wzorzec wyglądu z `assets/projekt wyglądu/` (obraz `MomentForge_Start.png`; z makiety HTML użyto wyłącznie wartości kolorów — tryb demonstracyjny, przykładowe gry i fałszywy postęp należą do makiety).
+
+## Dokumentacja pierwotna i próba (D-013)
+- Interfejs pozostaje w Rust + egui 0.37 (bez WebView, bez drugiego silnika UI); `Popup::menu`, `Panel::top(...).exact_size`, `Ui::set_opacity` odczytane ze źródeł egui 0.37 w lokalnym rejestrze Cargo.
+- Czcionka systemowa (Segoe UI) nie zawiera znaków ▣ ▾ ⚙ ⋯ — pierwsze obrazy własnego okna pokazały puste prostokąty; strzałki i trzy kropki są rysowane (`chevron`, `dots`), nie znakami.
+- Obrazy z własnego bufora renderowania (`--shot-dir`), na izolowanym profilu z fikcyjną biblioteką z syntetycznych klipów; żadnego pulpitu, cudzych okien ani prywatnej biblioteki.
+
+## Decyzja (proponowana)
+1. **Trzy ekrany** `Screen {Start, Library, Recording}` w `App`; pasek (≈ 76 pt przy 820 pt wysokości, ≥ 52 pt) z oryginalną ikoną i nazwą po lewej, trzema pozycjami pośrodku i menu Ustawienia po prawej (język, skróty, szczegóły Instant Replay, o programie). Aplikacja otwiera się na **Start**; przebiegi skryptowane (benchmarki, autotesty, `--ui-review`) otwierają Bibliotekę jak dotąd; `--screen start|library|recording` wybiera ekran jawnie.
+2. **Biblioteka** zachowuje wszystkie dotychczasowe funkcje (filtry, foldery, skan, odświeżanie, szukanie, podgląd, edytor); lewy i prawy panel tylko tam. Otwarcie klipu do edycji przełącza na Bibliotekę. **Nagrywanie** to ta sama treść co dotychczasowe okno wyboru (`Recorder::show_inline`), otwierana i zamykana wraz z ekranem; okno pływające nie jest rysowane na tym ekranie.
+3. **Start** nie ma własnej logiki: stan i polecenia przechodzą przez `ReplayPanel` (`snapshot`, `start_act`, `history_choices`) — te same polecenia co przyciski okna szczegółów i skróty. Główna akcja zależy od stanu (`primary_for`): zablokowany build → „Otwórz Bibliotekę” + „Szczegóły”; brak źródła → wybór okna; wyłączony ze źródłem → „Włącz bufor” (świadoma akcja, nic nie startuje samo); zbieranie → „Zapisz ostatnie {faktycznie dostępne}”; pełny bufor → „Zapisz ostatnie {wybrana długość}”; zapis / zatrzymywanie → nieaktywny przycisk; utrata źródła / miejsca / błąd → „Szczegóły”. Skrót pokazywany **tylko**, gdy `HotkeyPanel::active_binding_text` potwierdza rzeczywistą rejestrację. Tarcza pokazuje faktycznie dostępną historię (MM:SS, cyfry stałej szerokości, łuk = dostępna / wybrana); wybrana długość to osobna wartość (menu).
+4. **Ostatnie klipy:** jedno małe zapytanie pomocnicze (`aux`, generacja `RECENT_GEN`, `ClipQuery{sort Date, descending, scope All}`, 3 wiersze), odświeżane po wejściu na Start i po zmianie biblioteki; miniatury przez istniejący ograniczony bufor tekstur (kolejka życzeń ograniczona do 3); brak podglądu wideo w tle.
+5. **Koszt:** animacja wyłącznie przy zmianie ekranu (150 ms, zanik + 5 pt; brak przy czasie animacji stylu 0); fala liczona raz na rozmiar (`StartCache`); zegar tarczy odświeżany raz na sekundę tylko podczas przechwytywania; zminimalizowana aplikacja nie rysuje (jak dotąd).
+6. **Paleta** (`theme.rs`): tło `#101115`, powierzchnie `#1A1B21`, obrys `#3A3B43` (linie ekranu Start `#2C2D33`), tekst `#F7F7FA`, tekst wtórny `#BFC0C6`, akcent `#FFA332`, sukces `#77E9BE`. Testy kontrastu bez zmian progów (7:1 tekst główny, 4,5:1 pozostałe) — PASS. Asercja koloru akcentu zmieniona z `#FD941F` na `#FFA332` na polecenie właściciela; logo i `docs/BRANDING.md` §2 opisują kolor pliku logo (bez zmian).
+
+## Skutki i ograniczenia
+- Obrazy ekranu **Nagrywanie** nie są zachowywane jako dowód: lista okien pokazuje tytuły cudzych okien (usunięte po zauważeniu).
+- Aktywne stany Startu (bufor, zapis, utrata źródła) sprawdzono testami tekstu malowanego i drzewa dostępności; obrazów nie ma — blokada wydania zostaje, brak trybu jej pomijającego.
+- `Job::accounting` w `proc-job` (Task 052) to jedyny nowy `unsafe` pakietu: wpis w [UNSAFE_INVENTORY](../UNSAFE_INVENTORY.md).

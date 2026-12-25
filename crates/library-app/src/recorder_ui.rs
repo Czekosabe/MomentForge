@@ -25,12 +25,18 @@
 //! with the salt of this session. The hotkey acts on the source of the current mode; a refusal never switches the mode or the selection. The event log
 //! holds counts, states and handles, never monitor names, device paths or EDID data. Accessibility ids (`mf.rec.*`) do not depend on the shown text.
 
-use std::io::{BufRead, Write as _};
+#[cfg(not(test))]
+use std::io::BufRead;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::ChildStdin;
+#[cfg(not(test))]
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+#[cfg(not(test))]
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 use window_preview::sys::DwmBackend;
 use window_preview::{
@@ -38,11 +44,50 @@ use window_preview::{
     panel_from_points,
 };
 
-use capture_win::monitor_list::{
-    self, IdSalt, MonitorEntry, MonitorList, MonitorSys, RealMonitors,
-};
+use capture_win::monitor_list::{self, IdSalt, MonitorEntry, MonitorList, MonitorSys};
 use capture_win::source_monitor;
 use capture_win::window_list::{self, ListOptions, ListScope, WindowEntry};
+
+/// How the list of windows is obtained (a function of the options).
+type WindowProvider = Arc<dyn Fn(&ListOptions) -> Vec<WindowEntry> + Send + Sync>;
+
+/// The product reads the windows of the session from the system; a build of the tests or of the evidence has no such call at all (Task 056).
+#[cfg(not(test))]
+fn default_window_provider() -> WindowProvider {
+    Arc::new(window_list::list_windows)
+}
+#[cfg(test)]
+fn default_window_provider() -> WindowProvider {
+    crate::fictional::provider(Vec::new())
+}
+#[cfg(not(test))]
+fn describe_window(
+    scope: &ListScope,
+    exclude: &[u32],
+    pid: u32,
+    hwnd: u64,
+    created: u64,
+) -> Option<WindowEntry> {
+    window_list::describe(scope, exclude, pid, hwnd, created)
+}
+#[cfg(test)]
+fn describe_window(
+    scope: &ListScope,
+    exclude: &[u32],
+    pid: u32,
+    hwnd: u64,
+    created: u64,
+) -> Option<WindowEntry> {
+    crate::fictional::describe(scope, exclude, pid, hwnd, created)
+}
+#[cfg(not(test))]
+fn default_monitors() -> Arc<dyn MonitorSys> {
+    Arc::new(monitor_list::RealMonitors)
+}
+#[cfg(test)]
+fn default_monitors() -> Arc<dyn MonitorSys> {
+    Arc::new(crate::fictional::FictionalMonitors)
+}
 use eframe::egui;
 use localization::{Msg, t};
 use recording_core::source::{Availability, MonitorIdentity, WindowIdentity};
@@ -169,8 +214,8 @@ fn preview_state_name(s: PreviewState) -> &'static str {
 }
 
 /// The size of the preview panel in points (REQ-PRV-01; the hover preview of REQ-PRV-03 is not part of v1, ADR 0073).
-const PREVIEW_W: f32 = 320.0;
-const PREVIEW_H: f32 = 180.0;
+/// The largest width of the preview panel of the picker (points).
+const PREVIEW_MAX_W: f32 = 480.0;
 /// The longest recording the picker starts (the authorised limit of the recording worker).
 pub const MAX_SECONDS: u64 = 300;
 /// How long a lost window may stay away before the recording ends (short minimisation resumes, longer ends it; ADR 0066).
@@ -181,6 +226,15 @@ const MAX_WORKER_LINES: usize = 64;
 const MAX_LOG_EVENTS: usize = 20_000;
 /// The shortest time between two accepted hotkey commands (a burst of `WM_HOTKEY` is one command).
 pub const HOTKEY_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the bar of the application needs to know about a recording in progress (Task 056).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecActivity {
+    /// [`RecState::key`] of the state (`starting`, `encoder-init`, `recording`, `source-lost`, `stopping`).
+    pub state_key: &'static str,
+    /// A stop can still be requested (it cannot while the recording is already stopping).
+    pub can_stop: bool,
+}
 
 /// What the user asks the recorder to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +426,13 @@ fn line_is(l: &str, word: &str) -> bool {
 }
 
 enum WorkerMsg {
+    #[cfg_attr(
+        test,
+        allow(
+            dead_code,
+            reason = "no worker process is ever started in the in-memory and evidence builds"
+        )
+    )]
     Line(String),
     Exited(Option<i32>),
 }
@@ -391,6 +452,30 @@ struct Session {
     exited: bool,
     /// Lines of the worker dropped because the UI did not take them in time (the reader never blocks the worker; review A5).
     dropped: Arc<AtomicU64>,
+}
+
+/// See [`Recorder::run_stand_in_for_test`].
+#[cfg(test)]
+pub(crate) struct StandIn {
+    /// Kept open: a closed channel would read as "the worker ended".
+    _lines: std::sync::mpsc::SyncSender<WorkerMsg>,
+    out: std::process::ChildStdout,
+    child: std::process::Child,
+}
+
+#[cfg(test)]
+impl StandIn {
+    /// Everything the stand-in was told, read after its input was closed (only after a Stop: before that it would wait).
+    pub(crate) fn told(mut self) -> String {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut self.out, &mut text).expect("stand-in output");
+        self.child.wait().expect("stand-in exit");
+        text
+    }
+
+    pub(crate) fn input_is_closed(rec: &Recorder) -> bool {
+        rec.session.as_ref().is_some_and(|s| s.stdin.is_none())
+    }
 }
 
 /// The window picker.
@@ -431,6 +516,8 @@ pub struct Recorder {
     salt: IdSalt,
     /// Where the topology comes from (the real one; tests give a fixed one).
     monitor_sys: Arc<dyn MonitorSys>,
+    /// Where the list of windows comes from: the system in the product; in the tests and the evidence build only the fictional session (Task 056).
+    window_provider: WindowProvider,
     /// Task 044: the handle of the application's own main window (where the thumbnail is drawn) and the single preview controller.
     native_hwnd: Option<u64>,
     preview: Option<PreviewController<DwmBackend>>,
@@ -439,6 +526,49 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// The textures of the window previews this panel owns (provenance gate of the evidence images).
+    /// A running session with a stand-in process in place of the worker (057F): `findstr` repeats what it is told, so a test reads back the STOP that
+    /// really arrived through the pipe. The list of windows must have arrived (the first entry is the target).
+    #[cfg(test)]
+    pub(crate) fn run_stand_in_for_test(&mut self) -> StandIn {
+        let job = proc_job::Job::new_kill_on_close().expect("job object");
+        let mut cmd = std::process::Command::new("findstr.exe");
+        cmd.arg("^")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = proc_job::spawn_in_job(&job, &mut cmd).expect("stand-in process");
+        let (tx, rx) = sync_channel(8);
+        let out = child.stdout.take().expect("stand-in output");
+        self.session = Some(Session {
+            stdin: child.stdin.take(),
+            rx,
+            _job: job,
+            target: RecTarget::Window(self.entries.first().expect("a listed window").clone()),
+            out_dir: self.cfg.out_root.join("stand-in"),
+            started: Instant::now(),
+            recording_at: Some(Instant::now()),
+            end_reason: None,
+            exited: false,
+            dropped: Arc::new(AtomicU64::new(0)),
+        });
+        self.state = RecState::Recording;
+        StandIn {
+            _lines: tx,
+            out,
+            child,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texture_ids_for_test(&self) -> Vec<egui::TextureId> {
+        self.textures
+            .iter()
+            .flatten()
+            .map(egui::TextureHandle::id)
+            .collect()
+    }
+
     pub fn new(cfg: RecorderConfig) -> Self {
         let log = cfg.event_log.as_ref().and_then(|p| {
             std::fs::OpenOptions::new()
@@ -476,8 +606,15 @@ impl Recorder {
             preview: None,
             preview_logged: None,
             salt: IdSalt::fresh(),
-            monitor_sys: Arc::new(RealMonitors),
+            monitor_sys: default_monitors(),
+            window_provider: default_window_provider(),
         }
+    }
+
+    /// The negative test of the evidence gate replaces the provider by one that lists a foreign identifier.
+    #[cfg(test)]
+    pub fn set_window_provider_for_test(&mut self, p: WindowProvider) {
+        self.window_provider = p;
     }
 
     /// Switches the source mode (never while a recording runs; it starts nothing and keeps the choice of each mode).
@@ -703,8 +840,9 @@ impl Recorder {
         };
         let (tx, rx) = sync_channel(1);
         let repaint = ctx.clone();
+        let provider = Arc::clone(&self.window_provider);
         std::thread::spawn(move || {
-            let _ = tx.send(window_list::list_windows(&opt));
+            let _ = tx.send(provider(&opt));
             repaint.request_repaint();
         });
         self.listing = Some(rx);
@@ -816,10 +954,16 @@ impl Recorder {
 
     /// The preview panel of the picker (REQ-PRV-01..04): a fixed 320 x 180 area; DWM draws the thumbnail inside it, egui draws the frame and the reason when
     /// there is nothing to show. Nothing is read back from the picture and nothing is written anywhere.
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+    fn preview_panel(&mut self, ui: &mut egui::Ui, avail_w: f32, max_h: f32) {
         ui.label(t("rec.preview.title"));
+        // 057: proportional (16:9) in the space the screen gives it, never larger than `PREVIEW_MAX_W`; DWM draws one thumbnail of this size (the cost of the
+        // larger panel is not measured yet: L-366)
+        let w = avail_w
+            .min(PREVIEW_MAX_W)
+            .min(max_h * 16.0 / 9.0)
+            .max(160.0_f32.min(avail_w));
         let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(PREVIEW_W, PREVIEW_H), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(w, w * 9.0 / 16.0), egui::Sense::hover());
         let (state, paused) = self.update_preview(ui, rect);
         let name = if paused {
             "paused"
@@ -852,11 +996,16 @@ impl Recorder {
             }
         };
         if let Some(k) = key {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+            // the reason wraps inside the panel (the panel may be narrow in a small window)
+            let galley = ui.painter().layout(
                 t(k),
                 egui::FontId::proportional(13.0),
+                egui::Color32::from_gray(190),
+                (rect.width() - 16.0).max(40.0),
+            );
+            ui.painter().galley(
+                rect.center() - galley.size() / 2.0,
+                galley,
                 egui::Color32::from_gray(190),
             );
         }
@@ -1046,7 +1195,7 @@ impl Recorder {
         let Ok(scope) = self.cfg.scope.clone() else {
             return;
         };
-        let now = window_list::describe(
+        let now = describe_window(
             &scope,
             &[std::process::id()],
             sel.binding.pid,
@@ -1108,7 +1257,26 @@ impl Recorder {
         self.launch(ctx, args, &worker, out_dir, RecTarget::Window(fresh), &ev);
     }
 
+    /// Task 056: the tests and the evidence build start no process at all (no worker, no capture): the state says so.
+    #[cfg(test)]
+    fn launch(
+        &mut self,
+        ctx: &egui::Context,
+        args: Vec<String>,
+        worker: &Path,
+        out_dir: PathBuf,
+        target: RecTarget,
+        ev: &str,
+    ) {
+        let _ = (ctx, &args, worker, &out_dir, &target, ev);
+        self.set_state(RecState::Refused {
+            why: Msg::new("rec.refused.fictional"),
+            detail: "no worker is started in this build".into(),
+        });
+    }
+
     /// Starts the recording worker for one prepared start (window or monitor) in a Job object and follows its lines.
+    #[cfg(not(test))]
     fn launch(
         &mut self,
         ctx: &egui::Context,
@@ -1372,9 +1540,52 @@ impl Recorder {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .constrain(true)
+            .constrain_to(crate::start_ui::below_nav(ctx))
             .default_width(width)
             .show(ctx, |ui| action = self.body(ui));
+        self.apply_action(action, ctx);
+        if !open {
+            self.toggle();
+        }
+    }
+
+    /// Task 055: the same window content on the Recording screen (no floating window): the caller sets open with the screen.
+    pub fn show_inline(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.pump();
+        if self.session.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if !self.open {
+            return;
+        }
+        self.take_list(&ctx);
+        self.take_monitors();
+        if self.refresh_pending {
+            self.refresh(&ctx);
+        }
+        let action = self.body(ui);
+        self.apply_action(action, &ctx);
+    }
+
+    /// Task 056: a recording that is starting, running, waiting for a lost source or ending: the bar shows it on EVERY screen (the way to stop it
+    /// must not depend on the screen shown). `None` when nothing is recorded.
+    pub fn activity(&self) -> Option<RecActivity> {
+        self.session.as_ref()?;
+        Some(RecActivity {
+            state_key: self.state.key(),
+            can_stop: !matches!(self.state, RecState::Stopping),
+        })
+    }
+
+    /// Task 055: the screen opens and closes the picker with the Recording screen (a refresh of the window list happens when it opens).
+    pub fn set_open(&mut self, on: bool) {
+        if self.open != on {
+            self.toggle();
+        }
+    }
+
+    fn apply_action(&mut self, action: Option<Action>, ctx: &egui::Context) {
         match action {
             Some(Action::Refresh) => {
                 self.event("refresh", "");
@@ -1404,9 +1615,6 @@ impl Recorder {
                 self.command(RecCommand::Stop, CommandOrigin::Button, ctx);
             }
             None => {}
-        }
-        if !open {
-            self.toggle();
         }
     }
 
@@ -1438,6 +1646,8 @@ impl Recorder {
 
     fn body(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
+        // 056C (L-358): the screen in the style of Start — a title with the state, the choice of the source and its preview as one card, the main
+        // action as another, the extra information last. Every control, shortcut and safeguard is the same as before; only the order and grouping changed.
         if let Err(e) = &self.cfg.scope {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
@@ -1446,28 +1656,6 @@ impl Recorder {
                     .render(),
             );
         }
-        if matches!(self.cfg.scope, Ok(ListScope::OwnProcesses(_))) {
-            ui.small(t("rec.test-mode"));
-        }
-        // the source mode (Task 036): switching starts nothing and is not possible while a recording runs
-        ui.horizontal(|ui| {
-            ui.label(t("rec.source"));
-            let idle = self.session.is_none();
-            for (m, key, id) in [
-                (SourceMode::Window, "rec.mode.window", "mf.rec.mode.window"),
-                (
-                    SourceMode::Monitor,
-                    "rec.mode.monitor",
-                    "mf.rec.mode.monitor",
-                ),
-            ] {
-                let r = ui.add_enabled(idle, egui::Button::selectable(self.mode == m, t(key)));
-                a11y_id(ui, &r, id);
-                if r.clicked() {
-                    action = Some(Action::Mode(m));
-                }
-            }
-        });
         // what is being recorded: unmistakable while a session runs
         let status = self.status_text().render();
         let color = match self.state {
@@ -1475,8 +1663,20 @@ impl Recorder {
             RecState::SourceLost { .. } | RecState::Refused { .. } => {
                 egui::Color32::from_rgb(240, 170, 60)
             }
-            _ => ui.visuals().text_color(),
+            _ => crate::theme::TEXT_DIM,
         };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t("rec.heading"))
+                    .size(30.0)
+                    .strong()
+                    .color(crate::theme::TEXT),
+            );
+            ui.add_space(12.0);
+            // what the recording contains, stated plainly: the picture of the chosen window, no audio
+            ui.colored_label(crate::theme::TEXT_DIM, t("rec.video-only"));
+        });
         let r = ui.label(egui::RichText::new(status).color(color).strong());
         a11y_id(ui, &r, "mf.rec.status");
         if let Some(s) = &self.session {
@@ -1494,8 +1694,95 @@ impl Recorder {
         if let Some(n) = &self.notice {
             ui.colored_label(egui::Color32::from_rgb(240, 170, 60), n.render());
         }
-        ui.separator();
-        ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        let avail_w = ui.available_width();
+        let small = avail_w < 700.0;
+        if self.mode == SourceMode::Monitor {
+            // --- card 1: the source (its kind, the refresh and the list of monitors)
+            rec_card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.source_header(ui, &mut action);
+                ui.add_space(8.0);
+                self.release_preview();
+                self.monitor_rows(ui, &mut action);
+            });
+            ui.add_space(10.0);
+            self.action_block(ui, &mut action);
+        } else {
+            // 057: the list of windows on the left (about 390 points; 270 in a small window), the preview and the main action in the rest of the width.
+            // In a narrow area the list keeps its place and the preview shrinks.
+            let list_w = if small { 270.0 } else { 390.0 };
+            let gap = 16.0;
+            let right_w = (avail_w - list_w - gap).max(120.0);
+            // the page scrolls, so the height left on the screen is measured from the window, not from the (unbounded) scroll content
+            let area_h = (ui.ctx().content_rect().bottom() - ui.cursor().min.y - 12.0).max(200.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(list_w, area_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(list_w);
+                        ui.set_max_width(list_w);
+                        rec_card().show(ui, |ui| {
+                            ui.set_width(list_w - 34.0);
+                            self.source_header(ui, &mut action);
+                            ui.add_space(6.0);
+                            self.window_rows(ui, &mut action, (area_h - 112.0).max(110.0));
+                        });
+                    },
+                );
+                ui.add_space(gap);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, area_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(right_w);
+                        ui.set_max_width(right_w);
+                        self.preview_panel(ui, right_w, (area_h - 150.0).max(70.0));
+                        ui.add_space(8.0);
+                        self.action_block(ui, &mut action);
+                    },
+                );
+            });
+        }
+        // --- the extra information, last
+        if matches!(self.cfg.scope, Ok(ListScope::OwnProcesses(_))) {
+            ui.add_space(6.0);
+            ui.small(t("rec.test-mode"));
+        }
+        if !self.worker_lines.is_empty() {
+            // an explicit id: the open/closed state does not depend on the (translated) heading
+            egui::CollapsingHeader::new(t("rec.worker-lines"))
+                .id_salt("mf.rec.worker-lines")
+                .show(ui, |ui| {
+                    for l in &self.worker_lines {
+                        ui.small(l);
+                    }
+                });
+        }
+        action
+    }
+
+    /// The source mode switch (Window / Monitor) and the refresh of the list.
+    fn source_header(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        // the source mode (Task 036): switching starts nothing and is not possible while a recording runs
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("rec.source"));
+            let idle = self.session.is_none();
+            for (m, key, id) in [
+                (SourceMode::Window, "rec.mode.window", "mf.rec.mode.window"),
+                (
+                    SourceMode::Monitor,
+                    "rec.mode.monitor",
+                    "mf.rec.mode.monitor",
+                ),
+            ] {
+                let r = ui.add_enabled(idle, egui::Button::selectable(self.mode == m, t(key)));
+                a11y_id(ui, &r, id);
+                if r.clicked() {
+                    *action = Some(Action::Mode(m));
+                }
+            }
             let (refresh_text, refresh_hint) = match self.mode {
                 SourceMode::Window => ("rec.refresh.windows", "rec.refresh.windows-hint"),
                 SourceMode::Monitor => ("rec.refresh.monitors", "rec.refresh.monitors-hint"),
@@ -1503,69 +1790,89 @@ impl Recorder {
             let r = ui.button(t(refresh_text)).on_hover_text(t(refresh_hint));
             a11y_id(ui, &r, "mf.rec.refresh");
             if r.clicked() {
-                action = Some(Action::Refresh);
-            }
-            let blocker = self.start_blocker();
-            let start = ui.add_enabled(blocker.is_none(), egui::Button::new(t("rec.start")));
-            let start = match &blocker {
-                Some(b) => start.on_disabled_hover_text(b.render()),
-                None => start.on_hover_text(t(match self.mode {
-                    SourceMode::Window => "rec.start.hint-window",
-                    SourceMode::Monitor => "rec.start.hint-monitor",
-                })),
-            };
-            a11y_id(ui, &start, "mf.rec.start");
-            if start.clicked() {
-                action = Some(Action::Start);
-            }
-            let can_stop = self.session.as_ref().is_some_and(|s| s.stdin.is_some());
-            let stop = ui.add_enabled(can_stop, egui::Button::new(t("rec.stop")));
-            a11y_id(ui, &stop, "mf.rec.stop");
-            if stop.clicked() {
-                action = Some(Action::Stop);
+                *action = Some(Action::Refresh);
             }
         });
-        if let Some(b) = self.start_blocker()
-            && self.session.is_none()
-        {
-            ui.small(b.render());
-        }
-        if self.mode == SourceMode::Monitor {
-            let sel_text = match self.selected_monitor() {
-                Some(e) => Msg::new("rec.selected.monitor")
-                    .sub("name", ui_text::monitor_name(e))
-                    .sub("mode", ui_text::monitor_mode(e))
-                    .sub("detail", ui_text::monitor_distinguisher(e)),
-                None => Msg::new("rec.selected.monitor-none"),
+    }
+
+    /// What will be recorded and the main action (Start, Stop). The first state is "choose a window": nothing is selected for the user.
+    fn action_block(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        rec_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let sel_text = if self.mode == SourceMode::Monitor {
+                match self.selected_monitor() {
+                    Some(e) => Msg::new("rec.selected.monitor")
+                        .sub("name", ui_text::monitor_name(e))
+                        .sub("mode", ui_text::monitor_mode(e))
+                        .sub("detail", ui_text::monitor_distinguisher(e)),
+                    None => Msg::new("rec.selected.monitor-none"),
+                }
+            } else {
+                match self.selected_entry() {
+                    Some(e) => Msg::new("rec.selected.window")
+                        .text("title", e.title.clone())
+                        .text("app", e.app.clone())
+                        .sub("detail", ui_text::window_distinguisher(e)),
+                    None => Msg::new("rec.selected.window-none"),
+                }
             };
             let r = ui.label(sel_text.render());
             a11y_id(ui, &r, "mf.rec.selected");
-            ui.small(t("rec.audio.monitor"));
-            ui.separator();
-            self.release_preview();
-            self.monitor_rows(ui, &mut action);
-            return action;
-        }
-        let sel_text = match self.selected_entry() {
-            Some(e) => Msg::new("rec.selected.window")
-                .text("title", e.title.clone())
-                .text("app", e.app.clone())
-                .sub("detail", ui_text::window_distinguisher(e)),
-            None => Msg::new("rec.selected.window-none"),
-        };
-        let r = ui.label(sel_text.render());
-        a11y_id(ui, &r, "mf.rec.selected");
-        ui.small(t("rec.audio.window"));
-        self.preview_panel(ui);
-        ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                let blocker = self.start_blocker();
+                let start = ui.add_enabled(
+                    blocker.is_none(),
+                    crate::theme::primary_button(t("rec.start")),
+                );
+                let start = match &blocker {
+                    Some(b) => start.on_disabled_hover_text(b.render()),
+                    None => start.on_hover_text(t(match self.mode {
+                        SourceMode::Window => "rec.start.hint-window",
+                        SourceMode::Monitor => "rec.start.hint-monitor",
+                    })),
+                };
+                a11y_id(ui, &start, "mf.rec.start");
+                if start.clicked() {
+                    *action = Some(Action::Start);
+                }
+                let can_stop = self.session.as_ref().is_some_and(|s| s.stdin.is_some());
+                let stop = ui.add_enabled(can_stop, egui::Button::new(t("rec.stop")));
+                a11y_id(ui, &stop, "mf.rec.stop");
+                if stop.clicked() {
+                    *action = Some(Action::Stop);
+                }
+            });
+            if let Some(b) = self.start_blocker()
+                && self.session.is_none()
+            {
+                ui.small(b.render());
+            }
+            ui.small(t(if self.mode == SourceMode::Monitor {
+                "rec.audio.monitor"
+            } else {
+                "rec.audio.window"
+            }));
+        });
+    }
+
+    fn window_rows(&self, ui: &mut egui::Ui, action: &mut Option<Action>, max_h: f32) {
         if self.listing.is_some() {
             ui.label(t("rec.windows.searching"));
         } else {
             let n = i64::try_from(self.entries.len()).unwrap_or(i64::MAX);
             ui.label(Msg::new("rec.windows.count").num("n", n).render());
         }
+        if self.selected.is_none() {
+            // the first state: nothing is chosen for the user
+            ui.label(
+                egui::RichText::new(t("rec.choose"))
+                    .strong()
+                    .color(crate::theme::ACCENT),
+            );
+        }
         egui::ScrollArea::vertical()
-            .max_height(320.0)
+            .max_height(max_h)
+            .min_scrolled_height(max_h.min(110.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (i, e) in self.entries.iter().enumerate() {
@@ -1582,51 +1889,101 @@ impl Recorder {
                             Msg::new("rec.window.gone").sub("why", ui_text::reason(w))
                         }
                     };
-                    ui.horizontal(|ui| {
-                        match self.textures.get(i).and_then(Option::as_ref) {
-                            Some(t) => {
-                                ui.add(
-                                    egui::Image::new(t).fit_to_exact_size(egui::vec2(16.0, 16.0)),
-                                );
-                            }
-                            None => {
-                                ui.add_space(20.0);
-                            }
-                        }
-                        // one line: the title, the application and what tells this window apart from others with the same title
-                        let text = Msg::new("rec.window.row")
-                            .text("title", e.title.clone())
-                            .text("app", e.app.clone())
-                            .sub("detail", ui_text::window_distinguisher(e))
-                            .sub("avail", avail);
-                        let r = ui.selectable_label(selected, text.render());
-                        a11y_id(ui, &r, &format!("mf.rec.window-item.{i}"));
-                        if r.clicked() {
-                            action = Some(Action::Select(i));
-                        }
+                    let ok = matches!(e.availability, Availability::Available);
+                    // two lines, cut to the width of the column (the full text is in the tooltip): the title; below it the application, what tells this
+                    // window apart from other windows of the same application, and the state. Technical ids stay out of the row.
+                    // a window that cannot be recorded says why first: the end of a long row is cut
+                    let sub = Msg::new(if ok {
+                        "rec.window.sub"
+                    } else {
+                        "rec.window.sub-refused"
+                    })
+                    .text("app", e.app.clone())
+                    .sub("detail", ui_text::window_distinguisher(e))
+                    .sub("avail", avail)
+                    .render();
+                    let row_w = ui.available_width();
+                    let (rect, r) =
+                        ui.allocate_exact_size(egui::vec2(row_w, 44.0), egui::Sense::click());
+                    let hovered = r.hovered();
+                    if selected || hovered {
+                        ui.painter().rect_filled(
+                            rect,
+                            6.0,
+                            if selected {
+                                crate::theme::BG_WIDGET
+                            } else {
+                                crate::theme::BG_APP
+                            },
+                        );
+                    }
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            6.0,
+                            egui::Stroke::new(1.0, crate::theme::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let text_x = rect.min.x + 30.0;
+                    let text_w = (rect.max.x - text_x - 8.0).max(40.0);
+                    if let Some(tex) = self.textures.get(i).and_then(Option::as_ref) {
+                        let icon = egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x + 8.0, rect.center().y - 8.0),
+                            egui::vec2(16.0, 16.0),
+                        );
+                        egui::Image::new(tex).paint_at(ui, icon);
+                    }
+                    let title_g = ui.painter().layout_job(egui::text::LayoutJob {
+                        wrap: egui::text::TextWrapping::truncate_at_width(text_w),
+                        ..egui::text::LayoutJob::simple_singleline(
+                            e.title.clone(),
+                            egui::FontId::proportional(14.0),
+                            if selected {
+                                crate::theme::ACCENT
+                            } else {
+                                crate::theme::TEXT
+                            },
+                        )
                     });
+                    let sub_g = ui.painter().layout_job(egui::text::LayoutJob {
+                        wrap: egui::text::TextWrapping::truncate_at_width(text_w),
+                        ..egui::text::LayoutJob::simple_singleline(
+                            sub.clone(),
+                            egui::FontId::proportional(12.0),
+                            if ok {
+                                crate::theme::TEXT_DIM
+                            } else {
+                                crate::theme::WARNING
+                            },
+                        )
+                    });
+                    ui.painter().galley(
+                        egui::pos2(text_x, rect.min.y + 4.0),
+                        title_g,
+                        crate::theme::TEXT,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(text_x, rect.min.y + 23.0),
+                        sub_g,
+                        crate::theme::TEXT_DIM,
+                    );
+                    let full = format!("{}\n{sub}", e.title);
+                    let r = r.on_hover_text(full.clone());
+                    r.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &full)
+                    });
+                    a11y_id(ui, &r, &format!("mf.rec.window-item.{i}"));
+                    if r.clicked() {
+                        *action = Some(Action::Select(i));
+                    }
                 }
                 if self.entries.is_empty() {
                     ui.small(t("rec.windows.empty"));
                 }
             });
-        if !self.worker_lines.is_empty() {
-            // an explicit id: the open/closed state does not depend on the (translated) heading
-            egui::CollapsingHeader::new(t("rec.worker-lines"))
-                .id_salt("mf.rec.worker-lines")
-                .show(ui, |ui| {
-                    for l in &self.worker_lines {
-                        ui.small(l);
-                    }
-                });
-        }
-        action
     }
-}
 
-impl Recorder {
-    /// The monitor list (Task 036): name, primary flag, mode (resolution, refresh rate, orientation), position, what tells it apart and availability.
-    /// Text only: no preview of what a monitor shows.
     fn monitor_rows(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         if self.monitor_listing.is_some() {
             ui.label(t("mon.reading"));
@@ -1645,6 +2002,7 @@ impl Recorder {
         egui::ScrollArea::vertical()
             .id_salt("mf.rec.monitors")
             .max_height(320.0)
+            .min_scrolled_height(320.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (i, e) in self.monitors.iter().enumerate() {
@@ -1716,6 +2074,15 @@ enum Action {
     SelectMonitor(usize),
     Start,
     Stop,
+}
+
+/// The card frame of the Recording screen.
+fn rec_card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(crate::theme::BG_CARD)
+        .stroke(egui::Stroke::new(1.0, crate::theme::BORDER))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::same(16))
 }
 
 fn json_str(s: &str) -> String {

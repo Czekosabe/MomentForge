@@ -40,6 +40,21 @@ impl StartupPhase {
     }
 }
 
+/// The steps between the encoder's readiness and the announcement of `Recording`, told to the source just BEFORE each one is taken
+/// ([`crate::feed::FrameFeed::start_step`]). A seam for tests only: a test source uses it to hold the recorder at an exact point (a slow disk, a starved
+/// thread) and to read the clock there. No product source reacts to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartStep {
+    /// The manifest that says "recording" is written next to the real one and flushed to the disk (nothing says "recording" yet).
+    PrepareManifest,
+    /// That manifest is renamed over the real one.
+    CommitManifest,
+    /// The rename is done; the last look for a stop or the end of the source comes next.
+    ManifestCommitted,
+    /// The common time axis was published (the origin of the audio tracks is set); `Recording` is announced next.
+    AxisPublished,
+}
+
 /// The stamped steps (the discriminant is the index into the clock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]

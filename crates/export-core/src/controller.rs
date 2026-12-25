@@ -10,6 +10,7 @@
 //! request is `used × (limit − non_video) × (1 − margin) / video_actual`. The margin grows with the attempt number (2 % after the first encode, 5 %
 //! after the second) because the proportionality is itself only approximate; each retry therefore costs a little more quality and a better chance.
 //! A retry request is always STRICTLY lower than the previous one, so the loop cannot oscillate.
+use crate::lang::MsgLang;
 
 /// Margin kept below the limit after the n-th failed attempt (thousandths).
 const MARGIN_PERMILLE: [u32; 2] = [20, 50];
@@ -76,6 +77,15 @@ impl GiveUp {
     /// Text for the person, with what to change (nothing is changed for them).
     #[must_use]
     pub fn explain(&self) -> String {
+        self.explain_in(MsgLang::Pl)
+    }
+
+    /// [`GiveUp::explain`] in the language the caller names.
+    #[must_use]
+    pub fn explain_in(&self, lang: MsgLang) -> String {
+        if lang == MsgLang::En {
+            return self.english();
+        }
         match self {
             GiveUp::AttemptsExhausted { last_bytes, limit_bytes, needed_video_kbps } => format!(
                 "Po wszystkich dozwolonych próbach plik ma {last_bytes} B, a limit to {limit_bytes} B (o {} B za dużo). Nie opublikowano żadnego pliku. Żeby się zmieścić, potrzebny byłby bitrate obrazu ok. {needed_video_kbps} kbit/s; zmień ustawienia (nic nie zostało zmienione za Ciebie): zwiększ limit do co najmniej ok. {last_bytes} B, obniż rozdzielczość lub FPS, wybierz inny kodek (np. HEVC, jeśli jest dostępny), zmniejsz bitrate audio, wyłącz część ścieżek audio albo skróć film.",
@@ -89,6 +99,26 @@ impl GiveUp {
                 last_bytes.saturating_sub(*limit_bytes)
             ),
             GiveUp::NoProgress => "Nie da się dobrać bitrate: wynik nie zależy od ustawienia (brak obrazu w pliku?). Nie opublikowano żadnego pliku.".into(),
+        }
+    }
+}
+
+impl GiveUp {
+    fn english(&self) -> String {
+        const CHANGE: &str = "choose another codec (for example HEVC, if it is available), lower the audio bit rate, leave some audio tracks out or shorten the film.";
+        match self {
+            GiveUp::AttemptsExhausted { last_bytes, limit_bytes, needed_video_kbps } => format!(
+                "After all allowed attempts the file has {last_bytes} B and the limit is {limit_bytes} B ({} B too much). No file was published. To fit, the picture would need a bit rate of about {needed_video_kbps} kbit/s; change the settings (nothing was changed for you): raise the limit to at least about {last_bytes} B, lower the resolution or the FPS, {CHANGE}",
+                last_bytes.saturating_sub(*limit_bytes)
+            ),
+            GiveUp::BelowMinimumQuality { needed_video_kbps, min_video_kbps } => format!(
+                "To fit the limit the picture would need about {needed_video_kbps} kbit/s and the lowest sensible bit rate is {min_video_kbps} kbit/s. No file was published. Change the settings (nothing was changed for you): raise the limit, lower the resolution or the FPS, {CHANGE}"
+            ),
+            GiveUp::EncoderFloor { last_bytes, limit_bytes, last_requested_kbps } => format!(
+                "The encoder does not go below about {last_bytes} B (limit {limit_bytes} B, {} B too much) although it was asked for {last_requested_kbps} kbit/s of picture: more attempts would give the same result. No file was published. Change the settings (nothing was changed for you): raise the limit to at least about {last_bytes} B, lower the resolution or the FPS, {CHANGE}",
+                last_bytes.saturating_sub(*limit_bytes)
+            ),
+            GiveUp::NoProgress => "No bit rate can be chosen: the result does not depend on the setting (no picture in the file?). No file was published.".into(),
         }
     }
 }
@@ -189,6 +219,16 @@ impl SizeController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hard limit is inclusive: N bytes are accepted, N + 1 are not (057B).
+    #[test]
+    fn the_limit_accepts_exactly_the_limit_and_refuses_one_byte_more() {
+        let limit = 1_000_000;
+        let mut at = SizeController::new(limit, 3, 100);
+        assert_eq!(at.record(1_000, limit, None, 1_000), Decision::Accept);
+        let mut over = SizeController::new(limit, 3, 100);
+        assert_ne!(over.record(1_000, limit + 1, None, 1_000), Decision::Accept);
+    }
 
     /// A model encoder: size = requested video bytes × `gain` (its systematic error) × `(1 + noise)` + non-video part; never below `floor` bytes of video.
     struct Model {

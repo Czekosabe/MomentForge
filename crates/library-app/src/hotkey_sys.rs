@@ -168,6 +168,10 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 impl HotkeyService {
     /// Starts the thread and waits (at most 2 s) until its message queue exists.
     pub fn start(waker: Waker) -> Result<HotkeyService, ServiceError> {
+        Self::start_inner(waker, false)
+    }
+
+    fn start_inner(waker: Waker, fictional: bool) -> Result<HotkeyService, ServiceError> {
         let (ready_tx, ready_rx) = sync_channel::<u32>(1);
         let (cmd_tx, cmd_rx) = sync_channel::<Cmd>(CMD_CAPACITY);
         let (trig_tx, trig_rx) = sync_channel::<Trigger>(EVENT_CAPACITY);
@@ -177,7 +181,23 @@ impl HotkeyService {
         let (st, ct) = (Arc::clone(&status), Arc::clone(&counters));
         let join = std::thread::Builder::new()
             .name("mf-hotkeys".into())
-            .spawn(move || run(ready_tx, cmd_rx, trig_tx, done_tx, st, ct, waker))
+            .spawn(move || {
+                #[cfg(test)]
+                if fictional {
+                    return run(
+                        ready_tx,
+                        cmd_rx,
+                        trig_tx,
+                        done_tx,
+                        st,
+                        ct,
+                        waker,
+                        crate::fictional::FictionalHotkeys,
+                    );
+                }
+                let _ = fictional;
+                run(ready_tx, cmd_rx, trig_tx, done_tx, st, ct, waker, Win32Sys);
+            })
             .map_err(|e| ServiceError::Spawn(e.kind().to_string()))?;
         let tid = ready_rx
             .recv_timeout(Duration::from_secs(2))
@@ -192,6 +212,12 @@ impl HotkeyService {
             join: Some(join),
             stopped: false,
         })
+    }
+
+    /// Task 056: the same service on a stand-in registrar (nothing is registered in the system) - for the tests of the view tree and the evidence build.
+    #[cfg(test)]
+    pub fn start_fictional(waker: Waker) -> Result<HotkeyService, ServiceError> {
+        Self::start_inner(waker, true)
     }
 
     /// The id of the registrar thread (event log; a test posts `WM_HOTKEY` to it).
@@ -301,7 +327,7 @@ impl HotkeyService {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(
+fn run<S: HotkeySys>(
     ready: SyncSender<u32>,
     cmds: Receiver<Cmd>,
     triggers: SyncSender<Trigger>,
@@ -309,6 +335,7 @@ fn run(
     status: Arc<Mutex<Status>>,
     counters: Arc<Counters>,
     waker: Waker,
+    sys: S,
 ) {
     let mut msg = MSG::default();
     // SAFETY: `msg` is a valid, writable MSG; PM_NOREMOVE leaves the queue as it is. The call makes the system create this thread's message
@@ -319,7 +346,7 @@ fn run(
     if ready.send(tid).is_err() {
         return;
     }
-    let mut reg = Registrar::new(Win32Sys);
+    let mut reg = Registrar::new(sys);
     let set_status = |f: &mut dyn FnMut(&mut Status)| {
         let mut g = status
             .lock()
@@ -516,6 +543,119 @@ mod tests {
         assert_eq!(
             svc.stop(Duration::from_secs(2)),
             StopResult::Stopped(vec![])
+        );
+    }
+}
+
+#[cfg(test)]
+mod replay_real_tests {
+    //! Task 053: the Instant Replay actions on the real `RegisterHotKey`, with OWN free test combinations only (Ctrl+Alt+Shift+F22/F23: keys that keyboards
+    //! practically never send, held for milliseconds, released at the end and confirmed free). Three things are kept apart:
+    //! 1. REGISTRATION: the system accepted both combinations, refuses a second owner (a real conflict) and has them free again after the release;
+    //! 2. HANDLING: a WM_HOTKEY posted to the registrar thread of this very process (not a key press) reaches the right action exactly once;
+    //! 3. a PHYSICAL key press is NOT RUN here (no input injection, no hook, no foreign focus).
+    use super::*;
+    use crate::hotkeys::{RegOutcome, hotkey_lparam};
+    use std::time::Instant;
+
+    fn b(s: &str) -> Binding {
+        Binding::parse(s).expect("binding")
+    }
+
+    fn wait_generation(s: &HotkeyService, generation: u64) -> Status {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = s.status();
+            if st.generation == generation || Instant::now() > end {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn triggers(s: &HotkeyService) -> Vec<Trigger> {
+        let end = Instant::now() + Duration::from_millis(500);
+        let mut v = Vec::new();
+        while Instant::now() < end {
+            v.extend(s.take_triggers().expect("alive"));
+            if !v.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+                v.extend(s.take_triggers().expect("alive"));
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v
+    }
+
+    #[test]
+    fn the_replay_actions_register_on_own_test_combinations_are_handled_once_and_released() {
+        let svc = HotkeyService::start(Arc::new(|| {})).expect("start");
+        let (save, toggle) = (b("Ctrl+Alt+Shift+F22"), b("Ctrl+Alt+Shift+F23"));
+        svc.apply(
+            1,
+            vec![
+                (HotkeyAction::SaveReplay, save),
+                (HotkeyAction::ToggleReplay, toggle),
+            ],
+        )
+        .expect("apply");
+        let st = wait_generation(&svc, 1);
+        let ids: Vec<u16> = st
+            .report
+            .results
+            .iter()
+            .map(|(_, _, r)| match r {
+                RegOutcome::Registered { id } => *id,
+                other => panic!("not registered: {other:?} in {:?}", st.report),
+            })
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "REGISTRATION: both combinations were accepted by the system"
+        );
+        // HANDLING (own process, posted message): each id reaches ITS action, once
+        for (id, action, binding) in [
+            (ids[0], HotkeyAction::SaveReplay, save),
+            (ids[1], HotkeyAction::ToggleReplay, toggle),
+        ] {
+            svc.post_hotkey(usize::from(id), hotkey_lparam(binding))
+                .expect("post");
+            assert_eq!(
+                triggers(&svc),
+                vec![Trigger { action, binding }],
+                "HANDLING of {action:?}"
+            );
+        }
+        // a conflict: another owner of the same keys is refused by the system, and the refusal is what the panel would say
+        let mut other = Win32Sys;
+        assert_eq!(
+            other.register(0xB001, save.mods, save.vk),
+            Err(crate::hotkeys::ERROR_HOTKEY_ALREADY_REGISTERED)
+        );
+        assert_eq!(
+            other.register(0xB002, toggle.mods, toggle.vk),
+            Err(crate::hotkeys::ERROR_HOTKEY_ALREADY_REGISTERED)
+        );
+        // release, and confirmation that they are really free (the test takes them and gives them back)
+        svc.apply(2, vec![]).expect("apply");
+        wait_generation(&svc, 2);
+        for (id, binding) in [(0xB001u16, save), (0xB002, toggle)] {
+            assert_eq!(
+                other.register(id, binding.mods, binding.vk),
+                Ok(()),
+                "RELEASE: {binding:?} is free again"
+            );
+            assert_eq!(other.unregister(id), Ok(()));
+        }
+        // a message of a released id triggers nothing
+        svc.post_hotkey(usize::from(ids[0]), hotkey_lparam(save))
+            .expect("post");
+        assert!(triggers(&svc).is_empty(), "a stale event after the release");
+        let stop = svc.stop(Duration::from_secs(3));
+        println!(
+            "REPLAY-HOTKEYS registered {ids:?}, handled by posted message, conflict refused, released and confirmed free; physical key press NOT RUN; stop: {stop:?}"
         );
     }
 }

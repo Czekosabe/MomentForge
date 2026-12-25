@@ -117,6 +117,11 @@ pub trait FrameFeed: Send {
     /// The recorder tells the source how far the start-up has got (Task 041, ADR 0071); `since_start_us` is the time since the start of the recording
     /// call. The default does nothing: only the supervisor-facing worker turns the phases into protocol lines. Called from the producer thread, never blocks.
     fn phase(&mut self, _phase: crate::startup::StartupPhase, _since_start_us: u64) {}
+    /// Test seam (L-384): the recorder is about to take this step of the start-up; the answer is how much longer the disk work of the step takes (a slow
+    /// disk). The default answers zero and no product source overrides it. Called from the producer thread, never after `Recording` was announced.
+    fn start_step(&mut self, _step: crate::startup::StartStep) -> Duration {
+        Duration::ZERO
+    }
 }
 
 #[cfg(test)]

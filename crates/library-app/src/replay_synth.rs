@@ -56,6 +56,7 @@ pub struct SyntheticBackend {
     audio: Vec<AudioSource>,
     free_disk: Option<u64>,
     last_save: Option<SaveReport>,
+    recent: Vec<crate::replay_model::SaveEntry>,
     /// Finished clips: the only files the library may show.
     pub library: Vec<String>,
     /// Files of saves in progress (never shown by the library; removed on cancel and failure).
@@ -92,6 +93,7 @@ impl SyntheticBackend {
             audio: Vec::new(),
             free_disk: None,
             last_save: None,
+            recent: Vec::new(),
             library: Vec::new(),
             temp: Vec::new(),
             sessions_started: 0,
@@ -253,13 +255,24 @@ impl SyntheticBackend {
         for s in saves {
             let _ = self.buf.release_save(s.id, outcome);
             self.temp.retain(|t| *t != format!("{}.part", s.name));
-            self.last_save = Some(SaveReport {
+            let rep = SaveReport {
                 requested_ms: s.requested_ms,
                 actual_ms: 0,
                 outcome: result,
-            });
+            };
+            self.last_save = Some(rep);
+            self.record(s.id.0, rep);
         }
         self.finish_stop_if_ready();
+    }
+
+    /// One entry per finished save, bounded like the real backend's list.
+    fn record(&mut self, id: u64, report: SaveReport) {
+        if self.recent.len() == crate::replay_model::RECENT_SAVES_MAX {
+            self.recent.remove(0);
+        }
+        self.recent
+            .push(crate::replay_model::SaveEntry { id, report });
     }
 
     fn finish_stop_if_ready(&mut self) {
@@ -292,13 +305,15 @@ impl SyntheticBackend {
                 // the file becomes visible to the library only now, complete
                 self.temp.retain(|t| *t != format!("{}.part", s.name));
                 self.library.push(s.name);
-                self.last_save = Some(SaveReport {
+                let rep = SaveReport {
                     requested_ms: s.requested_ms,
                     actual_ms: s.actual_ms,
                     outcome: SaveResult::Completed {
                         complete: s.complete,
                     },
-                });
+                };
+                self.last_save = Some(rep);
+                self.record(s.id.0, rep);
             }
         }
         // capture
@@ -369,6 +384,7 @@ impl ReplayBackend for SyntheticBackend {
             saves_running: u32::try_from(self.saves.len()).unwrap_or(u32::MAX),
             unavailable,
             last_save: self.last_save,
+            recent_saves: self.recent.clone(),
         }
     }
 

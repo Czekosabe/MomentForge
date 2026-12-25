@@ -519,6 +519,166 @@ pub fn split_fragments(data: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), BoxError>
     Ok((data[..init_end].to_vec(), frags))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Track extraction (Task 052): a fragment that holds only some of its tracks, so that a process that needs only the audio is not fed the video bytes.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+/// One box of a file: (kind, start of the box, end of the box, size of the box header).
+type BoxSpan = ([u8; 4], usize, usize, usize);
+
+/// Every box that tiles `data`.
+fn spans(data: &[u8]) -> Result<Vec<BoxSpan>, BoxError> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < data.len() {
+        let size = be32(data, at).ok_or(BoxError::Truncated("box header"))? as usize;
+        let kind: [u8; 4] = data
+            .get(at + 4..at + 8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(BoxError::Truncated("box type"))?;
+        let (head, total) = match size {
+            0 => (8, data.len() - at),
+            1 => (
+                16,
+                usize::try_from(be64(data, at + 8).ok_or(BoxError::Truncated("large size"))?)
+                    .map_err(|_| BoxError::Malformed("size"))?,
+            ),
+            n => (8, n),
+        };
+        if total < head || at + total > data.len() {
+            return Err(BoxError::Truncated("box body"));
+        }
+        out.push((kind, at, at + total, head));
+        at += total;
+    }
+    Ok(out)
+}
+
+/// A fragment (`moof` + `mdat`) rebuilt so that it holds only the track fragments of the tracks in `keep` (in their original order). The samples of those
+/// tracks are copied byte for byte; every `trun` data offset is recomputed and every kept track fragment is marked "base data offset = start of the moof".
+/// Everything else is refused (`Err`): several `moof`s, a `tfhd` with an explicit base data offset, sample data outside the `mdat`, a kept track that is absent.
+/// The caller verifies the checksum of the WHOLE original fragment before this is used (the integrity check is not weakened by cutting the data down).
+pub fn extract_tracks(frag: &[u8], keep: &[u32]) -> Result<Vec<u8>, BoxError> {
+    let top = spans(frag)?;
+    let moofs: Vec<_> = top.iter().filter(|b| &b.0 == b"moof").collect();
+    let mdats: Vec<_> = top.iter().filter(|b| &b.0 == b"mdat").collect();
+    let &&(_, moof_start, moof_end, moof_head) = moofs.first().ok_or(BoxError::NoMedia)?;
+    let &&(_, mdat_start, mdat_end, mdat_head) = mdats.first().ok_or(BoxError::NoMedia)?;
+    if moofs.len() != 1 || mdats.len() != 1 || mdat_start < moof_end {
+        return Err(BoxError::Malformed(
+            "not exactly one moof followed by one mdat",
+        ));
+    }
+    let mdat_data = mdat_start + mdat_head..mdat_end;
+    let children = spans(&frag[moof_start + moof_head..moof_end])?;
+    struct Kept {
+        /// the rebuilt box bytes of the traf (data offsets patched later)
+        bytes: Vec<u8>,
+        /// absolute positions (in `frag`) of the first sample byte and the byte after the last one
+        orig: (usize, usize),
+        /// positions inside `bytes` of the trun `data_offset` fields that exist, with the original absolute data position they pointed to
+        offsets: Vec<(usize, usize)>,
+    }
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut other: Vec<u8> = Vec::new();
+    let mut prev_end: Option<usize> = None;
+    for &(kind, s, e, h) in &children {
+        let abs_s = moof_start + moof_head + s;
+        let abs_e = moof_start + moof_head + e;
+        let whole = &frag[abs_s..abs_e];
+        if &kind != b"traf" {
+            other.extend_from_slice(whole);
+            continue;
+        }
+        let payload = &frag[abs_s + h..abs_e];
+        let inner = spans(payload)?;
+        let tfhd = inner
+            .iter()
+            .find(|b| &b.0 == b"tfhd")
+            .ok_or(BoxError::Malformed("no tfhd"))?;
+        let tfhd_p = &payload[tfhd.1 + tfhd.3..tfhd.2];
+        let flags = be32(tfhd_p, 0).ok_or(BoxError::Truncated("tfhd"))? & 0x00FF_FFFF;
+        let id = be32(tfhd_p, 4).ok_or(BoxError::Truncated("tfhd id"))?;
+        if flags & 0x01 != 0 {
+            return Err(BoxError::Malformed(
+                "an explicit base data offset is not supported",
+            ));
+        }
+        let detail = traf_detail(payload)?;
+        let size: usize = detail.samples.iter().map(|x| x.size as usize).sum();
+        // the base of the data offsets: the start of the moof (default-base-is-moof, or the first track fragment), else the end of the previous data
+        let base = if flags & 0x02_0000 != 0 || prev_end.is_none() {
+            moof_start
+        } else {
+            prev_end.unwrap_or(moof_start)
+        };
+        let mut first_data: Option<usize> = None;
+        let mut offsets = Vec::new();
+        let mut bytes = whole.to_vec();
+        let mut cursor_in_data: Option<usize> = None;
+        for t in inner.iter().filter(|b| &b.0 == b"trun") {
+            let tp = &payload[t.1 + t.3..t.2];
+            let tflags = be32(tp, 0).ok_or(BoxError::Truncated("trun"))? & 0x00FF_FFFF;
+            if tflags & 0x001 != 0 {
+                let raw = be32(tp, 8).ok_or(BoxError::Truncated("trun data offset"))? as i32;
+                let pos = usize::try_from(base as i64 + i64::from(raw))
+                    .map_err(|_| BoxError::Malformed("data offset"))?;
+                first_data.get_or_insert(pos);
+                cursor_in_data = Some(pos);
+                // the field sits at payload offset 8 of the trun, i.e. h (traf head) + t.1 + t.3 + 8 inside `whole`
+                offsets.push((h + t.1 + t.3 + 8, pos));
+            }
+        }
+        let _ = cursor_in_data;
+        let start = first_data.ok_or(BoxError::Malformed(
+            "a track fragment without a data offset",
+        ))?;
+        if start < mdat_data.start || start + size > mdat_data.end {
+            return Err(BoxError::Malformed("sample data outside the mdat"));
+        }
+        prev_end = Some(start + size);
+        if keep.contains(&id) {
+            // mark the base as the start of the moof (the rebuilt fragment has its own data layout)
+            let tfhd_flags_at = h + tfhd.1 + tfhd.3;
+            let nf = flags | 0x02_0000;
+            bytes[tfhd_flags_at + 1..tfhd_flags_at + 4].copy_from_slice(&nf.to_be_bytes()[1..4]);
+            kept.push(Kept {
+                bytes,
+                orig: (start, start + size),
+                offsets,
+            });
+        }
+    }
+    if kept.len() != keep.len() {
+        return Err(BoxError::Malformed(
+            "a requested track is not in the fragment",
+        ));
+    }
+    let moof_len = 8 + other.len() + kept.iter().map(|k| k.bytes.len()).sum::<usize>();
+    let mdat_origin = moof_len + 8;
+    let mut moof_body = other;
+    let mut data = Vec::new();
+    for k in &mut kept {
+        let new_start = mdat_origin + data.len();
+        for (at, orig_pos) in &k.offsets {
+            let rel = orig_pos - k.orig.0;
+            let off = i32::try_from(new_start + rel)
+                .map_err(|_| BoxError::Malformed("offset overflow"))?;
+            k.bytes[*at..*at + 4].copy_from_slice(&off.to_be_bytes());
+        }
+        data.extend_from_slice(&frag[k.orig.0..k.orig.1]);
+        moof_body.extend_from_slice(&k.bytes);
+    }
+    let mut out = Vec::with_capacity(moof_len + 8 + data.len());
+    out.extend_from_slice(&(moof_len as u32).to_be_bytes());
+    out.extend_from_slice(b"moof");
+    out.extend_from_slice(&moof_body);
+    out.extend_from_slice(&((8 + data.len()) as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(&data);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -569,6 +729,123 @@ mod tests {
         let total: u32 = sizes.iter().sum();
         let mdat = bx(b"mdat", &vec![0u8; total as usize + mdat_extra]);
         [moof, mdat].concat()
+    }
+
+    /// A fragment with several tracks: `tracks` = (id, base dts, sample sizes). Data offsets are relative to the moof (default-base-is-moof); each track's data
+    /// is filled with a byte that names the track, so a wrong copy is visible.
+    fn multi_fragment(tracks: &[(u32, u32, Vec<u32>)]) -> Vec<u8> {
+        let build = |moof_len: usize| -> Vec<u8> {
+            let mut trafs = Vec::new();
+            let mut at = moof_len + 8;
+            for (id, base, sizes) in tracks {
+                let tfhd = bx(
+                    b"tfhd",
+                    &[
+                        &[0u8, 0x02, 0, 0][..],
+                        &id.to_be_bytes(),
+                        &1u32.to_be_bytes(),
+                    ]
+                    .concat(),
+                );
+                let tfdt = bx(b"tfdt", &[&[0u8; 4][..], &base.to_be_bytes()].concat());
+                let mut body = vec![0u8, 0, 0x03, 0x01]; // data offset + duration + size
+                body.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+                body.extend_from_slice(&(at as i32).to_be_bytes());
+                for s in sizes {
+                    body.extend_from_slice(&1024u32.to_be_bytes());
+                    body.extend_from_slice(&s.to_be_bytes());
+                }
+                at += sizes.iter().sum::<u32>() as usize;
+                trafs.extend(bx(b"traf", &[tfhd, tfdt, bx(b"trun", &body)].concat()));
+            }
+            bx(
+                b"moof",
+                &[bx(b"mfhd", &[0, 0, 0, 0, 0, 0, 0, 7]), trafs].concat(),
+            )
+        };
+        let len = build(0).len();
+        let moof = build(len);
+        assert_eq!(moof.len(), len);
+        let mut data = Vec::new();
+        for (id, _, sizes) in tracks {
+            data.extend(std::iter::repeat_n(
+                *id as u8,
+                sizes.iter().sum::<u32>() as usize,
+            ));
+        }
+        [moof, bx(b"mdat", &data)].concat()
+    }
+
+    #[test]
+    fn the_extracted_fragment_holds_only_the_kept_tracks_with_their_own_bytes_and_valid_offsets() {
+        let f = multi_fragment(&[
+            (1, 0, vec![100, 200, 300]),
+            (2, 5, vec![10, 10]),
+            (3, 9, vec![7, 8, 9]),
+            (4, 2, vec![50]),
+        ]);
+        parse_fragment(&f).expect("the source is a valid fragment");
+        let out = extract_tracks(&f, &[2, 4]).expect("extract");
+        let info = parse_fragment(&out).expect("the result is a valid fragment");
+        assert_eq!(
+            info.tracks
+                .iter()
+                .map(|t| (t.track_id, t.base_dts, t.samples))
+                .collect::<Vec<_>>(),
+            vec![(2, 5, 2), (4, 2, 1)]
+        );
+        assert!(
+            out.len() < f.len() / 4,
+            "the video-sized track is gone: {} of {}",
+            out.len(),
+            f.len()
+        );
+        // every trun offset points at the bytes of its own track
+        let d = fragment_detail(&out).expect("detail");
+        let moof_len = u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize;
+        let mdat = &out[moof_len + 8..];
+        assert_eq!(mdat.len(), 20 + 50);
+        assert!(mdat[..20].iter().all(|b| *b == 2) && mdat[20..].iter().all(|b| *b == 4));
+        assert_eq!(d.len(), 2);
+        // the sizes and the order inside each track are unchanged
+        assert_eq!(
+            d[0].samples.iter().map(|s| s.size).collect::<Vec<_>>(),
+            vec![10, 10]
+        );
+    }
+
+    #[test]
+    fn extracting_every_track_reproduces_the_same_samples_and_a_missing_track_is_an_error() {
+        let f = multi_fragment(&[(1, 0, vec![4, 5]), (2, 0, vec![6])]);
+        let all = extract_tracks(&f, &[1, 2]).expect("all");
+        assert_eq!(
+            parse_fragment(&all).expect("valid").tracks,
+            parse_fragment(&f).expect("valid").tracks
+        );
+        assert_eq!(
+            &all[all.len() - 15..],
+            &f[f.len() - 15..],
+            "the sample bytes are copied unchanged"
+        );
+        assert!(
+            extract_tracks(&f, &[9]).is_err(),
+            "an absent track is refused, not skipped"
+        );
+        assert!(
+            extract_tracks(&f[..f.len() - 3], &[1]).is_err(),
+            "a truncated fragment is refused"
+        );
+    }
+
+    #[test]
+    fn a_fragment_whose_data_leaves_the_mdat_is_refused() {
+        let mut f = multi_fragment(&[(1, 0, vec![100])]);
+        let n = f.len();
+        f.truncate(n - 1);
+        let len = f.len() as u32;
+        let mdat_at = f.windows(4).position(|w| w == b"mdat").expect("mdat") - 4;
+        f[mdat_at..mdat_at + 4].copy_from_slice(&(len - mdat_at as u32).to_be_bytes());
+        assert!(extract_tracks(&f, &[1]).is_err());
     }
 
     #[test]

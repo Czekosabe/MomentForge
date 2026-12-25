@@ -5,6 +5,7 @@
 //! by its row id for the operation and by its content identity inside the database, so tags, notes and collections follow the recording through
 //! a rename, a move or a re-scan (see `library::organize`).
 
+use crate::editor_ui::{tr_ed, trf_ed};
 use crate::rule_editor::RuleEditor;
 use eframe::egui;
 use library::organize::{CollectionInfo, MAX_BULK, MAX_NOTE, TagInfo};
@@ -14,6 +15,7 @@ use library::rules::{
 };
 use library::service::OrgOp;
 use library::views::StoredView;
+use localization::t;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -58,36 +60,30 @@ impl Preset {
     /// Name shown in the sidebar.
     #[must_use]
     pub fn label(self, s: &OrgSettings) -> String {
+        let with =
+            |key: &'static str, n: u32| localization::Msg::new(key).num("n", i64::from(n)).render();
         match self {
-            Preset::All => "Wszystkie klipy".into(),
-            Preset::Favorites => "Ulubione".into(),
-            Preset::RecentlyAdded => "Ostatnio dodane".into(),
-            Preset::Last7Days => "Ostatnie 7 dni".into(),
-            Preset::Large => format!("Duże pliki (> {} MiB)", s.large_mib),
-            Preset::UnfinishedEdits => "Nieukończone edycje".into(),
-            Preset::WithinLimit => format!("W limicie rozmiaru (≤ {} MiB)", s.limit_mib),
+            Preset::All => t("sb.preset.all"),
+            Preset::Favorites => t("sb.preset.fav"),
+            Preset::RecentlyAdded => t("sb.preset.recent"),
+            Preset::Last7Days => t("sb.preset.week"),
+            Preset::Large => with("sb.preset.large", s.large_mib),
+            Preset::UnfinishedEdits => t("sb.preset.unfinished"),
+            Preset::WithinLimit => with("sb.preset.limit", s.limit_mib),
         }
     }
 
     /// Explanation shown on hover (plain wording about what the view really tests).
     #[must_use]
-    pub fn hint(self) -> &'static str {
+    pub fn hint(self) -> String {
         match self {
-            Preset::All => "Każdy klip z indeksu (zgodnie z wybranymi folderami i filtrami).",
-            Preset::Favorites => "Klipy oznaczone gwiazdką.",
-            Preset::RecentlyAdded => {
-                "Klipy, które biblioteka zobaczyła po raz pierwszy w ostatnich 7 dniach (dzień kalendarzowy czasu lokalnego). To nie jest data nagrania."
-            }
-            Preset::Last7Days => {
-                "Klipy z datą nagrania (a gdy jej brak — datą pliku) z ostatnich 7 dni kalendarzowych czasu lokalnego."
-            }
-            Preset::Large => "Pliki większe niż ustawiony próg (MiB = 1 048 576 bajtów).",
-            Preset::UnfinishedEdits => {
-                "Klipy z zapisaną, nieukończoną edycją (ze schowka edytora). Nie oznacza to, że klip został już zmontowany."
-            }
-            Preset::WithinLimit => {
-                "Tylko rozmiar pliku ≤ limit (MiB = 1 048 576 bajtów). Sam rozmiar nie oznacza, że plik nadaje się do jakiejkolwiek platformy."
-            }
+            Preset::All => tr_ed("ed.every-clip-of-the"),
+            Preset::Favorites => tr_ed("ed.clips-marked-with-a"),
+            Preset::RecentlyAdded => tr_ed("ed.clips-the-library-saw"),
+            Preset::Last7Days => tr_ed("ed.clips-with-a-recording"),
+            Preset::Large => tr_ed("ed.files-larger-than-the"),
+            Preset::UnfinishedEdits => tr_ed("ed.clips-with-a-saved"),
+            Preset::WithinLimit => tr_ed("ed.only-file-size-limit"),
         }
     }
 }
@@ -289,6 +285,8 @@ pub struct OrgUi {
     confirm_smart: Option<i64>,
     new_tag: String,
     new_collection: String,
+    new_collection_open: bool,
+    new_tag_open: bool,
     bulk_game: String,
     day_seen: i64,
 }
@@ -324,6 +322,8 @@ impl OrgUi {
             confirm_smart: None,
             new_tag: String::new(),
             new_collection: String::new(),
+            new_collection_open: false,
+            new_tag_open: false,
             bulk_game: String::new(),
             day_seen: RuleEnv {
                 now_ms: library::paths::now_ms(),
@@ -387,7 +387,7 @@ impl OrgUi {
     pub fn toggle(&mut self, id: i64) {
         if !self.multi.remove(&id) {
             if self.multi.len() >= MAX_BULK {
-                self.message = Some(format!("Zaznaczenie może mieć najwyżej {MAX_BULK} klipów."));
+                self.message = Some(trf_ed("ed.a-selection-can-have", &[&MAX_BULK]));
             } else {
                 self.multi.insert(id);
             }
@@ -398,7 +398,7 @@ impl OrgUi {
     pub fn add_range(&mut self, ids: impl IntoIterator<Item = i64>) {
         for id in ids {
             if self.multi.len() >= MAX_BULK {
-                self.message = Some(format!("Zaznaczenie może mieć najwyżej {MAX_BULK} klipów."));
+                self.message = Some(trf_ed("ed.a-selection-can-have", &[&MAX_BULK]));
                 break;
             }
             self.multi.insert(id);
@@ -426,8 +426,12 @@ impl OrgUi {
                 self.acts.push(Act::Preset(p));
             }
         }
+    }
+
+    /// The two size thresholds of the ready-made views; they live in the filter row.
+    pub fn thresholds(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Duże od:");
+            ui.label(t("sb.large-from"));
             let mut v = self.settings.large_mib;
             if ui
                 .add(
@@ -442,7 +446,7 @@ impl OrgUi {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Limit rozmiaru:");
+            ui.label(t("sb.size-limit"));
             let mut v = self.settings.limit_mib;
             if ui
                 .add(
@@ -450,7 +454,7 @@ impl OrgUi {
                         .range(1..=1_000_000)
                         .suffix(" MiB"),
                 )
-                .on_hover_text("Własny limit rozmiaru pliku (np. dla wiadomości). MiB = 1 048 576 bajtów. Wartość jest tylko filtrem, nie gwarancją, że plik zostanie przyjęty.")
+                .on_hover_text(t("sb.size-limit.hint"))
                 .changed()
             {
                 self.settings.limit_mib = v;
@@ -464,8 +468,8 @@ impl OrgUi {
     /// Buttons of the smart-collection part of "Zapisane widoki i inteligentne kolekcje".
     pub fn smart_section(&mut self, ui: &mut egui::Ui, saved: &[StoredView]) {
         if ui
-            .button("+ Nowa inteligentna kolekcja…")
-            .on_hover_text("Kolekcja zdefiniowana regułą (bez SQL): sama aktualizuje się z indeksu")
+            .button(t("sb.smart.new"))
+            .on_hover_text(t("sb.smart.new.hint"))
             .clicked()
         {
             self.editor = Some(RuleEditor::new_empty());
@@ -474,17 +478,20 @@ impl OrgUi {
             && let Some(v) = saved.iter().find(|v| v.id == id)
         {
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Edytuj regułę…").clicked() {
+                if ui.small_button(tr_ed("ed.edit-rule")).clicked() {
                     self.editor = Some(RuleEditor::edit(id, &v.spec.name, v.spec.rule.as_ref()));
                 }
                 if self.confirm_smart == Some(id) {
-                    if ui.small_button("Potwierdź usunięcie kolekcji").clicked() {
+                    if ui
+                        .small_button(tr_ed("ed.confirm-removing-the-collection"))
+                        .clicked()
+                    {
                         self.acts.push(Act::DeleteSmart(id));
                         self.confirm_smart = None;
                     }
                 } else if ui
-                    .small_button("Usuń kolekcję")
-                    .on_hover_text("Usuwa tylko regułę; nagrania, tagi i notatki zostają")
+                    .small_button(tr_ed("ed.remove-collection"))
+                    .on_hover_text(tr_ed("ed.removes-only-the-rule"))
                     .clicked()
                 {
                     self.confirm_smart = Some(id);
@@ -498,7 +505,7 @@ impl OrgUi {
     /// "Kolekcje ręczne".
     pub fn collections_section(&mut self, ui: &mut egui::Ui) {
         if self.lists.collections.is_empty() {
-            ui.weak("Brak kolekcji. Zaznacz klipy i wybierz „Kolekcja…”.");
+            ui.weak(t("sb.coll.none"));
         }
         let cols = self.lists.collections.clone();
         for c in &cols {
@@ -508,12 +515,12 @@ impl OrgUi {
                     sel,
                     format!("{} ({})", crate::app::clip_chars(&c.name, 22), c.clips),
                 )
-                .on_hover_text("Lista wybranych klipów. Usunięcie kolekcji nie usuwa nagrań.");
+                .on_hover_text(tr_ed("ed.a-list-of-chosen"));
             if r.clicked() {
                 self.acts.push(Act::Collection(c.id));
             }
             r.context_menu(|ui| {
-                if ui.button("Zmień nazwę / usuń…").clicked() {
+                if ui.button(tr_ed("ed.rename-remove")).clicked() {
                     self.manage = Some(Manage::Collection(c.id));
                     self.manage_name.clone_from(&c.name);
                     self.confirm_delete = None;
@@ -524,34 +531,42 @@ impl OrgUi {
         if let Source::Collection(id) = self.source
             && let Some(c) = cols.iter().find(|c| c.id == id)
             && ui
-                .small_button("Zmień nazwę / usuń wybraną…")
-                .on_hover_text("Zmiana nazwy lub usunięcie listy (nagrania zostają)")
+                .small_button(tr_ed("ed.rename-remove-the-chosen"))
+                .on_hover_text(tr_ed("ed.renaming-or-removing-the"))
                 .clicked()
         {
             self.manage = Some(Manage::Collection(id));
             self.manage_name.clone_from(&c.name);
             self.confirm_delete = None;
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_collection)
-                    .char_limit(library::organize::MAX_NAME)
-                    .hint_text("nowa kolekcja")
-                    .desired_width(130.0),
-            );
-            if ui
-                .add_enabled(
-                    !self.new_collection.trim().is_empty(),
-                    egui::Button::new("Utwórz"),
-                )
-                .clicked()
-            {
-                self.acts.push(Act::Op(OrgOp::CreateCollection {
-                    name: std::mem::take(&mut self.new_collection),
-                    add: Vec::new(),
-                }));
-            }
-        });
+        if ui
+            .selectable_label(self.new_collection_open, t("sb.coll.open"))
+            .clicked()
+        {
+            self.new_collection_open = !self.new_collection_open;
+        }
+        if self.new_collection_open {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_collection)
+                        .char_limit(library::organize::MAX_NAME)
+                        .hint_text(t("sb.coll.name"))
+                        .desired_width(130.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.new_collection.trim().is_empty(),
+                        egui::Button::new(t("sb.coll.create")),
+                    )
+                    .clicked()
+                {
+                    self.acts.push(Act::Op(OrgOp::CreateCollection {
+                        name: std::mem::take(&mut self.new_collection),
+                        add: Vec::new(),
+                    }));
+                }
+            });
+        }
         self.manage_panel(ui, false, &[]);
     }
 
@@ -560,7 +575,7 @@ impl OrgUi {
     /// "Tagi". `saved` lets the delete confirmation name the smart collections that use the tag.
     pub fn tags_section(&mut self, ui: &mut egui::Ui, saved: &[StoredView]) {
         if self.lists.tags.is_empty() {
-            ui.weak("Brak tagów. Zaznacz klip i dodaj tag w panelu szczegółów.");
+            ui.weak(t("sb.tags.none"));
         }
         let tags = self.lists.tags.clone();
         for t in &tags {
@@ -570,14 +585,12 @@ impl OrgUi {
                     sel,
                     format!("{} ({})", crate::app::clip_chars(&t.name, 22), t.clips),
                 )
-                .on_hover_text(
-                    "Pokaż klipy z tym tagiem. Prawy przycisk: zmiana nazwy lub usunięcie tagu.",
-                );
+                .on_hover_text(tr_ed("ed.show-clips-with-this"));
             if r.clicked() {
                 self.acts.push(Act::Tag(t.id));
             }
             r.context_menu(|ui| {
-                if ui.button("Zmień nazwę / usuń…").clicked() {
+                if ui.button(tr_ed("ed.rename-remove")).clicked() {
                     self.manage = Some(Manage::Tag(t.id));
                     self.manage_name.clone_from(&t.name);
                     self.confirm_delete = None;
@@ -588,31 +601,42 @@ impl OrgUi {
         if let Source::Tag(id) = self.source
             && let Some(t) = tags.iter().find(|t| t.id == id)
             && ui
-                .small_button("Zmień nazwę / usuń wybrany…")
-                .on_hover_text("Zmiana nazwy lub usunięcie tagu (nagrania zostają)")
+                .small_button(tr_ed("ed.rename-remove-the-chosen-2"))
+                .on_hover_text(tr_ed("ed.renaming-or-removing-the-2"))
                 .clicked()
         {
             self.manage = Some(Manage::Tag(id));
             self.manage_name.clone_from(&t.name);
             self.confirm_delete = None;
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_tag)
-                    .char_limit(library::organize::MAX_NAME)
-                    .hint_text("nowy tag")
-                    .desired_width(130.0),
-            );
-            if ui
-                .add_enabled(!self.new_tag.trim().is_empty(), egui::Button::new("Utwórz"))
-                .clicked()
-            {
-                self.acts.push(Act::Op(OrgOp::CreateTag {
-                    name: std::mem::take(&mut self.new_tag),
-                    assign_to: Vec::new(),
-                }));
-            }
-        });
+        if ui
+            .selectable_label(self.new_tag_open, t("sb.tags.open"))
+            .clicked()
+        {
+            self.new_tag_open = !self.new_tag_open;
+        }
+        if self.new_tag_open {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_tag)
+                        .char_limit(library::organize::MAX_NAME)
+                        .hint_text(t("sb.tags.name"))
+                        .desired_width(130.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.new_tag.trim().is_empty(),
+                        egui::Button::new(t("sb.tags.create")),
+                    )
+                    .clicked()
+                {
+                    self.acts.push(Act::Op(OrgOp::CreateTag {
+                        name: std::mem::take(&mut self.new_tag),
+                        assign_to: Vec::new(),
+                    }));
+                }
+            });
+        }
         self.manage_panel(ui, true, saved);
     }
 
@@ -636,14 +660,14 @@ impl OrgUi {
             return;
         }
         ui.separator();
-        ui.label(format!("Edycja: {kind}"));
+        ui.label(trf_ed("ed.editing", &[&kind]));
         ui.add(
             egui::TextEdit::singleline(&mut self.manage_name)
                 .char_limit(library::organize::MAX_NAME)
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Zmień nazwę").clicked() {
+            if ui.small_button(tr_ed("ed.rename")).clicked() {
                 let name = self.manage_name.clone();
                 self.acts.push(Act::Op(match &m {
                     Manage::Tag(id) => OrgOp::RenameTag(*id, name),
@@ -651,7 +675,7 @@ impl OrgUi {
                 }));
             }
             if self.confirm_delete.as_ref() == Some(&m) {
-                if ui.small_button("Potwierdź usunięcie").clicked() {
+                if ui.small_button(tr_ed("ed.confirm-removal")).clicked() {
                     self.acts.push(Act::Op(match &m {
                         Manage::Tag(id) => OrgOp::DeleteTag(*id),
                         Manage::Collection(id) => OrgOp::DeleteCollection(*id),
@@ -659,10 +683,10 @@ impl OrgUi {
                     self.confirm_delete = None;
                     self.manage = None;
                 }
-            } else if ui.small_button("Usuń").clicked() {
+            } else if ui.small_button(tr_ed("ed.remove")).clicked() {
                 self.confirm_delete = Some(m.clone());
             }
-            if ui.small_button("Zamknij").clicked() {
+            if ui.small_button(tr_ed("ed.close")).clicked() {
                 self.manage = None;
                 self.confirm_delete = None;
             }
@@ -681,24 +705,18 @@ impl OrgUi {
                         })
                         .map(|v| v.spec.name.clone())
                         .collect();
-                    ui.colored_label(
-                        crate::theme::WARNING,
-                        "Usunięcie tagu zdejmuje go ze wszystkich klipów. Nagrania, notatki i edycje nie są ruszane.",
-                    );
+                    ui.colored_label(crate::theme::WARNING, tr_ed("ed.removing-a-tag-takes"));
                     if !users.is_empty() {
                         ui.colored_label(
                             crate::theme::WARNING,
-                            format!(
-                                "Używają go zapisane widoki: {}. Po usunięciu będą puste i poproszą o poprawę reguły.",
-                                users.join(", ")
-                            ),
+                            trf_ed("ed.saved-views-use-it", &[&users.join(", ")]),
                         );
                     }
                 }
                 Manage::Collection(_) => {
                     ui.colored_label(
                         crate::theme::WARNING,
-                        "Usunięcie kolekcji usuwa tylko listę. Nagrania, tagi, notatki i edycje zostają.",
+                        tr_ed("ed.removing-a-collection-removes"),
                     );
                 }
             }
@@ -713,135 +731,143 @@ impl OrgUi {
             return;
         }
         let n = ids.len();
-        ui.menu_button("Tag…", |ui| {
-            ui.set_max_width(260.0);
-            egui::ScrollArea::vertical()
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    if self.lists.tags.is_empty() {
-                        ui.weak("Brak tagów — utwórz pierwszy poniżej.");
-                    }
-                    for t in &self.lists.tags {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(format!("+ {}", crate::app::clip_chars(&t.name, 18)))
-                                .on_hover_text(format!("Dodaj ten tag do {n} klipów"))
-                                .clicked()
-                            {
-                                self.acts.push(Act::Op(OrgOp::AssignTag {
-                                    clips: ids.to_vec(),
-                                    tag: t.id,
-                                    assign: true,
-                                }));
-                                ui.close();
-                            }
-                            if ui
-                                .small_button("zdejmij")
-                                .on_hover_text(format!("Zdejmij ten tag z {n} klipów"))
-                                .clicked()
-                            {
-                                self.acts.push(Act::Op(OrgOp::AssignTag {
-                                    clips: ids.to_vec(),
-                                    tag: t.id,
-                                    assign: false,
-                                }));
-                                ui.close();
-                            }
-                        });
-                    }
-                });
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_tag)
-                    .char_limit(library::organize::MAX_NAME)
-                    .hint_text("nowy tag")
-                    .desired_width(140.0),
-            );
-            if ui
-                .add_enabled(
-                    !self.new_tag.trim().is_empty(),
-                    egui::Button::new("Utwórz i dodaj"),
-                )
-                .clicked()
-            {
-                self.acts.push(Act::Op(OrgOp::CreateTag {
-                    name: std::mem::take(&mut self.new_tag),
-                    assign_to: ids.to_vec(),
-                }));
-                ui.close();
-            }
-        });
-        ui.menu_button("Kolekcja…", |ui| {
-            ui.set_max_width(260.0);
-            egui::ScrollArea::vertical()
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    if self.lists.collections.is_empty() {
-                        ui.weak("Brak kolekcji — utwórz pierwszą poniżej.");
-                    }
-                    for c in &self.lists.collections {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(format!("+ {}", crate::app::clip_chars(&c.name, 18)))
-                                .on_hover_text(format!(
-                                    "Dodaj {n} klipów do kolekcji (pliki nietknięte)"
-                                ))
-                                .clicked()
-                            {
-                                self.acts.push(Act::Op(OrgOp::CollectionMembers {
-                                    collection: c.id,
-                                    clips: ids.to_vec(),
-                                    add: true,
-                                }));
-                                ui.close();
-                            }
-                            if ui
-                                .small_button("usuń z")
-                                .on_hover_text("Usuwa z listy kolekcji; nie usuwa pliku")
-                                .clicked()
-                            {
-                                self.acts.push(Act::Op(OrgOp::CollectionMembers {
-                                    collection: c.id,
-                                    clips: ids.to_vec(),
-                                    add: false,
-                                }));
-                                ui.close();
-                            }
-                        });
-                    }
-                });
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_collection)
-                    .char_limit(library::organize::MAX_NAME)
-                    .hint_text("nowa kolekcja")
-                    .desired_width(140.0),
-            );
-            if ui
-                .add_enabled(
-                    !self.new_collection.trim().is_empty(),
-                    egui::Button::new("Utwórz i dodaj"),
-                )
-                .clicked()
-            {
-                self.acts.push(Act::Op(OrgOp::CreateCollection {
-                    name: std::mem::take(&mut self.new_collection),
-                    add: ids.to_vec(),
-                }));
-                ui.close();
-            }
-        });
+        // A click inside these menus must not close them: they hold text fields (a click into the field would otherwise close the menu before
+        // anything can be typed). Every action button closes the menu itself.
+        let keep_open = || {
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        };
+        egui::containers::menu::MenuButton::new(tr_ed("ed.tag"))
+            .config(keep_open())
+            .ui(ui, |ui| {
+                ui.set_max_width(260.0);
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        if self.lists.tags.is_empty() {
+                            ui.weak(tr_ed("ed.no-tags-yet-create"));
+                        }
+                        for t in &self.lists.tags {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("+ {}", crate::app::clip_chars(&t.name, 18)))
+                                    .on_hover_text(trf_ed("ed.add-this-tag-to", &[&n]))
+                                    .clicked()
+                                {
+                                    self.acts.push(Act::Op(OrgOp::AssignTag {
+                                        clips: ids.to_vec(),
+                                        tag: t.id,
+                                        assign: true,
+                                    }));
+                                    ui.close();
+                                }
+                                if ui
+                                    .small_button("zdejmij")
+                                    .on_hover_text(trf_ed("ed.take-this-tag-off", &[&n]))
+                                    .clicked()
+                                {
+                                    self.acts.push(Act::Op(OrgOp::AssignTag {
+                                        clips: ids.to_vec(),
+                                        tag: t.id,
+                                        assign: false,
+                                    }));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_tag)
+                        .char_limit(library::organize::MAX_NAME)
+                        .hint_text(t("sb.tags.name"))
+                        .desired_width(140.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.new_tag.trim().is_empty(),
+                        egui::Button::new(tr_ed("ed.create-and-add")),
+                    )
+                    .clicked()
+                {
+                    self.acts.push(Act::Op(OrgOp::CreateTag {
+                        name: std::mem::take(&mut self.new_tag),
+                        assign_to: ids.to_vec(),
+                    }));
+                    ui.close();
+                }
+            });
+        egui::containers::menu::MenuButton::new(tr_ed("ed.collection"))
+            .config(keep_open())
+            .ui(ui, |ui| {
+                ui.set_max_width(260.0);
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        if self.lists.collections.is_empty() {
+                            ui.weak(tr_ed("ed.no-collections-yet-create"));
+                        }
+                        for c in &self.lists.collections {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("+ {}", crate::app::clip_chars(&c.name, 18)))
+                                    .on_hover_text(trf_ed("ed.add-clips-to-the", &[&n]))
+                                    .clicked()
+                                {
+                                    self.acts.push(Act::Op(OrgOp::CollectionMembers {
+                                        collection: c.id,
+                                        clips: ids.to_vec(),
+                                        add: true,
+                                    }));
+                                    ui.close();
+                                }
+                                if ui
+                                    .small_button(tr_ed("ed.remove-from"))
+                                    .on_hover_text(tr_ed("ed.removes-from-the-collection"))
+                                    .clicked()
+                                {
+                                    self.acts.push(Act::Op(OrgOp::CollectionMembers {
+                                        collection: c.id,
+                                        clips: ids.to_vec(),
+                                        add: false,
+                                    }));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_collection)
+                        .char_limit(library::organize::MAX_NAME)
+                        .hint_text("nowa kolekcja")
+                        .desired_width(140.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.new_collection.trim().is_empty(),
+                        egui::Button::new(tr_ed("ed.create-and-add")),
+                    )
+                    .clicked()
+                {
+                    self.acts.push(Act::Op(OrgOp::CreateCollection {
+                        name: std::mem::take(&mut self.new_collection),
+                        add: ids.to_vec(),
+                    }));
+                    ui.close();
+                }
+            });
         let fav = favorite_now.unwrap_or(false);
         if ui
             .button(if n > 1 || !fav {
-                "Dodaj do ulubionych"
+                tr_ed("ed.add-to-favourites")
             } else {
-                "Zdejmij z ulubionych"
+                tr_ed("ed.remove-from-favourites")
             })
             .on_hover_text(if n > 1 {
-                "Oznacza wszystkie zaznaczone klipy jako ulubione"
+                tr_ed("ed.marks-all-selected-clips")
             } else {
-                "Przełącza oznaczenie ulubionego"
+                tr_ed("ed.toggles-the-favourite-mark")
             })
             .clicked()
         {
@@ -852,8 +878,8 @@ impl OrgUi {
         }
         if n > 1
             && ui
-                .button("Zdejmij z ulubionych")
-                .on_hover_text("Zdejmuje oznaczenie ulubionego ze wszystkich zaznaczonych klipów")
+                .button(tr_ed("ed.remove-from-favourites"))
+                .on_hover_text(tr_ed("ed.removes-the-favourite-mark"))
                 .clicked()
         {
             self.acts.push(Act::Op(OrgOp::SetFavorites {
@@ -875,7 +901,7 @@ impl OrgUi {
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("Zaznaczono: {}", ids.len()));
+                    ui.strong(trf_ed("ed.selected", &[&ids.len()]));
                     self.actions(ui, &ids, None);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.bulk_game)
@@ -883,13 +909,16 @@ impl OrgUi {
                             .desired_width(130.0),
                     );
                     if ui
-                        .add_enabled(!self.bulk_game.trim().is_empty(), egui::Button::new("Ustaw grę"))
-                        .on_hover_text("Ustawia grę tylko dla zaznaczonych klipów (dane użytkownika; plik nietknięty)")
+                        .add_enabled(
+                            !self.bulk_game.trim().is_empty(),
+                            egui::Button::new(tr_ed("ed.set-game")),
+                        )
+                        .on_hover_text(tr_ed("ed.sets-the-game-only"))
                         .clicked()
                     {
                         game = Some((ids.clone(), self.bulk_game.trim().to_string()));
                     }
-                    if ui.button("Wyczyść zaznaczenie").clicked() {
+                    if ui.button(tr_ed("ed.clear-selection")).clicked() {
                         self.clear_selection();
                     }
                 });
@@ -949,10 +978,10 @@ impl OrgUi {
     /// Tags and note of the selected clip, below the buttons of the preview panel.
     pub fn details(&mut self, ui: &mut egui::Ui, row: &ClipRow) {
         ui.separator();
-        ui.strong("Tagi i notatka");
+        ui.strong(tr_ed("ed.tags-and-note"));
         ui.horizontal_wrapped(|ui| {
             if self.sel_tags.is_empty() {
-                ui.weak("brak tagów");
+                ui.weak(tr_ed("ed.no-tags"));
             }
             let tags = self.sel_tags.clone();
             for t in &tags {
@@ -961,7 +990,7 @@ impl OrgUi {
                         egui::Button::new(format!("{} ×", crate::app::clip_chars(&t.name, 18)))
                             .small(),
                     )
-                    .on_hover_text("Zdejmij ten tag z klipu");
+                    .on_hover_text(tr_ed("ed.take-this-tag-off-2"));
                 if r.clicked() {
                     self.acts.push(Act::Op(OrgOp::AssignTag {
                         clips: vec![row.id],
@@ -978,17 +1007,14 @@ impl OrgUi {
         } else {
             // with ticked clips the actions belong to the bar above the list (they apply to exactly the ticked clips); two sets of buttons with
             // different targets would be easy to confuse
-            ui.weak(format!(
-                "Zaznaczono klipów: {}. Tagi, kolekcje i ulubione ustawisz na pasku nad listą.",
-                self.multi.len()
-            ));
+            ui.weak(trf_ed("ed.clips-selected-set-tags", &[&self.multi.len()]));
         }
         if row.identity.is_empty() {
-            ui.weak("Ten klip nie ma jeszcze tożsamości w indeksie — notatka będzie dostępna po zakończeniu skanowania.");
+            ui.weak(tr_ed("ed.this-clip-has-no"));
             return;
         }
         if !self.note.loaded {
-            ui.weak("Wczytywanie notatki…");
+            ui.weak(tr_ed("ed.loading-the-note"));
             return;
         }
         let before = self.note.text.clone();
@@ -996,7 +1022,7 @@ impl OrgUi {
             egui::TextEdit::multiline(&mut self.note.text)
                 .char_limit(MAX_NOTE)
                 .desired_rows(3)
-                .hint_text("notatka (zwykły tekst; zapisuje się sama)")
+                .hint_text(tr_ed("ed.note-plain-text-saves"))
                 .desired_width(f32::INFINITY),
         );
         if self.note.text != before {
@@ -1013,14 +1039,17 @@ impl OrgUi {
                 ui.ctx().request_repaint_after(left);
             }
         }
-        ui.weak(format!(
-            "{} / {MAX_NOTE} znaków{}",
-            self.note.text.chars().count(),
-            if self.note.changed_at.is_some() {
-                " · zapisywanie…"
-            } else {
-                ""
-            }
+        ui.weak(trf_ed(
+            "ed.characters",
+            &[
+                &self.note.text.chars().count(),
+                &MAX_NOTE,
+                &if self.note.changed_at.is_some() {
+                    " · zapisywanie…"
+                } else {
+                    ""
+                },
+            ],
         ));
     }
 

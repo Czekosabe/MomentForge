@@ -1132,6 +1132,10 @@ mod live_feed {
     /// What a test source observed on its own clock (Task 028, L-226), shared with the test after the source was handed to the recorder.
     #[derive(Debug, Default, Clone)]
     pub struct FeedClock {
+        /// when `Recording` was announced (after `begin`)
+        pub recording_after_begin: Option<Duration>,
+        /// a script that waits for `Recording` gave up
+        pub never_announced: bool,
         /// when (after `begin`) the source first saw the encoder's output file non-empty - the same readiness signal the writer uses to start the clock
         pub ready_after_begin: Option<Duration>,
         /// when (after `begin`) the source reported its end
@@ -1188,6 +1192,9 @@ mod live_feed {
         part.is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
     }
 
+    /// The safety limit of a script that waits for `Recording`: past it (after `begin`) the source ends and [`FeedClock::never_announced`] fails the test.
+    pub const NEVER_ANNOUNCED: Duration = Duration::from_secs(15);
+
     /// A picture source that behaves like an animating window: at `hz` it produces a picture carrying the number of its own clock tick.
     pub struct TestFeed {
         pub binding: SourceBinding,
@@ -1198,6 +1205,11 @@ mod live_feed {
         /// writer's own readiness signal) instead of from `begin` - a scenario of the ACTIVE recording that does not depend on how long the encoder took to start
         ready_file: Option<PathBuf>,
         ready_at: Option<Duration>,
+        /// L-384: when set, the times of `script` are measured from the moment the recorder announced `Recording` (a scenario of the ACTIVE recording that
+        /// does not depend on how long the preparation took either). The source ends by itself, and says so, when that never comes ([`NEVER_ANNOUNCED`]).
+        from_recording: bool,
+        recording_at: Option<Duration>,
+        on_recording: Option<Box<dyn FnOnce() + Send>>,
         clock: Arc<Mutex<FeedClock>>,
         pool: Option<Arc<BufferPool>>,
         started: Option<Instant>,
@@ -1215,6 +1227,9 @@ mod live_feed {
                 enabled: true,
                 ready_file: None,
                 ready_at: None,
+                from_recording: false,
+                recording_at: None,
+                on_recording: None,
                 clock: Arc::new(Mutex::new(FeedClock::default())),
                 pool: None,
                 started: None,
@@ -1226,6 +1241,16 @@ mod live_feed {
         /// The script runs from the encoder's readiness (see `ready_file`); `part` is the recording's `.part` file.
         pub fn scripted_from_readiness(mut self, part: PathBuf) -> Self {
             self.ready_file = Some(part);
+            self
+        }
+        /// The script runs from the announcement of `Recording` (see `from_recording`); the pictures come from `begin` on, as always.
+        pub fn scripted_from_recording(mut self) -> Self {
+            self.from_recording = true;
+            self
+        }
+        /// Runs `f` once, when `Recording` is announced.
+        pub fn on_recording(mut self, f: impl FnOnce() + Send + 'static) -> Self {
+            self.on_recording = Some(Box::new(f));
             self
         }
         /// What the source observed; readable after the recording.
@@ -1257,7 +1282,15 @@ mod live_feed {
                     }
                 }
                 // the origin of the script: `begin`, or the encoder's readiness (no scripted event fires before readiness was seen)
-                let origin = if self.ready_file.is_some() {
+                let origin = if self.from_recording {
+                    if self.recording_at.is_none() && e >= NEVER_ANNOUNCED {
+                        if let Ok(mut c) = self.clock.lock() {
+                            c.never_announced = true;
+                        }
+                        return FeedEvent::End;
+                    }
+                    self.recording_at
+                } else if self.ready_file.is_some() {
                     self.ready_at
                 } else {
                     Some(Duration::ZERO)
@@ -1309,6 +1342,17 @@ mod live_feed {
         fn stats(&self) -> FeedStats {
             self.stats
         }
+        fn phase(&mut self, phase: recording_core::startup::StartupPhase, _since_start_us: u64) {
+            if phase == recording_core::startup::StartupPhase::Recording {
+                self.recording_at = self.started.map(|s| s.elapsed());
+                if let Ok(mut c) = self.clock.lock() {
+                    c.recording_after_begin = self.recording_at;
+                }
+                if let Some(f) = self.on_recording.take() {
+                    f();
+                }
+            }
+        }
     }
 
     pub fn binding() -> SourceBinding {
@@ -1354,6 +1398,8 @@ mod live_feed {
         pool: Option<Arc<BufferPool>>,
         started: Option<Instant>,
         stats: FeedStats,
+        /// L-371: the recorder's thread is stopped once, for this long, right after the recording was announced (this source runs on that thread)
+        stall_at_start: Option<Duration>,
     }
 
     /// The index rows of a numbered picture (the rows `fill_bgra` writes the number into; the rest of the picture does not depend on the number here).
@@ -1399,7 +1445,13 @@ mod live_feed {
                 pool: None,
                 started: None,
                 stats: FeedStats::default(),
+                stall_at_start: None,
             }
+        }
+        /// Stops the recorder's thread once for `ms` milliseconds right after the common time axis was published (a starved thread, L-371).
+        pub fn stalling_at_start_ms(mut self, ms: u64) -> Self {
+            self.stall_at_start = Some(Duration::from_millis(ms));
+            self
         }
         /// Draws picture `n` into `buf` (see `base`).
         fn draw(&mut self, buf: &mut [u8], n: u32) {
@@ -1450,6 +1502,13 @@ mod live_feed {
     impl FrameFeed for StampedFeed {
         fn binding(&self) -> SourceBinding {
             self.binding
+        }
+        fn phase(&mut self, phase: StartupPhase, _since_start_us: u64) {
+            if phase == StartupPhase::Recording
+                && let Some(d) = self.stall_at_start.take()
+            {
+                std::thread::sleep(d);
+            }
         }
         fn begin(&mut self, pool: Arc<BufferPool>) -> Result<(), recording_core::RecError> {
             if !self.local {
@@ -2087,24 +2146,29 @@ fn a_live_source_can_end_the_recording_early_and_the_file_has_exactly_that_lengt
         30.0,
         vec![(1500, live_feed::Script::End)],
     )
-    .scripted_from_readiness(c.part_path());
+    .scripted_from_readiness(c.part_path())
+    .scripted_from_recording();
     let clock = feed.clock();
     let r = live_feed::run(&c, feed);
     let k = clock.lock().map(|k| k.clone()).unwrap_or_default();
     println!(
-        "SYNTH|live-end|arm {} ms|ready seen {:?}|end {:?}|written {}|superseded {}|duplicated {}",
+        "SYNTH|live-end|arm {} ms|Recording {:?}|end {:?}|written {}|superseded {}|duplicated {}",
         r.arm_ms,
-        k.ready_after_begin,
+        k.recording_after_begin,
         k.end_after_begin,
         r.frames_written,
         r.frames_superseded,
         r.frames_duplicated
     );
     let seq = assert_early_end(&r, &c, &ffmpeg, &ffprobe);
-    // the scenario really started at readiness: the source saw the output file only after the recorder's clock was armed, and ended 1.5 s after that
+    // the source saw the output file only after the recorder's clock was armed; the scenario really started at the announcement and ended 1.5 s after it (L-384)
+    assert!(!k.never_announced, "{k:?}");
     let ready = k
         .ready_after_begin
         .expect("the source never saw the encoder ready");
+    let recording = k
+        .recording_after_begin
+        .expect("Recording was never announced");
     let end = k.end_after_begin.expect("the source never ended");
     // (`arm_ms` counts from just before `begin`, the source's clock from inside it: a preemption between the two shifts them apart, hence 50 ms of slack;
     // the source cannot see the output file earlier anyway - before arming it is called only until slot 0 exists, before the encoder has any input)
@@ -2112,7 +2176,8 @@ fn a_live_source_can_end_the_recording_early_and_the_file_has_exactly_that_lengt
         ready.as_millis() + 50 >= u128::from(r.arm_ms),
         "readiness seen before the clock was armed: {k:?} {r:?}"
     );
-    assert!(end >= ready + Duration::from_millis(1500), "{k:?}");
+    assert!(recording >= ready, "{k:?}");
+    assert!(end >= recording + Duration::from_millis(1500), "{k:?}");
     assert!(
         (20..=75).contains(&r.frames_written),
         "about 1.5 s of active recording: {}",
@@ -2218,7 +2283,7 @@ fn a_live_source_that_ends_while_the_clock_is_armed_gives_no_recording_and_no_fi
     );
 }
 
-/// Task 028, L-226: a controlled slow start (1.2 s) followed by an active recording that ends 1.5 s after readiness: the slow start costs nothing of the
+/// Task 028, L-226: a controlled slow start (1.2 s) followed by an active recording of 1.5 s (from the announcement): the slow start costs nothing of the
 /// active part. (The check that nothing from the start-up follows slot 0 is a guard, not the proof of the warm-up rules: this source is not read while the
 /// encoder starts and then jumps to its current tick, so it cannot offer start-up pictures; stale start-up pictures are covered by the `BacklogFeed` and
 /// `ArmingFeed` tests.)
@@ -2237,14 +2302,14 @@ fn after_a_slow_encoder_start_the_active_recording_is_complete_and_holds_nothing
         30.0,
         vec![(1500, live_feed::Script::End)],
     )
-    .scripted_from_readiness(c.part_path());
+    .scripted_from_recording();
     let clock = feed.clock();
     let r = live_feed::run(&c, feed);
     let k = clock.lock().map(|k| k.clone()).unwrap_or_default();
     println!(
-        "SYNTH|live-slow-start|arm {} ms|ready seen {:?}|end {:?}|written {}|warm {}|carried {}",
+        "SYNTH|live-slow-start|arm {} ms|Recording {:?}|end {:?}|written {}|warm {}|carried {}",
         r.arm_ms,
-        k.ready_after_begin,
+        k.recording_after_begin,
         k.end_after_begin,
         r.frames_written,
         r.warmup_discarded,
@@ -2255,6 +2320,7 @@ fn after_a_slow_encoder_start_the_active_recording_is_complete_and_holds_nothing
         r.arm_ms >= 1100,
         "the controlled slow start did not happen: {r:?}"
     );
+    assert!(!k.never_announced, "{k:?}");
     let seq = assert_early_end(&r, &c, &ffmpeg, &ffprobe);
     assert!(
         (20..=75).contains(&r.frames_written),
@@ -2603,6 +2669,70 @@ fn a_source_at_the_output_rate_never_gets_a_warm_up_picture_in_slot_1() {
     );
 }
 
+/// Slot 1 of a source at the output rate, with and without a stall of the recorder's thread right after the start (L-371): the file holds 90 pictures,
+/// slot 1 shows the first picture produced after the clock started (pictures 1..=`warmup_discarded` are all warm-up, so that one is the next number), no
+/// warm-up picture is carried and every delivery is accounted for. With `MF_TEST_TRACE` set, the per-picture trace is written there.
+fn fresh_slot_1(name: &str, stall_ms: u64) {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|{name}|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let trace = std::env::var_os("MF_TEST_TRACE").map(PathBuf::from);
+    if trace.is_some() {
+        recording_core::trace::enable(0, 100_000);
+    }
+    let s = Scratch::new(name);
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 90);
+    let mut feed = live_feed::StampedFeed::new(30.0, 400, 30_000, &[0], &[]);
+    if stall_ms > 0 {
+        feed = feed.stalling_at_start_ms(stall_ms);
+    }
+    let r = live_feed::run_stamped(&c, feed);
+    if let Some(p) = trace {
+        recording_core::trace::write_csv(&p).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_clean(&r);
+    assert_eq!(r.frames_written, 90, "{r:?}");
+    assert_every_delivery_accounted(&r);
+    assert_eq!(r.warmup_carried, 0, "a fresh picture was ready: {r:?}");
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    let seq: Vec<u32> = v.indices.iter().map(|i| i.expect("index")).collect();
+    println!(
+        "SYNTH|{name}|warmup_discarded={} carried={} superseded={} duplicated={} skipped={} offered={} written={}|first={:?}",
+        r.warmup_discarded,
+        r.warmup_carried,
+        r.frames_superseded,
+        r.frames_duplicated,
+        r.frames_skipped,
+        r.frames_offered,
+        r.frames_written,
+        seq.get(..8)
+    );
+    assert_eq!(seq[0], 0, "{seq:?}");
+    assert_eq!(u64::from(seq[1]), r.warmup_discarded + 1, "{seq:?} {r:?}");
+    assert!(seq.windows(2).all(|w| w[1] >= w[0]), "{seq:?}");
+    let missing: u32 = seq
+        .windows(2)
+        .skip(1)
+        .filter(|w| w[1] > w[0] + 1)
+        .map(|w| w[1] - w[0] - 1)
+        .sum();
+    assert!(
+        u64::from(missing) <= r.frames_superseded,
+        "{missing} {seq:?} {r:?}"
+    );
+}
+
+#[test]
+fn slot_1_of_an_undisturbed_start_shows_the_first_picture_after_the_clock_started() {
+    fresh_slot_1("l371-no-stall", 0);
+}
+
+#[test]
+fn a_stall_right_after_the_start_still_records_a_fresh_picture_in_slot_1() {
+    fresh_slot_1("l371-stall-175", 175);
+}
+
 /// L-223 after a slow start: a backlog of stale pictures (1..=5, all from before arming) is warm-up; when the window then stands still its NEWEST picture
 /// (5) is what it shows, so that one is recorded once as slot 1 - the older ones never.
 #[test]
@@ -2879,10 +3009,11 @@ mod startup_contract {
         fn stats(&self) -> FeedStats {
             self.inner.stats()
         }
-        fn phase(&mut self, phase: StartupPhase, _since_start_us: u64) {
+        fn phase(&mut self, phase: StartupPhase, since_start_us: u64) {
             if let (Some(b), Ok(mut l)) = (self.began, self.log.lock()) {
                 l.phases.push((phase, b.elapsed()));
             }
+            self.inner.phase(phase, since_start_us);
         }
     }
 
@@ -2914,7 +3045,8 @@ fn recording_is_announced_only_after_the_encoder_is_ready_and_the_time_axis_exis
         30.0,
         vec![(1500, live_feed::Script::End)],
     )
-    .scripted_from_readiness(c.part_path());
+    .scripted_from_recording();
+    let clock = inner.clock();
     let (feed, log) = startup_contract::PhaseFeed::new(inner);
     let r = startup_contract::run(&c, feed);
     let l = log.lock().map(|l| l.clone()).unwrap_or_default();
@@ -2923,6 +3055,9 @@ fn recording_is_announced_only_after_the_encoder_is_ready_and_the_time_axis_exis
         "SYNTH|startup-order|first picture {:?}|phases {:?}|startup {:?}|arm {} ms|wall {} ms|written {}",
         l.first_picture, l.phases, st, r.arm_ms, r.wall_ms, r.frames_written
     );
+    // L-384: the source ends 1.5 s after the announcement itself, however long the preparation took; without one, the safety limit fails the test
+    let k = clock.lock().map(|k| k.clone()).unwrap_or_default();
+    assert!(!k.never_announced, "Recording was never announced: {k:?}");
     assert_clean(&r);
     // the order of the contract, each phase exactly once
     assert_eq!(
@@ -3556,22 +3691,14 @@ fn a_failure_after_the_recording_began_keeps_the_material_recoverable() {
         30.0,
         vec![(1500, live_feed::Script::End)],
     )
-    .scripted_from_readiness(c.part_path());
-    let blocker = {
-        let (part, fin) = (c.part_path(), c.final_path());
-        std::thread::spawn(move || {
-            for _ in 0..400 {
-                if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
-                    std::thread::sleep(Duration::from_millis(500));
-                    let _ = std::fs::create_dir(&fin);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        })
-    };
+    .scripted_from_recording()
+    .on_recording({
+        let fin = c.final_path();
+        move || {
+            let _ = std::fs::create_dir(&fin);
+        }
+    });
     let r = live_feed::run(&c, feed);
-    let _ = blocker.join();
     assert!(r.startup.reached_recording(), "{r:?}");
     assert!(
         !r.finalized && r.fault.is_some(),
@@ -3672,5 +3799,891 @@ fn leftovers_of_a_session_that_never_recorded_are_never_rebuilt_into_a_clip() {
             lim
         )
         .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Task 057M (L-384): the beginning of a recording. The manifest that says "recording" is written, flushed and renamed between the encoder's readiness and
+// the announcement; each of these can take seconds on a busy disk. The source below runs on its OWN schedule (it never waits for the recorder), knows every
+// moment it produced a picture, and slows the disk - or stops the recorder's thread - at an exact step of the start-up (`FrameFeed::start_step`).
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+mod start_of_recording {
+    use super::*;
+    use recording_core::RecError;
+    use recording_core::audio::{AudioEvent, AudioFeed, AudioFeedStats, AudioPacket, CHANNELS};
+    use recording_core::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
+    use recording_core::session::SourceBinding;
+    use recording_core::startup::{StartStep, StartupPhase};
+    use recording_core::synthetic::{BLOCK, fill_bgra};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    /// Picture `n` is produced `n * PERIOD_US` after `begin` (30 pictures per second, the output rate of these tests).
+    pub const PERIOD_US: u64 = 33_333;
+    /// The window capture hands over at most this many finished pictures; while they wait, later ones are dropped (`OUT_CAPACITY` in `capture-win`).
+    const HELD: usize = 3;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Ends {
+        /// The user stops: seen at the next look at the source, whatever still waits in it.
+        Stop,
+        /// The source is over: what still waits in it comes first, then the end.
+        SourceEnd,
+        /// The source is lost and never comes back (the existing rule: grace period, then "source gone").
+        Lost,
+    }
+
+    /// Everything the source saw, on one monotonic clock; written in memory, read after the recording.
+    #[derive(Debug, Default, Clone)]
+    pub struct Seen {
+        pub began: Option<Instant>,
+        /// the step, when the recorder reached it, when its thread was let go on
+        pub steps: Vec<(StartStep, Instant, Instant)>,
+        pub phases: Vec<(StartupPhase, Instant)>,
+        /// when the end was due and when the recorder was told
+        pub end_due: Option<Instant>,
+        pub end_told: Option<Instant>,
+        /// the recorder was stopped a second time, while it waited for the axis
+        pub starved_again: bool,
+        /// the manifest when the recorder let the source go
+        pub manifest_at_release: Option<String>,
+        /// the newest picture the source produced
+        pub newest: u32,
+        /// pictures dropped at the source because its short queue was full
+        pub dropped: u64,
+        /// the longest time the recorder did not look at the source after `Recording` (attribution of a failure on a loaded machine)
+        pub max_gap: Duration,
+    }
+
+    impl Seen {
+        pub fn step(&self, s: StartStep) -> Option<Instant> {
+            self.steps.iter().find(|x| x.0 == s).map(|x| x.1)
+        }
+        pub fn recording(&self) -> Option<Instant> {
+            let mut p = self
+                .phases
+                .iter()
+                .filter(|x| x.0 == StartupPhase::Recording);
+            let at = p.next().map(|x| x.1);
+            assert!(p.next().is_none(), "Recording was announced twice");
+            at
+        }
+        /// The moment picture `n` was produced.
+        pub fn produced(&self, n: u32) -> Instant {
+            self.began.expect("the source never began")
+                + Duration::from_micros(u64::from(n) * PERIOD_US)
+        }
+    }
+
+    pub type StepHook = Box<dyn FnMut(StartStep) + Send>;
+
+    pub struct ScheduledFeed {
+        /// the disk work of this step takes this much longer
+        slow_disk: Option<(StartStep, Duration)>,
+        /// the recorder's thread does not run for this long when it reaches this step, and once more for 150 ms when it waits for the axis after it
+        starved: Option<(StartStep, Duration)>,
+        woke: Option<Instant>,
+        starve_again: bool,
+        /// the manifest to read when the recorder lets the source go (before the session is closed)
+        manifest: Option<PathBuf>,
+        /// (how, at which step the time starts, how long after it)
+        end: Option<(Ends, StartStep, Duration)>,
+        /// the window stands still from this long after this step
+        still: Option<(StartStep, Duration)>,
+        still_at: Option<Instant>,
+        hook: Option<StepHook>,
+        seen: Arc<Mutex<Seen>>,
+        next: u32,
+        waiting: VecDeque<u32>,
+        lost_told: bool,
+        last_look: Option<Instant>,
+        base: Vec<u8>,
+        pool: Option<Arc<BufferPool>>,
+        stats: FeedStats,
+    }
+
+    impl ScheduledFeed {
+        pub fn new() -> Self {
+            ScheduledFeed {
+                slow_disk: None,
+                starved: None,
+                woke: None,
+                starve_again: false,
+                manifest: None,
+                end: None,
+                still: None,
+                still_at: None,
+                hook: None,
+                seen: Arc::new(Mutex::new(Seen::default())),
+                next: 0,
+                waiting: VecDeque::new(),
+                lost_told: false,
+                last_look: None,
+                base: Vec::new(),
+                pool: None,
+                stats: FeedStats::default(),
+            }
+        }
+        pub fn slow_disk(mut self, at: StartStep, ms: u64) -> Self {
+            self.slow_disk = Some((at, Duration::from_millis(ms)));
+            self
+        }
+        pub fn starved(mut self, at: StartStep, ms: u64) -> Self {
+            self.starved = Some((at, Duration::from_millis(ms)));
+            self
+        }
+        pub fn still(mut self, from: StartStep, after_ms: u64) -> Self {
+            self.still = Some((from, Duration::from_millis(after_ms)));
+            self
+        }
+        pub fn ending(mut self, how: Ends, from: StartStep, after_ms: u64) -> Self {
+            self.end = Some((how, from, Duration::from_millis(after_ms)));
+            self
+        }
+        pub fn reading_at_release(mut self, manifest: PathBuf) -> Self {
+            self.manifest = Some(manifest);
+            self
+        }
+        /// Runs `hook` when the recorder reaches a step, before its delay.
+        pub fn hooked(mut self, hook: StepHook) -> Self {
+            self.hook = Some(hook);
+            self
+        }
+        pub fn seen(&self) -> Arc<Mutex<Seen>> {
+            Arc::clone(&self.seen)
+        }
+        fn with<T>(&self, f: impl FnOnce(&mut Seen) -> T) -> T {
+            f(&mut self.seen.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Drop for ScheduledFeed {
+        fn drop(&mut self) {
+            let text = self
+                .manifest
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok());
+            self.with(|s| s.manifest_at_release = text);
+        }
+    }
+
+    impl FrameFeed for ScheduledFeed {
+        fn binding(&self) -> SourceBinding {
+            live_feed::binding()
+        }
+        fn begin(&mut self, pool: Arc<BufferPool>) -> Result<(), RecError> {
+            self.base = vec![0u8; 640 * 360 * 4];
+            fill_bgra(&mut self.base, 640, 360, 0);
+            self.pool = Some(pool);
+            self.with(|s| s.began = Some(Instant::now()));
+            Ok(())
+        }
+        fn next(&mut self, timeout: Duration) -> FeedEvent {
+            let give_up = Instant::now() + timeout;
+            let (began, end_due, recording) = self.with(|s| {
+                (
+                    s.began,
+                    s.end_due,
+                    !s.phases.is_empty() && s.recording().is_some(),
+                )
+            });
+            let Some(began) = began else {
+                return FeedEvent::End;
+            };
+            if std::mem::take(&mut self.starve_again) {
+                assert!(!recording, "the second stop came too late");
+                std::thread::sleep(Duration::from_millis(150));
+                self.with(|s| s.starved_again = true);
+            }
+            if recording && let Some(l) = self.last_look {
+                let gap = l.elapsed();
+                self.with(|s| s.max_gap = s.max_gap.max(gap));
+            }
+            loop {
+                let now = Instant::now();
+                let over = end_due.is_some_and(|d| now >= d);
+                // what the source produced since the last look, on its own schedule (nothing after its end)
+                loop {
+                    let due = began + Duration::from_micros(u64::from(self.next) * PERIOD_US);
+                    if due > now
+                        || end_due.is_some_and(|d| due >= d)
+                        || self.still_at.is_some_and(|d| due >= d)
+                    {
+                        break;
+                    }
+                    self.with(|s| s.newest = self.next);
+                    if self.waiting.len() < HELD {
+                        self.waiting.push_back(self.next);
+                    } else {
+                        self.with(|s| s.dropped += 1);
+                    }
+                    self.next += 1;
+                }
+                let how = self.end.map(|e| e.0);
+                if over && (how == Some(Ends::Stop) || self.waiting.is_empty()) {
+                    match how {
+                        Some(Ends::Lost) if self.lost_told => {}
+                        Some(Ends::Lost) => {
+                            self.lost_told = true;
+                            self.with(|s| s.end_told = Some(Instant::now()));
+                            return FeedEvent::Lost;
+                        }
+                        _ => {
+                            self.with(|s| s.end_told = s.end_told.or(Some(Instant::now())));
+                            return FeedEvent::End;
+                        }
+                    }
+                }
+                if let (Some(n), Some(pool)) = (self.waiting.pop_front(), self.pool.as_ref()) {
+                    let mut buf = pool.take();
+                    buf.copy_from_slice(&self.base);
+                    fill_bgra(&mut buf[..640 * BLOCK * 2 * 4], 640, 2 * BLOCK, n);
+                    self.stats.delivered += 1;
+                    self.last_look = Some(Instant::now());
+                    // with the first fresh picture the source is empty: the axis is chosen, and the next look is the wait for it
+                    let produced = began + Duration::from_micros(u64::from(n) * PERIOD_US);
+                    if self
+                        .woke
+                        .is_some_and(|w| produced > w + Duration::from_millis(1))
+                    {
+                        self.woke = None;
+                        self.starve_again = true;
+                    }
+                    return FeedEvent::Picture {
+                        data: buf,
+                        at: Some(began + Duration::from_micros(u64::from(n) * PERIOD_US)),
+                    };
+                }
+                if Instant::now() >= give_up {
+                    self.last_look = Some(Instant::now());
+                    return FeedEvent::Idle;
+                }
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        }
+        fn stats(&self) -> FeedStats {
+            self.stats
+        }
+        fn phase(&mut self, phase: StartupPhase, _since_start_us: u64) {
+            self.with(|s| s.phases.push((phase, Instant::now())));
+            self.last_look = None;
+        }
+        fn start_step(&mut self, step: StartStep) -> Duration {
+            let reached = Instant::now();
+            if let Some((_, from, after)) = self.end
+                && from == step
+            {
+                self.with(|s| s.end_due = Some(reached + after));
+            }
+            if let Some((from, after)) = self.still
+                && from == step
+            {
+                self.still_at = Some(reached + after);
+            }
+            if let Some(h) = self.hook.as_mut() {
+                h(step);
+            }
+            if let Some((at, d)) = self.starved
+                && at == step
+            {
+                std::thread::sleep(d);
+                self.woke = Some(Instant::now());
+            }
+            self.with(|s| s.steps.push((step, reached, Instant::now())));
+            match self.slow_disk {
+                Some((at, d)) if at == step => d,
+                _ => Duration::ZERO,
+            }
+        }
+    }
+
+    /// An audio source with its own thread of the recorder (it is placed against the published origin, not generated from the written pictures): silence with
+    /// a 5 ms burst at every whole second after `anchor`, in 10 ms packets stamped with the moment they were recorded.
+    pub struct ClickFeed {
+        anchor: Instant,
+        /// `anchor`, for the test
+        began: Arc<Mutex<Option<Instant>>>,
+        packet: u64,
+        stopped: bool,
+        stats: AudioFeedStats,
+    }
+
+    impl ClickFeed {
+        pub fn new() -> Self {
+            ClickFeed {
+                anchor: Instant::now(),
+                began: Arc::new(Mutex::new(None)),
+                packet: 0,
+                stopped: false,
+                stats: AudioFeedStats::default(),
+            }
+        }
+        /// When the source started (its clicks sound at every whole second after it).
+        pub fn began(&self) -> Arc<Mutex<Option<Instant>>> {
+            Arc::clone(&self.began)
+        }
+    }
+
+    impl AudioFeed for ClickFeed {
+        fn label(&self) -> String {
+            "clicks".into()
+        }
+        fn begin(&mut self) -> Result<(), RecError> {
+            self.anchor = Instant::now();
+            *self.began.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.anchor);
+            Ok(())
+        }
+        fn next(&mut self, _timeout: Duration) -> AudioEvent {
+            const FRAMES: u64 = 480;
+            let at = self.anchor + Duration::from_millis(self.packet * 10);
+            if self.stopped {
+                return AudioEvent::End;
+            }
+            if at + Duration::from_millis(10) > Instant::now() {
+                return AudioEvent::Idle;
+            }
+            let burst = self.packet > 0 && self.packet.is_multiple_of(100);
+            let channels = usize::try_from(CHANNELS).unwrap_or(2);
+            let samples = (0..FRAMES as usize * channels)
+                .map(|i| match i / channels {
+                    f if burst && f < 240 => {
+                        if (f / 4).is_multiple_of(2) {
+                            24_000
+                        } else {
+                            -24_000
+                        }
+                    }
+                    _ => 0,
+                })
+                .collect();
+            let p = AudioPacket {
+                frames: FRAMES as u32,
+                samples,
+                at: Some(at),
+                device_position: self.packet * FRAMES,
+                ..AudioPacket::default()
+            };
+            self.packet += 1;
+            self.stats.packets += 1;
+            self.stats.frames += FRAMES;
+            AudioEvent::Packet(p)
+        }
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+        fn stats(&self) -> AudioFeedStats {
+            self.stats.clone()
+        }
+    }
+
+    /// What every slot from slot 1 on must show, from the SOURCE's schedule and the published axis only (never from the file or the recorder's counters):
+    /// the picture produced during the slot, otherwise (a window that stands still) the newest one before it. Slot `k` ends at `axis + k * 1/30 s`.
+    pub fn expected(produced_us: &[(i64, u32)], slots: usize) -> Vec<u32> {
+        (1..=slots as i64)
+            .map(|k| {
+                let (from, to) = ((k - 1) * 1_000_000 / 30, k * 1_000_000 / 30);
+                produced_us
+                    .iter()
+                    .find(|(t, _)| *t >= from && *t < to)
+                    .or_else(|| produced_us.iter().rev().find(|(t, _)| *t < from))
+                    .expect("no picture before the slot")
+                    .1
+            })
+            .collect()
+    }
+
+    /// The most pictures that may be missing (and the most extra repeats) at the beginning: the limit the start-up test has always had.
+    pub const MAX_MISSING: usize = 3;
+
+    /// Compares the beginning of a file (`seq`, slot 0 first) with what the source produced for it. Slot 0 is the declared priming picture: only older.
+    pub fn problems(seq: &[u32], expected: &[u32]) -> Vec<String> {
+        let mut out = Vec::new();
+        let n = expected.len();
+        if seq.len() <= n {
+            return vec![format!("only {} pictures", seq.len())];
+        }
+        let got = &seq[1..=n];
+        if seq[0] > expected[0] {
+            out.push(format!("slot 0 shows {} from after the start", seq[0]));
+        }
+        if got[0] != expected[0] {
+            out.push(format!("slot 1 shows {}, not {}", got[0], expected[0]));
+        }
+        if got.windows(2).any(|w| w[1] < w[0]) {
+            out.push("out of order".into());
+        }
+        let missing = expected
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .iter()
+            .filter(|e| !got.contains(e))
+            .count();
+        if missing > MAX_MISSING {
+            out.push(format!("{missing} pictures missing"));
+        }
+        let repeats = |s: &[u32]| s.windows(2).filter(|w| w[0] == w[1]).count();
+        let extra = repeats(got).saturating_sub(repeats(expected));
+        if extra > MAX_MISSING {
+            out.push(format!("{extra} extra repeats"));
+        }
+        if got.iter().any(|g| !expected.contains(g)) {
+            out.push("a picture that belongs to no slot of the beginning".into());
+        }
+        out
+    }
+}
+
+use recording_core::startup::StartStep;
+use start_of_recording::{ClickFeed, Ends, ScheduledFeed, Seen};
+
+/// The judge itself: it accepts a true beginning, a natural repeat of a still window and a few thinned pictures, and rejects a lost beginning and an artificial
+/// series of repeats - including the two that the three assertions on the sequence alone (length, distance to slot 0, `missing`) let through.
+#[test]
+fn the_check_of_the_beginning_finds_a_lost_start_and_artificial_repeats() {
+    use start_of_recording::{expected, problems};
+    // a source at the output rate: picture n at n * 33.333 ms - 1990 ms after the axis, so picture 60 is the first one after it
+    let moving: Vec<(i64, u32)> = (0..200i64)
+        .map(|n| (n * 33_333 - 1_990_000, n as u32))
+        .collect();
+    let want = expected(&moving, 15);
+    assert_eq!(want, (60..75).collect::<Vec<u32>>());
+    let file =
+        |tail: &[u32]| -> Vec<u32> { [0u32].into_iter().chain(tail.iter().copied()).collect() };
+    let good: Vec<u32> = (60..105).collect();
+    assert!(problems(&file(&good), &want).is_empty());
+    let old_assertions = |s: &[u32]| {
+        let missing: u32 = s[1..]
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0] + 1))
+            .sum();
+        s.len() >= 20 && s[1] >= s[0] + 25 && missing <= 3
+    };
+    // the first five pictures after the start are gone, and nothing in the sequence itself shows it
+    let lost: Vec<u32> = file(&(65..105).collect::<Vec<u32>>());
+    assert!(old_assertions(&lost) && !problems(&lost, &want).is_empty());
+    // five artificial repeats at the start
+    let frozen: Vec<u32> = file(&[&[60; 5][..], &good].concat());
+    assert!(old_assertions(&frozen) && !problems(&frozen, &want).is_empty());
+    // five lost in the middle, a stale picture in slot 1, disorder
+    let gap: Vec<u32> = file(&[&good[..4], &good[9..]].concat());
+    assert!(!problems(&gap, &want).is_empty());
+    assert!(!problems(&file(&[&[59][..], &good[1..]].concat()), &want).is_empty());
+    assert!(!problems(&file(&[&[60, 62, 61][..], &good[3..]].concat()), &want).is_empty());
+    // allowed as before: one picture thinned, the next one late by a repeat
+    assert!(problems(&file(&[&[60, 60][..], &good[2..]].concat()), &want).is_empty());
+    // a window that stands still and changes once: the repeats are the truth, not a fault
+    let still = [(-900_000i64, 7u32), (200_000, 8)];
+    let want = expected(&still, 15);
+    assert_eq!(want, [&[7; 6][..], &[8; 9]].concat());
+    assert!(problems(&file(&want), &want).is_empty());
+}
+
+fn read_seen(s: &std::sync::Mutex<Seen>) -> Seen {
+    s.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn signed_ms(from: std::time::Instant, to: std::time::Instant) -> f64 {
+    if to >= from {
+        (to - from).as_secs_f64() * 1e3
+    } else {
+        -((from - to).as_secs_f64() * 1e3)
+    }
+}
+
+/// One recording whose start-up is disturbed as `feed` says, for `held_ms` in all; the beginning of the finished file is compared with the source's own schedule. With
+/// `sound`, an independent audio source records at the same time and its clicks are compared with the pictures produced at the same moments.
+fn beginning_is_kept(name: &str, feed: ScheduledFeed, held_ms: u64, sound: bool) {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        println!("SYNTH|{name}|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let s = Scratch::new(name);
+    let mut c = live_feed::live_cfg(&ffmpeg, &s.0, if sound { 75 } else { 30 });
+    let seen = feed.seen();
+    let clicks = ClickFeed::new();
+    let sound_began = clicks.began();
+    let r = if sound {
+        c.audio_tracks = 1;
+        recording_core::pipeline::run_live_with_audio(&c, Box::new(feed), vec![Box::new(clicks)])
+    } else {
+        recording_core::pipeline::run_live(&c, Box::new(feed))
+    }
+    .unwrap_or_else(|e| panic!("{e}"));
+    let k = read_seen(&seen);
+    let v = video_facts(&ffmpeg, &ffprobe, &c.final_path()).unwrap_or_else(|e| panic!("{e}"));
+    let seq: Vec<u32> = v.indices.iter().map(|i| i.expect("index")).collect();
+    let axis = r.origin.expect("no time axis");
+    let told = k.recording().expect("Recording was never announced");
+    let published = k.step(StartStep::AxisPublished).expect("no axis step");
+    // the source's schedule relative to the axis (microseconds)
+    let schedule: Vec<(i64, u32)> = (0..=k.newest)
+        .map(|n| ((signed_ms(axis, k.produced(n)) * 1000.0) as i64, n))
+        .collect();
+    let want = start_of_recording::expected(&schedule, 15);
+    let found = start_of_recording::problems(&seq, &want);
+    println!(
+        "SYNTH|{name}|ready->axis {:.1} ms|axis value->published {:.1} ms|published->Recording {:.3} ms|longest gap after it {:?}|dropped at source {}|want {want:?}|got {:?}|{found:?}|{:?}",
+        signed_ms(k.phases[1].1, published),
+        signed_ms(axis, published),
+        signed_ms(published, told),
+        k.max_gap,
+        k.dropped,
+        &seq[..seq.len().min(16)],
+        r.startup
+    );
+    assert_clean(&r);
+    assert_eq!(k.starved_again, name == "start-starved", "{k:?}");
+    if held_ms > 0 {
+        // the controlled delay happened, and it lies in the preparation, never between the axis and the announcement
+        assert!(
+            signed_ms(k.phases[1].1, told) >= held_ms as f64,
+            "no delay: {k:?}"
+        );
+        assert!(
+            told - axis < Duration::from_millis(held_ms / 2),
+            "content was running for {:?} before Recording was announced",
+            told - axis
+        );
+    }
+    assert!(found.is_empty(), "{found:?}: want {want:?}, file {seq:?}");
+    assert_eq!(manifest_phase(&c), Phase::Recording);
+    if sound {
+        let clicks =
+            audio_clicks(&ffmpeg, &ffprobe, &c.final_path(), SR).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(clicks.len(), 1);
+        // both sources know the real moments of what they produced: pictures and sound are compared by those
+        let sound_began = sound_began
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("the sound source never began");
+        assert!(clicks[0].len() >= 2, "too few clicks: {clicks:?}");
+        for x in &clicks[0] {
+            // which second of the source is it? (the axis only selects the second; the comparison below does not use it)
+            let near = signed_ms(sound_began, axis) + x * 1e3;
+            let real = sound_began + Duration::from_secs((near / 1e3).round() as u64);
+            // the picture on screen when the click sounded: the newest one produced before it
+            let n = (0..=k.newest)
+                .take_while(|n| k.produced(*n) <= real)
+                .last()
+                .expect("picture");
+            let Some(slot) = seq.iter().position(|q| *q == n) else {
+                continue; // thinned (bounded by the check above) or beyond the end
+            };
+            let picture_age = signed_ms(k.produced(n), real);
+            let picture_at = v.pts[slot] * 1e3 + picture_age;
+            println!(
+                "SYNTH|{name}|click at {:.2} ms, its picture {n} at {picture_at:.2} ms",
+                x * 1e3
+            );
+            // a picture is shown when its slot has closed: 0..1 slot after it was produced (one more when it was carried); sound is exact
+            let late = picture_at - x * 1e3;
+            assert!(
+                (-MAX_AV_SKEW_MS..=2.0 * 33.4 + MAX_AV_SKEW_MS).contains(&late),
+                "sound and picture are {late:.1} ms apart"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_beginning_is_kept_when_the_start_is_undisturbed() {
+    beginning_is_kept("start-plain", ScheduledFeed::new(), 0, true);
+}
+
+#[test]
+fn the_beginning_is_kept_when_writing_the_manifest_is_slow() {
+    let feed = ScheduledFeed::new().slow_disk(StartStep::PrepareManifest, 2000);
+    beginning_is_kept("start-slow-write", feed, 2000, false);
+}
+
+#[test]
+fn the_beginning_and_the_sound_are_kept_when_renaming_the_manifest_is_slow() {
+    let feed = ScheduledFeed::new().slow_disk(StartStep::CommitManifest, 2000);
+    beginning_is_kept("start-slow-rename", feed, 2000, true);
+}
+
+/// The recorder's own thread does not run for two seconds right after the rename: the source's queue is full of old pictures and has dropped the newer ones.
+#[test]
+fn the_beginning_is_kept_when_the_recorder_does_not_run_just_before_the_axis() {
+    let feed = ScheduledFeed::new().starved(StartStep::ManifestCommitted, 2000);
+    beginning_is_kept("start-starved", feed, 2000, false);
+}
+
+/// A window that changes for the last time while the manifest is renamed and then stands still: the file shows that last change, not an older picture.
+#[test]
+fn the_last_change_of_a_window_that_stands_still_is_kept_when_the_disk_is_slow() {
+    let feed = ScheduledFeed::new()
+        .slow_disk(StartStep::CommitManifest, 2000)
+        .still(StartStep::CommitManifest, 1000);
+    beginning_is_kept("start-still", feed, 2000, false);
+}
+
+/// Every file of `from` as it is at this moment (what a crash here would leave on the disk).
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("the crash copy");
+    for e in std::fs::read_dir(from).expect("the crash copy").flatten() {
+        if e.metadata().is_ok_and(|m| m.is_file()) {
+            std::fs::copy(e.path(), to.join(e.file_name())).expect("the crash copy");
+        }
+    }
+}
+
+/// What a recovery would say about the unfinished file in `dir`: the phase of the manifest and the class of the file.
+fn after_a_crash(dir: &Path) -> (Phase, FileClass) {
+    let lim = LedgerLimits {
+        max_bytes: u64::MAX,
+        max_duration_ms: u64::MAX,
+    };
+    let (l, _) = SegmentLedger::load_manifest(&dir.join("manifest.txt"), lim)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let items = recovery::scan(dir, Some(&l)).expect("the crash copy");
+    assert_eq!(
+        items.len(),
+        1,
+        "only the unfinished file is media: {items:?}"
+    );
+    assert_eq!(items[0].file, "seg-000000.mp4.part");
+    (l.phase(), items[0].class)
+}
+
+/// The end of a session that comes while the manifest is written: `how`, due `after_ms` after the recorder reached `from`, with a slow disk at `slow`.
+fn ends_in_the_start(
+    name: &str,
+    how: Ends,
+    from: StartStep,
+    after_ms: u64,
+    slow: Option<(StartStep, u64)>,
+) -> Option<(SyntheticReport, Seen, SyntheticConfig, Scratch)> {
+    let Some((ffmpeg, _)) = tools() else {
+        println!("SYNTH|{name}|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return None;
+    };
+    let s = Scratch::new(name);
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 60);
+    let (dir, inside) = (s.0.clone(), s.0.join("crash"));
+    let mut feed = ScheduledFeed::new()
+        .ending(how, from, after_ms)
+        .reading_at_release(c.manifest_path())
+        .hooked(Box::new(move |step| match step {
+            StartStep::CommitManifest => copy_folder(&dir, &inside.join("before")),
+            StartStep::ManifestCommitted => copy_folder(&dir, &inside.join("after")),
+            _ => {}
+        }));
+    if let Some((at, ms)) = slow {
+        feed = feed.slow_disk(at, ms);
+    }
+    let seen = feed.seen();
+    let r =
+        recording_core::pipeline::run_live(&c, Box::new(feed)).unwrap_or_else(|e| panic!("{e}"));
+    let k = read_seen(&seen);
+    println!(
+        "SYNTH|{name}|{how:?}|due->told {:?} ms|Recording announced {}|axis {}|written {}|stop {:?}|fault {:?}|{:?}",
+        k.end_due.zip(k.end_told).map(|(a, b)| signed_ms(a, b)),
+        k.recording().is_some(),
+        r.origin.is_some(),
+        r.frames_written,
+        r.stop_reason,
+        r.fault,
+        r.startup
+    );
+    Some((r, k, c, s))
+}
+
+fn never_started(r: &SyntheticReport, k: &Seen, c: &SyntheticConfig) {
+    assert!(
+        k.end_told.is_some(),
+        "the recorder never saw the end: {k:?}"
+    );
+    assert!(
+        k.recording().is_none(),
+        "Recording was announced for a session that was over: {k:?}"
+    );
+    assert!(
+        r.origin.is_none(),
+        "a time axis was published for a session that was over: {r:?}"
+    );
+    assert_never_recorded(r, c);
+    assert_every_delivery_accounted(r);
+    assert!(
+        !c.manifest_path()
+            .with_file_name("manifest.txt.writing")
+            .exists()
+    );
+    // the recorder itself put the manifest back before it let the source go, long before the end of the session writes "never recorded"
+    let text = k.manifest_at_release.as_deref().expect("no manifest");
+    let lim = LedgerLimits {
+        max_bytes: u64::MAX,
+        max_duration_ms: u64::MAX,
+    };
+    let (at_release, _) = SegmentLedger::from_manifest(text, lim).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(at_release.phase(), Phase::Preparing, "{text}");
+}
+
+/// The race of a stop with the commit of the manifest: whatever was seen before the axis is published wins, the session never recorded and leaves no clip,
+/// although the disk already said "recording" for a moment. The copies made just before and just after the rename are what a crash there would leave.
+#[test]
+fn a_stop_while_the_manifest_is_renamed_never_becomes_a_recording() {
+    let Some((r, k, c, s)) = ends_in_the_start(
+        "start-stop-rename",
+        Ends::Stop,
+        StartStep::CommitManifest,
+        300,
+        Some((StartStep::CommitManifest, 1000)),
+    ) else {
+        return;
+    };
+    never_started(&r, &k, &c);
+    let crash = s.0.join("crash");
+    assert!(crash.join("before/manifest.txt.writing").exists());
+    assert_eq!(
+        after_a_crash(&crash.join("before")),
+        (Phase::Preparing, FileClass::PreparationOnly)
+    );
+    assert_eq!(
+        after_a_crash(&crash.join("after")),
+        (Phase::Recording, FileClass::Unfinished)
+    );
+}
+
+#[test]
+fn a_source_that_ends_while_the_manifest_is_written_never_becomes_a_recording() {
+    if let Some((r, k, c, _s)) = ends_in_the_start(
+        "start-end-write",
+        Ends::SourceEnd,
+        StartStep::PrepareManifest,
+        300,
+        Some((StartStep::PrepareManifest, 1000)),
+    ) {
+        never_started(&r, &k, &c);
+        assert!(
+            k.step(StartStep::CommitManifest).is_none(),
+            "the manifest said recording: {k:?}"
+        );
+    }
+}
+
+/// The last moment: the source is over right after the rename, before the announcement.
+#[test]
+fn a_source_that_ends_just_before_the_announcement_never_becomes_a_recording() {
+    if let Some((r, k, c, _s)) = ends_in_the_start(
+        "start-end-last",
+        Ends::SourceEnd,
+        StartStep::ManifestCommitted,
+        0,
+        None,
+    ) {
+        never_started(&r, &k, &c);
+    }
+}
+
+/// A LOSS in the same moment is not a stop: the rule of the preparation stays (the axis is published, the loss is passed on, the grace period runs out).
+#[test]
+fn a_source_lost_while_the_manifest_is_renamed_follows_the_rule_of_a_loss() {
+    if let Some((r, k, _c, _s)) = ends_in_the_start(
+        "start-loss-rename",
+        Ends::Lost,
+        StartStep::CommitManifest,
+        300,
+        Some((StartStep::CommitManifest, 1000)),
+    ) {
+        assert!(k.recording().is_some() && r.origin.is_some(), "{k:?}");
+        assert_eq!(r.stop_reason, Some(StopReason::SourceGone), "{r:?}");
+        assert_eq!(r.source_stats.losses, 1, "{r:?}");
+        assert_every_delivery_accounted(&r);
+    }
+}
+
+/// The temporary name of the manifest belongs to this session only: a file that is already there (somebody else's, or left by a crash) is never written over.
+#[test]
+fn a_foreign_file_under_the_temporary_name_of_the_manifest_is_never_overwritten() {
+    let s = Scratch::new("start-foreign");
+    std::fs::create_dir_all(&s.0).unwrap();
+    let foreign = s.0.join("manifest.txt.writing");
+    std::fs::write(&foreign, b"not ours").unwrap();
+    // (refused before any process is started: the encoder's path does not exist)
+    let c = live_feed::live_cfg(Path::new("no-such-encoder.exe"), &s.0, 60);
+    let e = recording_core::pipeline::run_live(&c, Box::new(ScheduledFeed::new()))
+        .expect_err("the folder is not empty");
+    assert!(e.to_string().contains("manifest.txt.writing"), "{e}");
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+    assert_eq!(std::fs::read_dir(&s.0).unwrap().count(), 1);
+}
+
+/// Preparing a manifest changes nothing that a recovery reads; only the commit does.
+#[test]
+fn a_prepared_manifest_replaces_the_real_one_only_when_it_is_committed() {
+    let s = Scratch::new("start-two-steps");
+    std::fs::create_dir_all(&s.0).unwrap();
+    let lim = LedgerLimits {
+        max_bytes: u64::MAX,
+        max_duration_ms: u64::MAX,
+    };
+    let path = s.0.join("manifest.txt");
+    let phase = || SegmentLedger::load_manifest(&path, lim).unwrap().0.phase();
+    let mut l = SegmentLedger::new(lim);
+    l.set_phase(Phase::Preparing);
+    l.save_manifest(&path, "s").unwrap();
+    l.set_phase(Phase::Recording);
+    let ready = l.prepare_manifest(&path, "s").unwrap();
+    assert_eq!(phase(), Phase::Preparing);
+    ready.commit().unwrap();
+    assert_eq!(phase(), Phase::Recording);
+    assert_eq!(
+        std::fs::read_dir(&s.0).unwrap().count(),
+        1,
+        "no temporary file is left"
+    );
+}
+
+/// The manifest cannot be replaced (another program holds it open without sharing its deletion): the start fails with a reason, nothing is announced, and the
+/// folder still says "preparing" - nothing in it can be rebuilt into a clip.
+#[test]
+fn a_manifest_that_cannot_be_replaced_ends_the_start_and_nothing_is_announced() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some((ffmpeg, _)) = tools() else {
+        println!("SYNTH|start-blocked|NOT RUN|the pinned FFmpeg is not in tools/ffmpeg-lgpl");
+        return;
+    };
+    let s = Scratch::new("start-blocked");
+    let c = live_feed::live_cfg(&ffmpeg, &s.0, 60);
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (keep, path) = (std::sync::Arc::clone(&held), c.manifest_path());
+    let feed = ScheduledFeed::new().hooked(Box::new(move |step| {
+        if step == StartStep::CommitManifest {
+            const FILE_SHARE_READ: u32 = 1;
+            *keep.lock().unwrap() = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+                .ok();
+        }
+    }));
+    let seen = feed.seen();
+    let r =
+        recording_core::pipeline::run_live(&c, Box::new(feed)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        held.lock().unwrap().take().is_some(),
+        "the manifest was never held"
+    );
+    let k = read_seen(&seen);
+    println!(
+        "SYNTH|start-blocked|fault {:?}|phases {:?}",
+        r.fault, k.phases
+    );
+    assert!(
+        r.fault
+            .as_deref()
+            .is_some_and(|f| f.contains("the manifest could not record the start")),
+        "{r:?}"
+    );
+    assert!(
+        k.recording().is_none() && r.origin.is_none() && !r.complete(),
+        "{r:?}"
+    );
+    assert!(!c.final_path().exists());
+    assert_eq!(
+        after_a_crash(&s.0),
+        (Phase::Preparing, FileClass::PreparationOnly)
     );
 }

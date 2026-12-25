@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{E_POINTER, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
@@ -20,21 +20,25 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIAdapter1, IDXGIDevice};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader,
-    IMFSourceReaderEx, MF_E_INVALIDSTREAMNUMBER, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaSource, IMFMediaType, IMFSample,
+    IMFSourceReader, IMFSourceReaderEx, MF_ACCESSMODE_READ, MF_BYTESTREAM_CONTENT_TYPE,
+    MF_E_INVALIDSTREAMNUMBER, MF_FILEFLAGS_ALLOW_WRITE_SHARING, MF_MT_ALL_SAMPLES_INDEPENDENT,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SA_D3D11_AWARE, MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFAudioFormat_Float, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
-    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_NV12,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_OBJECT_TYPE, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_PD_DURATION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_RESOLUTION_MEDIASOURCE, MF_SA_D3D11_AWARE,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_Float,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateFile, MFCreateMediaType,
+    MFCreateSourceReaderFromMediaSource, MFCreateSourceResolver, MFMediaType_Audio,
+    MFMediaType_Video, MFStartup, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
-use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::core::{GUID, IUnknown, Interface, PCWSTR, PWSTR, w};
+
+use crate::container::Container;
 
 /// `MF_SOURCE_READER_FIRST_VIDEO_STREAM` and friends (numeric values of the documented constants).
 const FIRST_VIDEO: u32 = 0xFFFF_FFFC;
@@ -250,14 +254,62 @@ pub(crate) fn open_reader_for_probe(path: &str) -> Result<IMFSourceReader, Strin
 }
 
 fn open_reader(path: &str, attrs: Option<&IMFAttributes>) -> Result<IMFSourceReader, String> {
-    // the Media Foundation source resolver leaks handles for every file it cannot identify (L-41): refuse unusable containers before it sees them
-    crate::container::quick_check(std::path::Path::new(path))
+    // files that are obviously not a usable container never reach Media Foundation (L-41); the check also says which container it is
+    let kind = crate::container::quick_check(std::path::Path::new(path))
         .map_err(|e| format!("open '{path}': {e}"))?;
     startup()?;
-    let w = wide(path);
-    // SAFETY: NUL-terminated wide string that outlives the call; `attrs` is a valid interface or None.
-    unsafe { MFCreateSourceReaderFromURL(PCWSTR(w.as_ptr()), attrs) }
-        .map_err(|e| err(&format!("open '{path}'"), &e))
+    let source = open_media_source(path, kind).map_err(|e| err(&format!("open '{path}'"), &e))?;
+    // SAFETY: valid media source; `attrs` is a valid interface or None. The reader shuts the source down when it is released (documented default).
+    unsafe { MFCreateSourceReaderFromMediaSource(&source, attrs) }.map_err(|e| {
+        // SAFETY: valid media source that no reader took over.
+        let _ = unsafe { source.Shutdown() };
+        err(&format!("open '{path}'"), &e)
+    })
+}
+
+/// Opens the media source with the ONE system module for the container that the header check found (L-381).
+///
+/// `MFCreateSourceReaderFromURL` tries every other installed module when the one for the file refuses it, and every MP4 that Media Foundation refused cost
+/// the process 4 handles for good (2 of them events of the system Matroska module). Here the content type is stated and the resolver may not try the
+/// others. The file name plays no part: an MP4 named `.avi` still opens. As before, a file that another program holds open for writing opens as well.
+fn open_media_source(path: &str, kind: Container) -> windows::core::Result<IMFMediaSource> {
+    let mime = match kind {
+        Container::Mp4 => w!("video/mp4"),
+        Container::Mkv => w!("video/x-matroska"),
+    };
+    let name = wide(path);
+    let mut object: Option<IUnknown> = None;
+    let mut object_type = MF_OBJECT_TYPE::default();
+    // SAFETY: NUL-terminated wide strings that outlive the calls, valid interfaces, live out-pointers. The byte stream is closed here when no source
+    // took it over; otherwise the source holds the last reference to it.
+    unsafe {
+        let stream = MFCreateFile(
+            MF_ACCESSMODE_READ,
+            MF_OPENMODE_FAIL_IF_NOT_EXIST,
+            MF_FILEFLAGS_ALLOW_WRITE_SHARING,
+            PCWSTR(name.as_ptr()),
+        )?;
+        let made = stream
+            .cast::<IMFAttributes>()
+            .and_then(|a| a.SetString(&MF_BYTESTREAM_CONTENT_TYPE, mime))
+            .and_then(|()| MFCreateSourceResolver())
+            .and_then(|r| {
+                r.CreateObjectFromByteStream(
+                    &stream,
+                    None,
+                    MF_RESOLUTION_MEDIASOURCE.0 as u32,
+                    None,
+                    &mut object_type,
+                    &mut object,
+                )
+            })
+            .and_then(|()| object.ok_or(windows::core::Error::from(E_POINTER)))
+            .and_then(|o| o.cast::<IMFMediaSource>());
+        if made.is_err() {
+            let _ = stream.Close();
+        }
+        made
+    }
 }
 
 fn native_info(index: u32, mt: &IMFMediaType) -> StreamInfo {

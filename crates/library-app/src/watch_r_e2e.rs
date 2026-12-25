@@ -122,7 +122,7 @@ fn opts(drop_events: bool) -> WatcherOptions {
 }
 
 fn handle_count() -> u32 {
-    crate::fswatch::process_handle_count()
+    crate::fswatch::process_handle_count().expect("handle count of the test process")
 }
 
 struct Env {

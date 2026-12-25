@@ -1,20 +1,28 @@
 //! Independent verification of finished clips by DECODING them (not by trusting the muxer's bookkeeping): the frame number and the marker of every decoded
 //! picture are read back from the cell bands that `synth` draws.
 
-use crate::synth::{BAND, CELL, FRAME_BITS, MARKER_BITS};
+use crate::synth::{
+    BAND, CELL, FRAME_BITS, MARKER_BITS, PatternVersion, V1_FRAME_BITS, decode_frame_word,
+};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameRead {
-    /// The frame number, `None` when the picture is not a numbered picture (the inverted band does not match).
+    /// The ABSOLUTE frame number, `None` when the picture is not a numbered picture (the inverted band does not match or, in v2, the CRC does not).
     pub index: Option<u32>,
+    /// The session id of the picture (v2 only; always `None` for v1 proofs).
+    pub session: Option<u8>,
     pub marker: Option<u32>,
 }
 
 fn read_band(luma: &[u8], stride: usize, row0: usize, bits: usize) -> Option<u32> {
-    let mut v = 0u32;
+    read_band_wide(luma, stride, row0, bits).map(|v| v as u32)
+}
+
+fn read_band_wide(luma: &[u8], stride: usize, row0: usize, bits: usize) -> Option<u64> {
+    let mut v = 0u64;
     for i in 0..bits {
         let x = i * CELL + CELL / 2;
         let top = luma[(row0 + BAND / 2) * stride + x] >= 128;
@@ -22,9 +30,46 @@ fn read_band(luma: &[u8], stride: usize, row0: usize, bits: usize) -> Option<u32
         if top == bottom {
             return None;
         }
-        v = (v << 1) | u32::from(top);
+        v = (v << 1) | u64::from(top);
     }
     Some(v)
+}
+
+/// Reads the frame word of the band at `row0` for the given pattern version: `(number, session)`.
+fn read_frame(luma: &[u8], stride: usize, version: PatternVersion) -> (Option<u32>, Option<u8>) {
+    match version {
+        PatternVersion::V1 => (read_band(luma, stride, 0, V1_FRAME_BITS), None),
+        PatternVersion::V2 => {
+            match read_band_wide(luma, stride, 0, FRAME_BITS).and_then(decode_frame_word) {
+                Some((n, s)) => (Some(n), Some(s)),
+                None => (None, None),
+            }
+        }
+    }
+}
+
+/// Reads the frame number, session and marker straight from an uncompressed BGRA picture (the generator's own output; no encoder involved).
+#[must_use]
+pub fn read_picture_bgra(bgra: &[u8], width: usize, version: PatternVersion) -> FrameRead {
+    let w = match version {
+        PatternVersion::V1 => V1_FRAME_BITS,
+        PatternVersion::V2 => FRAME_BITS,
+    }
+    .max(MARKER_BITS)
+        * CELL;
+    let h = 4 * BAND;
+    let mut luma = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            luma[y * w + x] = bgra[(y * width + x) * 4];
+        }
+    }
+    let (index, session) = read_frame(&luma, w, version);
+    FrameRead {
+        index,
+        session,
+        marker: read_band(&luma, w, 2 * BAND, MARKER_BITS),
+    }
 }
 
 /// Decodes every picture of the first video stream and reads its frame number and marker. Every decoded picture is returned (no frame is dropped or
@@ -33,6 +78,16 @@ pub fn read_frames(
     ffmpeg: &Path,
     clip: &Path,
     call_log: Option<&Path>,
+) -> Result<Vec<FrameRead>, String> {
+    read_frames_with(ffmpeg, clip, call_log, PatternVersion::V2)
+}
+
+/// [`read_frames`] for an explicit pattern generation (v1 for proofs recorded before Task 052).
+pub fn read_frames_with(
+    ffmpeg: &Path,
+    clip: &Path,
+    call_log: Option<&Path>,
+    version: PatternVersion,
 ) -> Result<Vec<FrameRead>, String> {
     if let Some(p) = call_log
         && let Ok(mut f) = std::fs::OpenOptions::new()
@@ -43,7 +98,12 @@ pub fn read_frames(
         let _ =
             std::io::Write::write_all(&mut f, b"{\"engine_call\":0,\"tag\":\"verify-decode\"}\n");
     }
-    let w = FRAME_BITS.max(MARKER_BITS) * CELL;
+    let w = match version {
+        PatternVersion::V1 => V1_FRAME_BITS,
+        PatternVersion::V2 => FRAME_BITS,
+    }
+    .max(MARKER_BITS)
+        * CELL;
     let h = 4 * BAND;
     let mut child = Command::new(ffmpeg)
         .args(["-v", "error", "-nostdin", "-i"])
@@ -71,8 +131,10 @@ pub fn read_frames(
         if got < buf.len() {
             break;
         }
+        let (index, session) = read_frame(&buf, w, version);
         frames.push(FrameRead {
-            index: read_band(&buf, w, 0, FRAME_BITS),
+            index,
+            session,
             marker: read_band(&buf, w, 2 * BAND, MARKER_BITS),
         });
     }
@@ -566,5 +628,249 @@ mod leak_tests {
         assert_eq!(off_window_peak(&pcm, 1, 0), 0, "own window: no leak");
         assert_eq!(off_window_peak(&pcm, 0, 0), 10_000, "foreign window: leak");
         assert_eq!(off_window_peak(&pcm, 2, 0), 10_000);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Expected content from INDEPENDENT data (Task 052/054): the expectation is computed from what was recorded at the time of the command (session id, first
+// accepted frame, number of frames), never from the report of the exporter under test. Numbers are ABSOLUTE and compared as such: a comparison modulo
+// anything would accept material that is older by exactly the modulus.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+/// A contiguous range of absolute frame numbers `[first, first + count)` of one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedFrames {
+    pub session: u8,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Position-wise comparison of a decoded sequence with an [`ExpectedFrames`] range. Every counter is a distinct failure class; `exact` means none of them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RangeCheck {
+    pub expected: u32,
+    pub decoded: usize,
+    /// Positions that hold exactly the expected number of the expected session.
+    pub in_place: usize,
+    /// Pictures that could not be read (damaged, scaled, not a numbered picture, wrong CRC) - never counted as correct.
+    pub unreadable: usize,
+    /// Pictures of another session.
+    pub foreign_session: usize,
+    /// Pictures older than the range (e.g. material older by 65 536 pictures substituted for the right one).
+    pub older: usize,
+    /// Pictures newer than the range.
+    pub newer: usize,
+    /// Pictures inside the range but at a wrong position (a skipped, repeated or swapped picture).
+    pub displaced: usize,
+    /// Expected numbers that appear nowhere.
+    pub missing: usize,
+    /// Numbers that appear more than once.
+    pub repeated: usize,
+    pub exact: bool,
+}
+
+#[must_use]
+pub fn check_range(frames: &[FrameRead], exp: ExpectedFrames) -> RangeCheck {
+    let mut c = RangeCheck {
+        expected: exp.count,
+        decoded: frames.len(),
+        ..RangeCheck::default()
+    };
+    let first = u64::from(exp.first);
+    let end = first + u64::from(exp.count);
+    let mut seen = vec![0u8; exp.count as usize];
+    for (pos, f) in frames.iter().enumerate() {
+        let (Some(i), Some(s)) = (f.index, f.session) else {
+            c.unreadable += 1;
+            continue;
+        };
+        if s != exp.session {
+            c.foreign_session += 1;
+            continue;
+        }
+        let i = u64::from(i);
+        if i < first {
+            c.older += 1;
+        } else if i >= end {
+            c.newer += 1;
+        } else {
+            let slot = (i - first) as usize;
+            seen[slot] = seen[slot].saturating_add(1);
+            if i - first == pos as u64 {
+                c.in_place += 1;
+            } else {
+                c.displaced += 1;
+            }
+        }
+    }
+    c.missing = seen.iter().filter(|v| **v == 0).count();
+    c.repeated = seen.iter().filter(|v| **v > 1).count();
+    c.exact = c.decoded == exp.count as usize
+        && c.in_place == exp.count as usize
+        && c.unreadable == 0
+        && c.foreign_session == 0;
+    c
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    use crate::synth::{NUMBER_LIMIT, decode_frame_word, encode_frame_word, frame_check};
+
+    fn seq(session: u8, first: u32, count: u32) -> Vec<FrameRead> {
+        (first..first + count)
+            .map(|n| FrameRead {
+                index: Some(n),
+                session: Some(session),
+                marker: Some(0),
+            })
+            .collect()
+    }
+    fn exp(session: u8, first: u32, count: u32) -> ExpectedFrames {
+        ExpectedFrames {
+            session,
+            first,
+            count,
+        }
+    }
+
+    /// Reproduction of the v1 defect (Task 054 pt 1): the old pattern wrote `n & 0xFFFF`, `check_sequence` expects `p + 1`, so the wrap shows as a false out-of-order picture, and
+    /// a picture older by 65 536 is indistinguishable from the right one. 65 536 pictures at 60 FPS = 1092.267 s = 18 min 12.27 s.
+    #[test]
+    fn the_v1_numbering_wraps_at_65536_and_looks_like_a_reordering_while_v2_does_not() {
+        let v1: Vec<FrameRead> = (65_534u32..65_540)
+            .map(|n| FrameRead {
+                index: Some(n & 0xFFFF),
+                session: None,
+                marker: Some(0),
+            })
+            .collect();
+        let s = check_sequence(&v1);
+        assert_eq!(
+            (s.gaps, s.out_of_order),
+            (0, 1),
+            "v1 reports a false reordering at the wrap: {s:?}"
+        );
+        assert!((65_536.0_f64 / 60.0 - 1092.2667).abs() < 1e-3);
+        assert_eq!(v1[2].index, Some(0), "number 65 536 reads as 0");
+        let v2 = seq(3, 65_534, 6);
+        assert_eq!(check_sequence(&v2).gaps, 0);
+    }
+
+    #[test]
+    fn the_frame_word_round_trips_across_the_old_wrap_the_end_of_eight_hours_and_the_limit() {
+        for n in (65_530u32..65_545)
+            .chain(1_727_990..1_728_010)
+            .chain((NUMBER_LIMIT as u32 - 5)..NUMBER_LIMIT as u32)
+            .chain([0, 1, 131_071, 131_072, 131_073])
+        {
+            for s in [1u8, 7, 255] {
+                assert_eq!(
+                    decode_frame_word(encode_frame_word(n, s)),
+                    Some((n, s)),
+                    "n={n} s={s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_numbers_that_agree_modulo_65536_have_different_words() {
+        for n in [0u32, 1, 65_534, 65_535, 1_000_000] {
+            assert_ne!(
+                encode_frame_word(n, 5),
+                encode_frame_word(n + 65_536, 5),
+                "n={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_single_bit_flip_of_the_word_is_rejected() {
+        let w = encode_frame_word(1_234_567, 9);
+        for bit in 0..40 {
+            assert_eq!(
+                decode_frame_word(w ^ (1u64 << bit)),
+                None,
+                "flipped bit {bit} was accepted"
+            );
+        }
+        assert_eq!(frame_check(0, 0), 0);
+    }
+
+    #[test]
+    fn a_clean_sequence_across_the_old_wrap_is_exact() {
+        let c = check_range(&seq(3, 65_534, 5), exp(3, 65_534, 5));
+        assert!(c.exact, "{c:?}");
+    }
+
+    #[test]
+    fn a_missing_picture_is_found() {
+        let mut f = seq(3, 65_534, 5);
+        f.remove(2);
+        let c = check_range(&f, exp(3, 65_534, 5));
+        assert!(!c.exact && c.missing == 1 && c.decoded == 4, "{c:?}");
+    }
+
+    #[test]
+    fn a_repeated_picture_and_a_swap_are_found() {
+        let mut f = seq(3, 100, 5);
+        f[3] = f[2];
+        let c = check_range(&f, exp(3, 100, 5));
+        assert!(!c.exact && c.repeated == 1 && c.missing == 1, "{c:?}");
+        let mut f = seq(3, 100, 5);
+        f.swap(1, 3);
+        let c = check_range(&f, exp(3, 100, 5));
+        assert!(!c.exact && c.displaced == 2 && c.missing == 0, "{c:?}");
+    }
+
+    #[test]
+    fn material_older_by_exactly_65536_pictures_is_not_accepted() {
+        // what a comparison modulo 65 536 (the v1 weakness) would have called correct
+        let mut f = seq(3, 70_000, 5);
+        f[2].index = Some(70_002 - 65_536);
+        let c = check_range(&f, exp(3, 70_000, 5));
+        assert!(!c.exact && c.older == 1 && c.missing == 1, "{c:?}");
+    }
+
+    #[test]
+    fn a_picture_of_another_session_and_an_unreadable_picture_are_not_correct() {
+        let mut f = seq(3, 10, 4);
+        f[1].session = Some(4);
+        f[2] = FrameRead {
+            index: None,
+            session: None,
+            marker: None,
+        };
+        let c = check_range(&f, exp(3, 10, 4));
+        assert!(
+            !c.exact && c.foreign_session == 1 && c.unreadable == 1 && c.missing == 2,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn a_shifted_range_with_a_consistent_report_is_still_wrong() {
+        // the file and the report move together by 7 pictures: the expectation comes from the independent record
+        let f = seq(3, 507, 20);
+        let c = check_range(&f, exp(3, 500, 20));
+        assert!(
+            !c.exact && c.in_place == 0 && c.newer == 7 && c.missing == 7,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn the_middle_of_a_clip_cut_out_is_found_as_a_count_and_position_error() {
+        let mut f = seq(3, 0, 100);
+        f.drain(40..60);
+        let c = check_range(&f, exp(3, 0, 100));
+        assert!(!c.exact && c.missing == 20 && c.displaced == 40, "{c:?}");
+    }
+
+    #[test]
+    fn a_picture_count_that_is_too_long_is_not_exact() {
+        let c = check_range(&seq(3, 0, 11), exp(3, 0, 10));
+        assert!(!c.exact && c.newer == 1, "{c:?}");
     }
 }

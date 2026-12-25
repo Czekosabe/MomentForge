@@ -16,11 +16,11 @@ use crate::audio::{self, AudioFeed, AudioTrackReport, TrackControl};
 use crate::encode::{EncoderConfig, MuxSpec, VideoEncoder, VideoEncoderKind, mux_segment};
 use crate::feed::{BufferPool, FeedEvent, FeedStats, FrameFeed};
 use crate::queue::{BoundedQueue, OverflowPolicy, PopResult, PushResult, QueueStats};
-use crate::segments::{LedgerLimits, Phase, SegmentLedger};
+use crate::segments::{LedgerLimits, Phase, PreparedManifest, SegmentLedger, writing_path};
 use crate::session::{
     Event, Session, SessionPolicy, SourceBinding, SourceStats, State, StopReason,
 };
-use crate::startup::{self, Mark, StartupClock, StartupPhase, StartupReport};
+use crate::startup::{self, Mark, StartStep, StartupClock, StartupPhase, StartupReport};
 use crate::synthetic::{self, ToneTrack};
 use crate::time::Fps;
 use crate::trace::{self, Stage};
@@ -428,6 +428,7 @@ fn run_inner(
         cfg.part_path(),
         cfg.final_path(),
         cfg.manifest_path(),
+        writing_path(&cfg.manifest_path())?,
         fmt_path.clone(),
     ]
     .into_iter()
@@ -506,6 +507,9 @@ fn run_inner(
             let _ = fs::remove_file(q);
         }
         let _ = fs::remove_file(cfg.manifest_path());
+        if let Ok(tmp) = writing_path(&cfg.manifest_path()) {
+            let _ = fs::remove_file(tmp); // (was not there when this call began)
+        }
     };
     if let Err(e) = session.apply(Event::Arm(source), 0) {
         stop_audio(&mut audio_feeds);
@@ -1345,15 +1349,57 @@ fn send_important(ctl_tx: &mpsc::SyncSender<Ctl>, stop: &AtomicBool, msg: Ctl) {
     }
 }
 
-/// Rewrites the manifest of a live session once the time axis exists: the phase line disappears (a manifest without it means "recording").
-fn mark_recording(cfg: &SyntheticConfig) -> Result<(), RecError> {
+/// Remembers a loss (`None`) or a return of the source seen before the clock runs; bounded: beyond 32 the oldest goes.
+fn note(early: &mut Vec<Option<SourceBinding>>, e: Option<SourceBinding>) {
+    if early.len() >= 32 {
+        early.remove(0);
+    }
+    early.push(e);
+}
+
+/// Does `work` (the disk's part of the start-up, which can take seconds on a busy machine) on a short-lived thread and reads the source meanwhile: its pictures
+/// are warm-up, an end is remembered. Returns when the work is done, whatever the source does.
+fn while_reading<T: Send>(
+    feed: &mut dyn FrameFeed,
+    stop: &AtomicBool,
+    ended: &mut bool,
+    early: &mut Vec<Option<SourceBinding>>,
+    warm: &mut WarmUp,
+    pool: &BufferPool,
+    work: impl FnOnce() -> Result<T, RecError> + Send,
+) -> Result<T, RecError> {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new()
+            .name("mf-manifest".into())
+            .spawn_scoped(s, work)?;
+        while !worker.is_finished() {
+            if *ended || stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            match feed.next(Duration::from_millis(2)) {
+                FeedEvent::Picture { data, at } => warm.discard(data, at, pool),
+                FeedEvent::End => *ended = true,
+                FeedEvent::Lost => note(early, None),
+                FeedEvent::Returned(b) => note(early, Some(b)),
+                FeedEvent::Idle => {}
+            }
+        }
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(RecError("the manifest thread panicked".into())))
+    })
+}
+
+/// Prepares the manifest of a live session with another phase (`Recording`: the phase line disappears, a manifest without it means "recording").
+fn manifest_with_phase(cfg: &SyntheticConfig, phase: Phase) -> Result<PreparedManifest, RecError> {
     let limits = LedgerLimits {
         max_bytes: u64::MAX,
         max_duration_ms: u64::MAX,
     };
     let (mut ledger, session) = SegmentLedger::load_manifest(&cfg.manifest_path(), limits)?;
-    ledger.set_phase(Phase::Recording);
-    ledger.save_manifest(&cfg.manifest_path(), &session)
+    ledger.set_phase(phase);
+    ledger.prepare_manifest(&cfg.manifest_path(), &session)
 }
 
 /// The producer of a live source: it acts as the CFR clock. The first picture is slot 0 and is handed to the encoder at once (the helper opens when it
@@ -1390,13 +1436,7 @@ fn live_producer(
     clock.mark(Mark::Begin);
     // What the source reports before the clock runs (while the first picture is awaited, the encoder opens and the phase is found) is NOT dropped: it is
     // forwarded to the session as soon as the timeline exists (None = source lost, Some(b) = a source with binding b is visible). Bounded: only the last 32 count.
-    let mut early: Vec<Option<crate::session::SourceBinding>> = Vec::new();
-    let note = |early: &mut Vec<Option<crate::session::SourceBinding>>, e: Option<_>| {
-        if early.len() >= 32 {
-            early.remove(0);
-        }
-        early.push(e);
-    };
+    let mut early: Vec<Option<SourceBinding>> = Vec::new();
     // slot 0: the first picture that arrives
     let first = loop {
         if stop.load(Ordering::Relaxed) {
@@ -1479,6 +1519,35 @@ fn live_producer(
     }
     if ready.load(Ordering::Relaxed) {
         feed.phase(StartupPhase::EncoderReady, clock.elapsed_us());
+    }
+    // The manifest that says "recording" is written and flushed NOW, under its temporary name (L-384): a busy disk can take seconds for it, and that time
+    // belongs to the preparation. Were it spent after the time axis was chosen, the source's short queue would overflow and the beginning would be lost.
+    // The source is read all the while: its queue is short, and the last change of a window that then stands still must not be dropped in it.
+    let mut start_manifest = None;
+    if !ended {
+        let slow = feed.start_step(StartStep::PrepareManifest);
+        let written = while_reading(
+            feed.as_mut(),
+            stop,
+            &mut ended,
+            &mut early,
+            &mut warm,
+            &pool,
+            || {
+                std::thread::sleep(slow);
+                manifest_with_phase(cfg, Phase::Recording)
+            },
+        );
+        match written {
+            Ok(m) => start_manifest = Some(m),
+            Err(e) => {
+                out.error = Some(format!("the manifest could not record the start: {e}"));
+                planned.store(0, Ordering::Relaxed);
+                warm.release(&pool);
+                out.warmup_discarded = warm.discarded;
+                return finish(out, feed.as_ref());
+            }
+        }
     }
     let mut t0 = Instant::now();
     out.arm_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1577,7 +1646,8 @@ fn live_producer(
             }
         }
     }
-    if let Some(&(_, _, first_at, _)) = aligned.first() {
+    // the phase of the slot grid: how far after the first arrival the boundaries lie (modulo the slot length)
+    let grid = aligned.first().map(|&(_, _, first_at, _)| {
         let phases: Vec<u64> = aligned
             .iter()
             .map(|(_, _, a, _)| {
@@ -1585,51 +1655,135 @@ fn live_producer(
                     .unwrap_or(0)
             })
             .collect();
-        let theta = i128::from(boundary_phase_ns(&phases, dt_ns));
-        let elapsed = i128::try_from(first_at.elapsed().as_nanos()).unwrap_or(0);
-        let off = grid_offset_ns(elapsed, theta, i128::from(dt_ns));
-        t0 = if off >= 0 {
-            first_at + Duration::from_nanos(u64::try_from(off).unwrap_or(0))
-        } else {
-            first_at
-                .checked_sub(Duration::from_nanos(u64::try_from(-off).unwrap_or(0)))
-                .unwrap_or(first_at)
-        };
-        trace::emit(
-            Stage::Armed,
-            theta as i64,
-            aligned.len() as i64,
-            trace::since_epoch_ns(t0),
-            dt_ns as i64,
+        (first_at, boundary_phase_ns(&phases, dt_ns))
+    });
+    // They all lie before the axis chosen below: a picture produced BEFORE t0 belongs to no slot of the recording (slot 0 is the first picture, taken
+    // earlier); offering it would let it take slot 1 and leave a permanent one-slot carry that removes the smoothing margin (review of Task 028). Warm-up.
+    for (data, at, _, _) in aligned {
+        warm.discard(data, at, &pool);
+    }
+    // Commit first, choose the axis afterwards (L-384). The manifest says "recording" BEFORE anyone is told so (L-291): a crash from here on leaves
+    // material a recovery may rebuild. A manifest that cannot be replaced ends the start (nothing is announced; the session stays "preparing" and
+    // removes only its warm-up material). Not when the source ended or a stop came during the preparation: that session never recorded.
+    let mut committed = false;
+    let mut fresh: Vec<(Vec<u8>, Option<Instant>)> = Vec::new();
+    if !ended
+        && !stop.load(Ordering::Relaxed)
+        && let Some(m) = start_manifest.take()
+    {
+        let slow = feed.start_step(StartStep::CommitManifest);
+        let renamed = while_reading(
+            feed.as_mut(),
+            stop,
+            &mut ended,
+            &mut early,
+            &mut warm,
+            &pool,
+            || {
+                std::thread::sleep(slow);
+                m.commit()
+            },
         );
-        // what was seen while the phase was found: a picture produced BEFORE t0 belongs to no slot of the recording (slot 0 is the first picture, taken earlier);
-        // offering it would let it take slot 1 and leave a permanent one-slot carry that removes the smoothing margin (review of Task 028). It is warm-up (counted).
-        for (data, at, _, _) in aligned {
-            if at.is_some_and(|a| a < t0) {
+        if let Err(e) = renamed {
+            out.error = Some(format!("the manifest could not record the start: {e}"));
+            planned.store(0, Ordering::Relaxed);
+            warm.release(&pool);
+            out.warmup_discarded = warm.discarded;
+            out.identical_merged = align_merged;
+            return finish(out, feed.as_ref());
+        }
+        committed = true;
+        std::thread::sleep(feed.start_step(StartStep::ManifestCommitted));
+        // The axis is the next boundary of the grid AFTER the source was emptied. Not the slot that is open now: if this thread did not run for a while, the
+        // source's short queue was full of old pictures and dropped the first ones of that slot. When the thread wakes up more than a slot after the chosen
+        // boundary, the same may have happened again: another boundary is chosen (bounded).
+        for _ in 0..AXIS_ATTEMPTS {
+            for (data, at) in fresh.drain(..) {
                 warm.discard(data, at, &pool);
-            } else {
-                slots.offer(data, at, &pool, &mut out.superseded);
+            }
+            // empty: a picture produced after this look began, or a source that has nothing (a stale one means more may still be on their way through the
+            // source's own stages; a window that stands still delivers no fresh one, and then nothing is being dropped either: 100 ms are enough)
+            let look = Instant::now();
+            let mut stale = false;
+            while !ended
+                && !stop.load(Ordering::Relaxed)
+                && look.elapsed() < Duration::from_millis(100)
+            {
+                match feed.next(Duration::from_millis(8)) {
+                    FeedEvent::Picture { data, at } => {
+                        let new = at.is_some_and(|a| a >= look);
+                        stale |= at.is_some();
+                        warm.discard(data, at, &pool);
+                        if new {
+                            break;
+                        }
+                    }
+                    FeedEvent::Idle if !stale => break,
+                    FeedEvent::Idle => {}
+                    FeedEvent::End => ended = true,
+                    FeedEvent::Lost => note(&mut early, None),
+                    FeedEvent::Returned(b) => note(&mut early, Some(b)),
+                }
+            }
+            t0 = Instant::now();
+            if let Some((first_at, theta)) = grid {
+                let elapsed = i128::try_from(first_at.elapsed().as_nanos()).unwrap_or(0);
+                let off = next_boundary_ns(elapsed, i128::from(theta), i128::from(dt_ns));
+                t0 = first_at + Duration::from_nanos(u64::try_from(off).unwrap_or(0));
+            }
+            // wait for it, still reading: an end or a stop up to the last moment means that the session never recorded. The last read comes after t0.
+            let mut waiting = true;
+            while waiting && !ended && !stop.load(Ordering::Relaxed) {
+                let left = t0.saturating_duration_since(Instant::now());
+                waiting = !left.is_zero();
+                match feed.next(left.min(Duration::from_millis(5))) {
+                    FeedEvent::Picture { data, at } => {
+                        // of a source without stamps the moment the picture was received decides
+                        if at.unwrap_or_else(Instant::now) < t0 {
+                            warm.discard(data, at, &pool);
+                        } else {
+                            fresh.push((data, at));
+                        }
+                    }
+                    FeedEvent::End => ended = true,
+                    FeedEvent::Lost => note(&mut early, None),
+                    FeedEvent::Returned(b) => note(&mut early, Some(b)),
+                    FeedEvent::Idle => {}
+                }
+            }
+            if ended || stop.load(Ordering::Relaxed) || t0.elapsed() <= Duration::from_nanos(dt_ns)
+            {
+                break;
             }
         }
     }
-    // slot 0 of the output is at t0: the origin of the captured audio tracks (Task 029). Published only when the helper proved itself ready: a source that
-    // ENDS during the preparation never got a common time axis (independent review of Task 041, M1)
-    if ready.load(Ordering::Relaxed) {
+    let records = committed && !ended && !stop.load(Ordering::Relaxed);
+    if records {
+        trace::emit(
+            Stage::Armed,
+            grid.map_or(0, |g| g.1 as i64),
+            fresh.len() as i64,
+            trace::since_epoch_ns(t0),
+            dt_ns as i64,
+        );
+        // Start-up phase 4 (ADR 0071): slot 0 of the output is at t0, the origin of the captured audio tracks (Task 029); content is kept against it from
+        // here. This (and not the first picture of the source, not the start of the helper process, not the wait for the pipe) is the moment the session
+        // may be called "recording", and nothing that can wait stands between the two.
         let _ = origin.set(t0);
-    }
-    // Start-up phase 4 (ADR 0071): the common time axis exists - the audio origin is published and content is kept against it from here. This (and not the
-    // first picture of the source, not the start of the helper process, not the wait for the pipe) is the moment the session may be called "recording".
-    // Not announced when the source ended or a stop came during the preparation: that session never recorded.
-    if !ended && !stop.load(Ordering::Relaxed) {
-        // the manifest says "recording" BEFORE anyone is told so (L-291): a crash from here on leaves material a recovery may rebuild. A manifest that
-        // cannot be written ends the start (nothing is announced; the session stays "preparing" and removes only its warm-up material).
-        if let Err(e) = mark_recording(cfg) {
-            out.error = Some(format!("the manifest could not record the start: {e}"));
-            planned.store(0, Ordering::Relaxed);
-            return finish(out, feed.as_ref());
-        }
         clock.mark(Mark::T0Published);
+        let _ = feed.start_step(StartStep::AxisPublished);
         feed.phase(StartupPhase::Recording, clock.elapsed_us());
+    } else if committed {
+        // the disk says "recording" for a session that never will: put it back at once, not only when the encoder has finished (a crash in between must not
+        // leave warm-up material that looks like a recording). Should this fail, the end of the session writes "never recorded" again.
+        let _ = manifest_with_phase(cfg, Phase::Preparing).and_then(PreparedManifest::commit);
+    }
+    for (data, at) in fresh {
+        if records {
+            slots.offer(data, at, &pool, &mut out.superseded);
+        } else {
+            warm.discard(data, at, &pool);
+        }
     }
     let total = cfg.total_frames;
     let mut k = 1u64;
@@ -1645,6 +1799,7 @@ fn live_producer(
             Some(b) => send_important(ctl_tx, stop, Ctl::Returned(b, ms(1))),
         }
     }
+    slots.open_first_slot(t0, cfg.fps);
     while k < total && !ended {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1658,7 +1813,15 @@ fn live_producer(
             }
             match feed.next((deadline - now).min(Duration::from_millis(5))) {
                 FeedEvent::Picture { data, at } => {
-                    slots.offer(data, at, &pool, &mut out.superseded);
+                    offer_live(
+                        &mut slots,
+                        &mut warm,
+                        &mut slot0,
+                        data,
+                        at,
+                        &pool,
+                        &mut out.superseded,
+                    );
                 }
                 FeedEvent::Lost => {
                     ever_lost = true;
@@ -1681,7 +1844,15 @@ fn live_producer(
             for _ in 0..16 {
                 match feed.next(Duration::ZERO) {
                     FeedEvent::Picture { data, at } => {
-                        slots.offer(data, at, &pool, &mut out.superseded);
+                        offer_live(
+                            &mut slots,
+                            &mut warm,
+                            &mut slot0,
+                            data,
+                            at,
+                            &pool,
+                            &mut out.superseded,
+                        );
                     }
                     FeedEvent::Lost => {
                         ever_lost = true;
@@ -1702,33 +1873,10 @@ fn live_producer(
             break;
         }
         if k == 1 {
-            // L-223: slot 1 shows the source as it was when the clock started. When no picture produced after arming is ready for it, that is the newest
-            // warm-up picture - unless it shows slot 0 again (then the writer's repeat is exactly right). Used at most once; it fills a slot that would
-            // otherwise be a repeat, so it adds no carry that would not happen anyway (D-171). If the queue already holds MAX_PENDING later pictures, it
-            // is MAX_PENDING + 1 only until `close_slot` below takes this one. Known limit (review, round 4): a stale picture (`at` < t0) that reaches
-            // the slot loop only after the drain and the alignment (a backlog longer than ~750 ms) is ready for slot 1 and wins over this one - as before.
-            if let Some(w) = warm.take() {
-                let fp = fingerprint(&w, cfg.width * 4);
-                if slots.ready_before(deadline) == 0 && (fp != slot0_fp || !dedup.same(&slot0, &w))
-                {
-                    if trace::enabled() {
-                        trace::emit(
-                            Stage::Offered,
-                            trace::picture_id(&w, cfg.width),
-                            k as i64,
-                            0,
-                            -1,
-                        );
-                    }
-                    slots.queue.push_front(Pending {
-                        data: w,
-                        at: None,
-                        fp,
-                    });
-                    out.warmup_carried = 1;
-                } else {
-                    warm.give_back(w, &pool);
-                }
+            if carry_warm_up(
+                &mut slots, &mut warm, &slot0, slot0_fp, &mut dedup, deadline, &pool,
+            ) {
+                out.warmup_carried = 1;
             }
             slot0.clear();
             slot0.shrink_to_fit();
@@ -1792,7 +1940,7 @@ fn live_producer(
     dedup.absorb(&slots.stats);
     dedup.retained_bytes = slots.last.capacity() as u64;
     out.dedup = dedup;
-    out.pending_at_end = slots.queue.len() as u64;
+    out.pending_at_end = slots.pending();
     finish(out, feed.as_ref())
 }
 
@@ -1814,6 +1962,14 @@ fn grid_offset_ns(elapsed: i128, theta: i128, dt: i128) -> i128 {
     let m = (elapsed - theta).div_euclid(dt);
     theta + m * dt
 }
+
+/// The first boundary of that grid after `elapsed`: where the time axis starts (L-384).
+fn next_boundary_ns(elapsed: i128, theta: i128, dt: i128) -> i128 {
+    grid_offset_ns(elapsed, theta, dt) + dt
+}
+
+/// How many times the start of the axis is chosen again when the recorder's thread did not run in time for it (L-384).
+const AXIS_ATTEMPTS: usize = 8;
 
 /// The phase (nanoseconds after the first arrival, modulo `dt_ns`) at which the slot boundaries are placed: the middle of the largest empty arc between
 /// the arrival phases on the circle of length `dt_ns`. One arrival (or none) gives the opposite side of the circle (the arrival in the middle of a slot).
@@ -1971,6 +2127,76 @@ impl WarmUp {
     }
 }
 
+/// L-223, decided once when slot 1 (the open slot of `slots`) is about to close at `deadline`: slot 1 shows the source as it was when the clock started. When
+/// no picture produced after arming is ready for it, that is the newest warm-up picture - unless it shows slot 0 again (then the writer's repeat is exactly
+/// right). Used at most once; it fills a slot that would otherwise be a repeat, so it adds no carry that would not happen anyway (D-171). If the queue already
+/// holds [`MAX_PENDING`] later pictures, it is one longer only until `close_slot` takes this one. Known limit (Task 028 review, round 4): a stale picture
+/// (`at` < t0) that reaches the slot loop only after the drain and the alignment (a backlog longer than ~750 ms) is ready for slot 1 and wins over this one.
+/// Returns whether the warm-up picture was carried; otherwise a held one is returned to the pool and counted.
+fn carry_warm_up(
+    slots: &mut Slots,
+    warm: &mut WarmUp,
+    slot0: &[u8],
+    slot0_fp: u64,
+    dedup: &mut DedupStats,
+    deadline: Instant,
+    pool: &BufferPool,
+) -> bool {
+    let Some(w) = warm.take() else {
+        return false;
+    };
+    let fp = fingerprint(&w, slots.width * 4);
+    if slots.ready_before(deadline) != 0 || (fp == slot0_fp && dedup.same(slot0, &w)) {
+        warm.give_back(w, pool);
+        return false;
+    }
+    if trace::enabled() {
+        trace::emit(
+            Stage::Offered,
+            trace::picture_id(&w, slots.width),
+            slots.slot as i64,
+            0,
+            -1,
+        );
+    }
+    slots.queue.push_front(Pending {
+        data: w,
+        at: None,
+        fp,
+    });
+    true
+}
+
+/// The intake of the slot stage once it runs: [`Slots::offer`], and when that set aside the only picture of slot 1 (L-371), the picture buffer that was kept
+/// only in case slot 1 had none of its own goes back to the pool - the newest warm-up picture (counted as discarded), or without one the copy of slot 0. So the
+/// number of live picture buffers does not grow and nothing new is allocated.
+/// While slot 1 is open, a picture from before the axis is still warm-up: the source's own stages can hand one over a moment after the last look at them, and
+/// it must not take slot 1 from the first fresh one (L-384; before, a known limit of L-223).
+fn offer_live(
+    slots: &mut Slots,
+    warm: &mut WarmUp,
+    slot0: &mut Vec<u8>,
+    data: Vec<u8>,
+    at: Option<Instant>,
+    pool: &BufferPool,
+    superseded: &mut u64,
+) {
+    if slots.is_older_than_the_axis(at) {
+        if slots.held.is_some() {
+            warm.give_back(data, pool); // slot 1 has its own picture: nothing older is needed any more
+        } else {
+            warm.discard(data, at, pool);
+        }
+        return;
+    }
+    if slots.offer(data, at, pool, superseded) {
+        match warm.take() {
+            Some(w) => warm.give_back(w, pool),
+            None => pool.put(std::mem::take(slot0)),
+        }
+    }
+}
+
 /// One picture waiting for a slot.
 struct Pending {
     data: Vec<u8>,
@@ -1990,7 +2216,10 @@ struct Pending {
 ///  * a slot takes the OLDEST picture that was produced before it ended; a second picture of the same slot simply waits for the next slot (at most one
 ///    slot late, order preserved) instead of being thrown away;
 ///  * only when MORE THAN TWO different pictures are ready for one slot (the source is faster than the output, or the recorder stalled) are the oldest ones
-///    dropped and counted (`superseded`: intended selection / thinning); the queue never holds more than [`MAX_PENDING`] pictures.
+///    dropped and counted (`superseded`: intended selection / thinning); the queue never holds more than [`MAX_PENDING`] pictures;
+///  * one exception, for slot 1 only (L-371): when the recorder wakes up late just after the start, the later pictures would push out the ONLY picture produced
+///    inside slot 1, and slot 1 would be left with an older warm-up picture. That one picture is set aside (`held`) until slot 1 closes, in the place of the
+///    buffer that was kept only for that case (see [`offer_live`]). Later slots have no such rule.
 ///
 /// A picture is never used before it was produced (the stamp decides, not the moment the recorder's thread got to look); one stamped later than the
 /// closing slot waits. Pictures without a stamp belong to the open slot.
@@ -2008,17 +2237,52 @@ struct Slots {
     /// slot and reused: the whole memory cost of the exact comparison. It is private - never handed to the pool - so a reused pool buffer cannot change it.
     last: Vec<u8>,
     stats: DedupStats,
+    /// L-371: (`t0`, end of slot 1) from the start of the slot stage until slot 1 closes
+    first_slot: Option<(Instant, Instant)>,
+    /// L-371: the only picture produced inside slot 1, set aside instead of being pushed out of the queue
+    held: Option<Pending>,
 }
 
 impl Slots {
-    /// A picture received from the source.
+    /// The slot grid starts at `t0` and slot 1 is open (L-371: until it closes, its only picture is protected).
+    fn open_first_slot(&mut self, t0: Instant, fps: Fps) {
+        self.first_slot = Some((t0, t0 + Duration::from_nanos(fps.frame_start_ns(1))));
+    }
+
+    /// Whether a picture stamped `at` was produced before the axis, asked while slot 1 is open.
+    fn is_older_than_the_axis(&self, at: Option<Instant>) -> bool {
+        matches!((self.first_slot, at), (Some((t0, _)), Some(a)) if a < t0)
+    }
+
+    /// Whether `old`, about to be pushed out of the full queue while a picture stamped `incoming` arrives, is the only picture produced inside slot 1: its
+    /// stamp lies in [`t0`, end) and every picture that would stay is stamped at or after the end. A picture without a stamp proves nothing either way.
+    fn is_only_picture_of_slot_1(&self, old: &Pending, incoming: Option<Instant>) -> bool {
+        let Some((t0, end)) = self.first_slot else {
+            return false;
+        };
+        self.held.is_none()
+            && old.at.is_some_and(|a| a >= t0 && a < end)
+            && self
+                .queue
+                .iter()
+                .map(|p| p.at)
+                .chain([incoming])
+                .all(|a| a.is_some_and(|a| a >= end))
+    }
+
+    /// Pictures still waiting when the recording ends (the queue and a picture set aside for slot 1).
+    fn pending(&self) -> u64 {
+        self.queue.len() as u64 + u64::from(self.held.is_some())
+    }
+
+    /// A picture received from the source. Returns true when it made the slot stage set the only picture of slot 1 aside (L-371).
     fn offer(
         &mut self,
         data: Vec<u8>,
         at: Option<Instant>,
         pool: &BufferPool,
         superseded: &mut u64,
-    ) {
+    ) -> bool {
         let tracing = trace::enabled();
         let id = if tracing {
             trace::picture_id(&data, self.width)
@@ -2043,7 +2307,7 @@ impl Slots {
             }
             pool.put(data);
             self.merged += 1;
-            return;
+            return false;
         }
         if let Some(back) = self.queue.back_mut()
             && back.fp == fp
@@ -2062,24 +2326,31 @@ impl Slots {
             }
             pool.put(old);
             self.merged += 1;
-            return;
+            return false;
         }
+        let mut set_aside = false;
         if self.queue.len() >= MAX_PENDING
             && let Some(old) = self.queue.pop_front()
         {
-            if tracing {
-                trace::emit(
-                    Stage::Superseded,
-                    trace::picture_id(&old.data, self.width),
-                    self.slot as i64,
-                    -1,
-                    0,
-                );
+            if self.is_only_picture_of_slot_1(&old, at) {
+                self.held = Some(old);
+                set_aside = true;
+            } else {
+                if tracing {
+                    trace::emit(
+                        Stage::Superseded,
+                        trace::picture_id(&old.data, self.width),
+                        self.slot as i64,
+                        -1,
+                        0,
+                    );
+                }
+                pool.put(old.data);
+                *superseded += 1;
             }
-            pool.put(old.data);
-            *superseded += 1;
         }
         self.queue.push_back(Pending { data, at, fp });
+        set_aside
     }
 
     /// How many waiting pictures (from the oldest) were produced before `deadline`, i.e. are candidates for the slot that ends then.
@@ -2097,6 +2368,11 @@ impl Slots {
         pool: &BufferPool,
         superseded: &mut u64,
     ) -> Option<Vec<u8>> {
+        // slot 1 is decided now: the picture set aside for it is its oldest candidate again (one longer than MAX_PENDING only until it is taken below)
+        self.first_slot = None;
+        if let Some(p) = self.held.take() {
+            self.queue.push_front(p);
+        }
         let mut ready = self.ready_before(deadline);
         // more than two pictures for one slot: the source is faster than the output (or the recorder stalled): keep the newest two, count the rest
         while ready > 2 {
@@ -2940,7 +3216,26 @@ mod tests {
                 .collect();
             Pics { w, h, local, v }
         }
+        /// Eight-byte pictures that are their own number (hashed completely by the fingerprint): for sweeps over many schedules.
+        fn tiny(count: u32) -> Self {
+            Pics {
+                w: 2,
+                h: 1,
+                local: false,
+                v: (0..count)
+                    .map(|n| {
+                        let mut b = vec![0u8; 8];
+                        b[..4].copy_from_slice(&n.to_le_bytes());
+                        b
+                    })
+                    .collect(),
+            }
+        }
         fn id(&self, d: &[u8]) -> u32 {
+            if let Ok(b) = <[u8; 8]>::try_from(d) {
+                let [a, b, c, e, ..] = b;
+                return u32::from_le_bytes([a, b, c, e]);
+            }
             let id = if self.local {
                 crate::synthetic::read_local_index(self.h, |x, y| d[(y * self.w + x) * 4])
             } else {
@@ -3000,6 +3295,8 @@ mod tests {
         pending: u64,
         /// deliveries the recorder read
         read: u64,
+        /// where the slot grid starts (nanoseconds after `begin`)
+        t0_ns: u64,
     }
 
     impl Replay {
@@ -3021,7 +3318,7 @@ mod tests {
     ///  * slot 0 is the first delivery; nothing is read until the encoder is ready (`ready_us`);
     ///  * the warm-up drain: everything delivered before readiness is warm-up; it ends at the first delivery after readiness (bounded: 250 ms);
     ///  * the phase alignment: from that delivery on, up to `ALIGN_PICTURES` different pictures (identical consecutive deliveries are merged), at most
-    ///    300 ms after the first; then `t0` from `boundary_phase_ns` / `grid_offset_ns`; aligned pictures produced before `t0` are warm-up;
+    ///    300 ms after the first; then `t0` from `boundary_phase_ns` / `next_boundary_ns` (the next boundary, L-384); everything produced before it is warm-up;
     ///  * slot k: deliveries are read when they arrive until the boundary, then up to 16 already delivered ones, the warm-up carry for slot 1 (L-223),
     ///    then `close_slot`.
     ///
@@ -3033,6 +3330,22 @@ mod tests {
     /// (production keeps looking for up to 500 ms); a delivery stamped after the 300 ms alignment age is never read by the alignment here. The tested
     /// schedules (a delivery at least every 33 ms, alignment done by its eight pictures in < 270 ms) never reach these cases.
     fn replay_live(
+        pics: &Pics,
+        deliveries: &[(u64, u32)],
+        ready_us: u64,
+        total: u64,
+        stalls: &[(u64, u64)],
+    ) -> Replay {
+        replay_at(fps30(), pics, deliveries, ready_us, total, stalls)
+    }
+
+    fn fps30() -> Fps {
+        Fps::new(30, 1).unwrap_or_else(|_| unreachable!())
+    }
+
+    /// [`replay_live`] with the output rate as a parameter; the slot boundaries are those of the production clock (`Fps::frame_start_ns`).
+    fn replay_at(
+        fps: Fps,
         pics: &Pics,
         deliveries: &[(u64, u32)],
         ready_us: u64,
@@ -3052,7 +3365,7 @@ mod tests {
         };
         let (rw, frame) = (pics.w, pics.w * pics.h * 4);
         let pool = BufferPool::new(16, frame);
-        let dt = 33_333_333u64; // Fps 30/1
+        let dt = fps.frame_start_ns(1);
         let picture = |n: u32| -> Vec<u8> { pics.v[n as usize].clone() };
         let mut out = Replay::default();
         let mut slots = Slots {
@@ -3126,19 +3439,24 @@ mod tests {
         if let Some(first_at) = aligned.first().map(|a| a.1) {
             let phases: Vec<u64> = aligned.iter().map(|a| (a.1 - first_at) % dt).collect();
             let theta = i128::from(boundary_phase_ns(&phases, dt));
-            let off = grid_offset_ns(i128::from(now - first_at), theta, i128::from(dt));
+            let off = next_boundary_ns(i128::from(now - first_at), theta, i128::from(dt));
             t0 = u64::try_from(i128::from(first_at) + off).unwrap_or(0);
             for (d, at, _) in aligned {
-                if at < t0 {
-                    warm.discard(d, Some(st(at)), &pool);
-                } else {
-                    slots.offer(d, Some(st(at)), &pool, &mut out.superseded);
-                }
+                warm.discard(d, Some(st(at)), &pool);
             }
+            while let Some(&(t, n)) = deliveries.get(i).filter(|x| us(x.0) < t0) {
+                warm.discard(picture(n), Some(st(us(t))), &pool);
+                out.read += 1;
+                i += 1;
+            }
+            now = wake(t0);
         }
+        out.t0_ns = t0;
+        slots.open_first_slot(st(t0), fps);
+        let mut slot0_copy = slot0.clone();
         // the slots
         for k in 1..total {
-            let deadline = t0 + k * dt;
+            let deadline = t0 + fps.frame_start_ns(k);
             slots.slot = k;
             loop {
                 if now >= deadline {
@@ -3154,7 +3472,15 @@ mod tests {
                         }
                         now = woke;
                         let (ta, n) = deliveries[i];
-                        slots.offer(picture(n), Some(st(us(ta))), &pool, &mut out.superseded);
+                        offer_live(
+                            &mut slots,
+                            &mut warm,
+                            &mut slot0_copy,
+                            picture(n),
+                            Some(st(us(ta))),
+                            &pool,
+                            &mut out.superseded,
+                        );
                         out.read += 1;
                         i += 1;
                     }
@@ -3167,7 +3493,15 @@ mod tests {
             for _ in 0..16 {
                 match deliveries.get(i) {
                     Some(&(ta, n)) if us(ta) <= now => {
-                        slots.offer(picture(n), Some(st(us(ta))), &pool, &mut out.superseded);
+                        offer_live(
+                            &mut slots,
+                            &mut warm,
+                            &mut slot0_copy,
+                            picture(n),
+                            Some(st(us(ta))),
+                            &pool,
+                            &mut out.superseded,
+                        );
                         out.read += 1;
                         i += 1;
                     }
@@ -3175,21 +3509,17 @@ mod tests {
                 }
             }
             if k == 1
-                && let Some(w) = warm.take()
+                && carry_warm_up(
+                    &mut slots,
+                    &mut warm,
+                    &slot0_copy,
+                    slot0_fp,
+                    &mut dedup,
+                    st(deadline),
+                    &pool,
+                )
             {
-                let fp = fingerprint(&w, rw * 4);
-                if slots.ready_before(st(deadline)) == 0
-                    && (fp != slot0_fp || !dedup.same(&slot0, &w))
-                {
-                    slots.queue.push_front(Pending {
-                        data: w,
-                        at: None,
-                        fp,
-                    });
-                    out.carried = 1;
-                } else {
-                    warm.give_back(w, &pool);
-                }
+                out.carried = 1;
             }
             match slots.close_slot(st(deadline), &pool, &mut out.superseded) {
                 Some(d) => {
@@ -3206,7 +3536,7 @@ mod tests {
         warm.release(&pool);
         out.warmup = warm.discarded;
         out.merged = slots.merged + align_merged;
-        out.pending = slots.queue.len() as u64;
+        out.pending = slots.pending();
         out
     }
 
@@ -3338,6 +3668,262 @@ mod tests {
         );
     }
 
+    /// L-371 (057F), the coordinator's control data: a 30 Hz source with exact stamps, the encoder ready after 266.7 ms, the recorder's thread stopped from
+    /// 570 ms (just after t0, about 546.7 ms; slot 1 ends about 580.0 ms; picture 16 is stamped 563.3 ms). Slot 1 has one picture of its own, 16.
+    fn l371_replay(pause_us: u64) -> Replay {
+        let d = stamped_schedule(30.0, 400, 30_000, &[0], &[]);
+        let stalls: &[(u64, u64)] = if pause_us == 0 {
+            &[]
+        } else {
+            &[(570_000, pause_us)]
+        };
+        // (ready one slot earlier than in 057F: since L-384 the axis starts at the NEXT boundary, so this keeps the control data's t0)
+        let r = replay_live(&Pics::tiny(400), &d, 266_667, 90, stalls);
+        assert_eq!(r.t0_ns / 100_000, 5_466, "the control data's axis: {r:?}");
+        r
+    }
+
+    /// The expectations are worked out by hand from the stamps: a slot takes the oldest waiting picture produced before it ends; at most three wait; the
+    /// only picture of slot 1 must not be the one given up. After 175 ms pictures 19, 20, 21 wait, so 17 and 18 are lost (counted) and slots 2 and 3 repeat.
+    #[test]
+    fn a_stall_just_after_the_start_does_not_cost_slot_1_its_only_picture() {
+        for (pause_us, expected, thinned) in [
+            (0_u64, [16_u32, 17, 18, 19, 20], 0_u64),
+            (90_000, [16, 17, 18, 19, 20], 0),
+            (100_000, [16, 17, 18, 19, 20], 0),
+            (175_000, [16, 16, 16, 19, 20], 2),
+        ] {
+            let r = l371_replay(pause_us);
+            assert!(r.accounted(), "pause {pause_us}: {r:?}");
+            assert_eq!(r.file.get(1..6), Some(&expected[..]), "pause {pause_us}");
+            assert_eq!(r.carried, 0, "pause {pause_us}: a fresh picture existed");
+            assert_eq!(r.superseded, thinned, "pause {pause_us}: {r:?}");
+        }
+    }
+
+    /// Whatever the length and place of one stall around the start: when the source delivered a picture inside slot 1 and the recorder read it, slot 1
+    /// shows a picture produced inside slot 1 (never a warm-up picture, never a later one).
+    #[test]
+    fn slot_1_shows_a_picture_of_its_own_whenever_the_source_delivered_one() {
+        let d = stamped_schedule(30.0, 400, 30_000, &[0], &[]);
+        let pics = Pics::tiny(400);
+        let slot_ns = fps30().frame_start_ns(1);
+        for ready in [62_000_u64, 300_000] {
+            for start in (ready..ready + 420_000).step_by(3_000) {
+                for len_ms in (0..=600_u64).step_by(7) {
+                    let r = replay_live(&pics, &d, ready, 30, &[(start, len_ms * 1000)]);
+                    let own: Vec<u32> = d
+                        .iter()
+                        .filter(|x| x.0 * 1000 >= r.t0_ns && x.0 * 1000 < r.t0_ns + slot_ns)
+                        .map(|x| x.1)
+                        .collect();
+                    let ctx = format!("ready {ready}, stall {len_ms} ms at {start} us");
+                    assert!(r.accounted(), "{ctx}: {r:?}");
+                    assert!(
+                        own.is_empty() || r.file.get(1).is_some_and(|n| own.contains(n)),
+                        "{ctx}: slot 1 = {:?}, its own {own:?}",
+                        r.file.get(1)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A slot stage with slot 1 open whose queue holds three pictures (numbers 1, 2, 3) with the given stamps, in nanoseconds relative to `t0`
+    /// (`None`: no stamp), and then receives picture 4. Slot 1 ends 33 333 334 ns after `t0`.
+    fn l371_overflow(stamps: [Option<i64>; 3], incoming: Option<i64>) -> (Slots, u64, bool) {
+        let pool = BufferPool::new(8, 4);
+        let t0 = Instant::now() + ms(1_000);
+        let at = |o: Option<i64>| {
+            o.map(|o| {
+                if o < 0 {
+                    t0 - Duration::from_nanos(o.unsigned_abs())
+                } else {
+                    t0 + Duration::from_nanos(o.unsigned_abs())
+                }
+            })
+        };
+        let mut s = Slots::default();
+        s.open_first_slot(t0, fps30());
+        let mut superseded = 0u64;
+        for (n, o) in stamps.into_iter().enumerate() {
+            assert!(!s.offer(pic(n as u8 + 1), at(o), &pool, &mut superseded));
+        }
+        let aside = s.offer(pic(4), at(incoming), &pool, &mut superseded);
+        assert!(s.queue.len() <= MAX_PENDING);
+        (s, superseded, aside)
+    }
+
+    #[test]
+    fn only_the_single_stamped_picture_of_slot_1_is_set_aside() {
+        const END: i64 = 33_333_334; // end of slot 1 (30 frames per second, rounded up like the production clock)
+        let later = |n: i64| Some(END + n * 1_000_000);
+        let rest = [later(1), later(2)];
+        // (stamp of the oldest waiting picture, the other two, the incoming one) -> set aside?
+        for (name, oldest, others, incoming, expected) in [
+            ("at t0", Some(0), rest, later(3), true),
+            ("1 ns before t0: warm-up", Some(-1), rest, later(3), false),
+            ("1 ns before the end", Some(END - 1), rest, later(3), true),
+            (
+                "exactly at the end: next slot",
+                Some(END),
+                rest,
+                later(3),
+                false,
+            ),
+            ("1 ns after the end", Some(END + 1), rest, later(3), false),
+            (
+                "the others exactly at the end",
+                Some(5),
+                [Some(END), Some(END)],
+                Some(END),
+                true,
+            ),
+            (
+                "a second picture of slot 1 waits",
+                Some(5),
+                [Some(END - 1), later(2)],
+                later(3),
+                false,
+            ),
+            (
+                "the incoming one is of slot 1",
+                Some(5),
+                rest,
+                Some(END - 1),
+                false,
+            ),
+            ("oldest without a stamp", None, rest, later(3), false),
+            ("incoming without a stamp", Some(5), rest, None, false),
+            (
+                "a waiting one without a stamp",
+                Some(5),
+                [None, later(2)],
+                later(3),
+                false,
+            ),
+            (
+                "stamps out of order",
+                Some(5),
+                [later(2), Some(7)],
+                later(3),
+                false,
+            ),
+        ] {
+            let (s, superseded, aside) = l371_overflow([oldest, others[0], others[1]], incoming);
+            assert_eq!(aside, expected, "{name}");
+            assert_eq!(s.held.is_some(), expected, "{name}");
+            assert_eq!(superseded, u64::from(!expected), "{name}");
+            assert_eq!(
+                s.pending(),
+                3 + u64::from(expected),
+                "{name}: nothing is lost unseen"
+            );
+        }
+    }
+
+    /// One picture can be set aside, once: further overflow thins as before; after slot 1 closed there is no such rule; a repeated delivery never overflows.
+    #[test]
+    fn a_picture_is_set_aside_once_and_only_while_slot_1_is_open() {
+        let pool = BufferPool::new(8, 4);
+        let t0 = Instant::now() + ms(1_000);
+        let fps = fps30();
+        let mut superseded = 0u64;
+        let mut s = Slots::default();
+        s.open_first_slot(t0, fps);
+        for (n, at) in [(1_u8, 10_u64), (2, 40), (3, 70)] {
+            assert!(!s.offer(pic(n), Some(t0 + ms(at)), &pool, &mut superseded));
+        }
+        // the same picture as the newest waiting one: merged, no overflow
+        assert!(!s.offer(pic(3), Some(t0 + ms(71)), &pool, &mut superseded));
+        assert_eq!((s.queue.len(), superseded, s.merged), (3, 0, 1));
+        assert!(s.offer(pic(4), Some(t0 + ms(100)), &pool, &mut superseded));
+        for (n, at) in [(5_u8, 130_u64), (6, 160)] {
+            assert!(!s.offer(pic(n), Some(t0 + ms(at)), &pool, &mut superseded));
+        }
+        assert_eq!(
+            (superseded, s.pending()),
+            (2, 4),
+            "pictures 2 and 3 were thinned"
+        );
+        let end = |k: u64| t0 + Duration::from_nanos(fps.frame_start_ns(k));
+        assert_eq!(s.close_slot(end(1), &pool, &mut superseded), Some(pic(1)));
+        assert_eq!((s.queue.len(), s.held.is_none()), (3, true));
+        // slot 2 is not slot 1: a single picture of its own is pushed out like any other
+        let mut s = Slots::default();
+        s.open_first_slot(t0, fps);
+        assert_eq!(s.close_slot(end(1), &pool, &mut superseded), None);
+        for (n, at) in [(1_u8, 40_u64), (2, 70), (3, 100)] {
+            assert!(!s.offer(pic(n), Some(t0 + ms(at)), &pool, &mut superseded));
+        }
+        assert!(!s.offer(pic(4), Some(t0 + ms(130)), &pool, &mut superseded));
+    }
+
+    /// The picture set aside takes the place of the buffer that was kept only in case slot 1 had none: the newest warm-up picture, or without one the
+    /// copy of slot 0. Either way one buffer goes back to the pool at once and the live buffers do not grow.
+    #[test]
+    fn setting_a_picture_aside_returns_the_reserve_buffer_of_slot_1() {
+        let t0 = Instant::now() + ms(1_000);
+        for with_warm_up in [true, false] {
+            let pool = BufferPool::new(8, 4);
+            let mut warm = WarmUp::default();
+            if with_warm_up {
+                warm.discard(pic(9), Some(t0 - ms(5)), &pool);
+            }
+            let mut slot0 = pic(8);
+            let mut superseded = 0u64;
+            let mut s = Slots::default();
+            s.open_first_slot(t0, fps30());
+            let live = |s: &Slots, warm: &WarmUp, slot0: &Vec<u8>| {
+                s.pending() + u64::from(warm.newest.is_some()) + u64::from(!slot0.is_empty())
+            };
+            for (n, at) in [(1_u8, 10_u64), (2, 40), (3, 70)] {
+                offer_live(
+                    &mut s,
+                    &mut warm,
+                    &mut slot0,
+                    pic(n),
+                    Some(t0 + ms(at)),
+                    &pool,
+                    &mut superseded,
+                );
+            }
+            let (before, idle) = (live(&s, &warm, &slot0), pool.idle());
+            offer_live(
+                &mut s,
+                &mut warm,
+                &mut slot0,
+                pic(4),
+                Some(t0 + ms(100)),
+                &pool,
+                &mut superseded,
+            );
+            assert!(s.held.is_some(), "warm-up {with_warm_up}");
+            // the incoming picture became a live buffer and the reserve left: as many as before it came, one of them back in the pool
+            assert_eq!(live(&s, &warm, &slot0), before, "warm-up {with_warm_up}");
+            assert_eq!(pool.idle(), idle + 1, "warm-up {with_warm_up}");
+            assert!(warm.newest.is_none());
+            assert_eq!(slot0.is_empty(), !with_warm_up);
+            assert_eq!(warm.discarded, u64::from(with_warm_up), "counted once");
+            assert_eq!(superseded, 0);
+            // the recording ends before slot 1 closes (stop or end of the source): the picture set aside is accounted as pending
+            assert_eq!(s.pending(), 4);
+        }
+    }
+
+    /// L-384: the axis starts on the source's grid, after "now", at most one slot later - also when "now" is exactly on a boundary or before the grid.
+    #[test]
+    fn the_axis_starts_at_the_next_boundary_of_the_grid() {
+        let dt = 33_333_333i128;
+        for theta in [0, 1, 16_000_000, dt - 1] {
+            for elapsed in [0, 1, theta, theta + dt, 5 * dt - 1, 2_000_000_000] {
+                let b = next_boundary_ns(elapsed, theta, dt);
+                assert!(b > elapsed && b <= elapsed + dt, "{theta} {elapsed}: {b}");
+                assert_eq!((b - theta).rem_euclid(dt), 0, "{theta} {elapsed}: {b}");
+            }
+        }
+    }
+
     /// The failing run of the final Strict (2026-12-10): `frames_superseded` 7 with `frames_duplicated` 7 and `frames_skipped` 7 - reproduced exactly by
     /// one stall of the recorder's thread of 0.31-0.33 s, and by no schedule without a stall (see the test above): the pattern of a starved
     /// thread, not of a defect of the slot stage.
@@ -3346,9 +3932,10 @@ mod tests {
         let d = l225_schedule();
         let pics = Pics::new(160, false);
         // one stall at 1.5 s: up to 0.30 s it stays within the old limit of the integration test (6), from about 0.31 s it gives exactly the failing report
-        let r = replay_live(&pics, &d, 150_000, 90, &[(1_500_000, 300_000)]);
+        // (ready one slot earlier than in the first version: since L-384 the axis starts at the next boundary; the axis itself is the same)
+        let r = replay_live(&pics, &d, 116_667, 90, &[(1_500_000, 300_000)]);
         assert_eq!((r.superseded, r.repeats, r.missing()), (6, 6, 6), "{r:?}");
-        let r = replay_live(&pics, &d, 150_000, 90, &[(1_500_000, 320_000)]);
+        let r = replay_live(&pics, &d, 116_667, 90, &[(1_500_000, 320_000)]);
         assert_eq!((r.superseded, r.repeats), (7, 7), "{r:?}");
         assert_eq!(r.missing(), 7, "{:?}", r.file);
         assert!(r.accounted(), "{r:?}");

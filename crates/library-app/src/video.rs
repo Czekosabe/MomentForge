@@ -11,6 +11,7 @@
 //! Benchmarks and `--no-audio` use a silent wall-time output instead.
 
 use eframe::egui;
+use localization::Msg;
 use media_core::probe::{ProbeLimits, probe_file};
 use playback_poc::clock::HNS_PER_S;
 use playback_poc::media::Gpu;
@@ -101,18 +102,20 @@ pub struct FrameOut {
 }
 
 /// One audio track as the UI shows it. The label is the container's name or a neutral "Ścieżka N"; no role is ever guessed.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TrackUi {
     /// Name written by the recorder, or the neutral label.
     pub label: String,
-    /// "aac · 2 kan. · 48000 Hz" (what the container states).
-    pub detail: String,
+    /// The number of the neutral label (1-based) when the recorder wrote no usable name: the interface words it in its own language.
+    pub neutral: Option<usize>,
+    /// Codec, channels and sample rate as the container states them.
+    pub detail: Msg,
     /// The name was assigned by the measured order rule (cannot be verified from this file's metadata).
     pub by_rule: bool,
     /// The track could not be tied to its container entry: the neutral label is used.
     pub unverified: bool,
-    /// Empty when the track plays; otherwise why it does not (failed, stalled, undecodable).
-    pub problem: String,
+    /// None when the track plays; otherwise why it does not (failed, stalled, undecodable).
+    pub problem: Option<Msg>,
     /// Linear gain.
     pub gain: f32,
     /// Muted.
@@ -157,9 +160,9 @@ pub struct Info {
     /// Name of the output device in use ("cisza" without a device).
     pub audio_output: String,
     /// Explanation of how track names were bound, when it matters.
-    pub audio_note: Option<String>,
+    pub audio_note: Option<Msg>,
     /// The device failed or could not be opened; playback is silent.
-    pub audio_warning: Option<String>,
+    pub audio_warning: Option<Msg>,
     /// p95 of |video − audio| at the presenter stage (ms).
     pub av_skew_p95_ms: f64,
     /// Threads that had to be detached when the previous clip was closed (a blocked native call).
@@ -172,7 +175,7 @@ pub struct Info {
     pub last_seek: Option<SeekInfo>,
     /// Task 022 (L-150): set when the newest exact seek was refused (gradual-refresh stream, target beyond the bounded sequential decoding); the picture
     /// on screen is then NOT the requested frame.
-    pub seek_notice: Option<String>,
+    pub seek_notice: Option<Msg>,
     /// The requested time (s) of the seek that `seek_notice` is about (lets a measurement tell the newest seek from an older refusal).
     pub seek_refused_target_s: Option<f64>,
 }
@@ -201,19 +204,14 @@ pub struct Shared {
 
 /// Why a clip cannot be played by the player, judged from the library's own metadata (no backend involved).
 #[must_use]
-pub fn unsupported_reason(video_codec: Option<&str>, damaged: bool) -> Option<String> {
+pub fn unsupported_reason(video_codec: Option<&str>, damaged: bool) -> Option<Msg> {
     if damaged {
-        return Some("Plik jest uszkodzony lub niekompletny — nie zostanie otwarty.".into());
+        return Some(Msg::new("open.damaged"));
     }
     match video_codec {
         Some("h264") => None,
-        Some(c) => Some(format!(
-            "Kodek wideo „{c}” nie jest obsługiwany przez odtwarzacz tej fazy (H.264 z dźwiękiem wielościeżkowym). Klip jest zindeksowany, ale nie można go tu odtworzyć; plan obsługi dalszych kodeków: Faza 03-B."
-        )),
-        None => Some(
-            "Nie znaleziono ścieżki wideo albo kodek jest nieznany — odtwarzanie niemożliwe."
-                .into(),
-        ),
+        Some(c) => Some(Msg::new("open.codec").text("codec", c)),
+        None => Some(Msg::new("open.no-video")),
     }
 }
 
@@ -423,7 +421,8 @@ fn open_session(
     if ffmpeg.is_none()
         && let Some(msg) = unsupported_reason(Some(&video.codec), false)
     {
-        return Err(msg);
+        // the player thread does not know the language of the interface; its other errors are in Polish as well
+        return Err(msg.render_in(localization::Lang::PL));
     }
     let src = (video.width.unwrap_or(1920), video.height.unwrap_or(1080));
     let out = fit(src, max_out);
@@ -490,13 +489,21 @@ fn track_ui(session: &Session) -> Vec<TrackUi> {
         .zip(snap.engine.tracks.iter())
         .map(|(t, e)| TrackUi {
             label: t.label(),
-            detail: format!("{} · {} kan. · {} Hz", t.codec, t.channels, t.sample_rate),
+            neutral: (!t.binding.name_allowed()
+                || t.name.as_deref().is_none_or(|n| n.trim().is_empty()))
+            .then_some(t.ordinal + 1),
+            detail: Msg::new("pl.track.detail")
+                .text("codec", t.codec.clone())
+                .num("channels", i64::from(t.channels))
+                .num("rate", i64::from(t.sample_rate)),
             by_rule: matches!(t.binding, Binding::Rule(_)),
             unverified: matches!(t.binding, Binding::Unverified(_)),
             problem: match &e.status {
-                TrackStatus::Ready | TrackStatus::Ended => String::new(),
-                TrackStatus::Failed(why) => format!("nie gra: {why}"),
-                TrackStatus::Stalled => "dekoder nie odpowiada (ścieżka pominięta)".into(),
+                TrackStatus::Ready | TrackStatus::Ended => None,
+                TrackStatus::Failed(why) => {
+                    Some(Msg::new("pl.track.failed").sub("why", engine_reason(why)))
+                }
+                TrackStatus::Stalled => Some(Msg::new("pl.track.stalled")),
             },
             gain: e.gain,
             muted: e.muted,
@@ -504,8 +511,47 @@ fn track_ui(session: &Session) -> Vec<TrackUi> {
         .collect()
 }
 
-/// Shown next to the picture when an exact seek was refused (L-150): the user must not take the old picture for the requested frame.
-pub const EXACT_UNAVAILABLE_NOTICE: &str = "Dokładny podgląd tej klatki jest niedostępny: nagranie odświeża obraz stopniowo (punkty odzyskiwania zamiast klatek IDR), a dekoder systemowy nie dostarcza po przeskoku poprawnych klatek. Ostatnia pokazana klatka nie jest dokładnym podglądem miejsca cięcia.";
+/// The name of the audio output in the language of the interface: only the two silent outputs have words of their own, a device keeps its name.
+#[must_use]
+pub fn output_name(raw: &str) -> String {
+    match raw {
+        "cisza" => localization::t("pl.output.silent"),
+        "cisza (urządzenie niedostępne)" => localization::t("pl.output.silent-failed"),
+        name => name.to_string(),
+    }
+}
+
+/// The name of the decoder backend in the language of the interface ("Media Foundation" is a name).
+#[must_use]
+pub fn backend_name(raw: &str) -> String {
+    if raw == "FFmpeg (eksperymentalny)" {
+        localization::t("pl.backend.ffmpeg")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// A reason given by the player engine in Polish, as a message; what the system or a library said after the colon stays as it is.
+fn engine_reason(raw: &str) -> Msg {
+    if raw == "brak ścieżek audio" {
+        Msg::new("pl.why.no-audio")
+    } else if let Some(e) = raw.strip_prefix("metadane kontenera niedostępne: ") {
+        Msg::new("pl.why.no-metadata").text("why", e)
+    } else if let Some(e) = raw.strip_prefix("nie można zdekodować ścieżki: ") {
+        Msg::new("pl.why.not-decoded").text("why", e)
+    } else {
+        Msg::new("pl.why.other").text("why", raw)
+    }
+}
+
+/// How the track names were tied to the streams, as a message (None = nothing the user has to know).
+fn binding_message(note: &str) -> Option<Msg> {
+    if let Some(why) = note.strip_prefix("nazwy ścieżek nie są pokazane: ") {
+        return Some(Msg::new("pl.binding.hidden").sub("why", engine_reason(why)));
+    }
+    note.contains("reguły")
+        .then(|| Msg::new("pl.binding.by-rule"))
+}
 
 /// Publishes position, transport state and the track list (cheap; called at most ~10 times a second and after commands).
 fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu, jumps: u64) {
@@ -522,16 +568,15 @@ fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu, jumps: u64) {
         i.master_gain = snap.engine.master_gain;
         i.master_muted = snap.engine.master_muted;
         i.audio_output = snap.engine.output.clone();
-        i.audio_note = Some(snap.binding_note.clone())
-            .filter(|n| n.contains("nie są pokazane") || n.contains("reguły"));
+        i.audio_note = binding_message(&snap.binding_note);
         i.audio_warning = snap
             .output_error
             .clone()
-            .map(|e| format!("urządzenie audio niedostępne ({e}) — odtwarzanie bez dźwięku"))
+            .map(|e| Msg::new("pl.output.unavailable").text("why", e))
             .or_else(|| {
-                snap.engine.output_degraded.then(|| {
-                    "urządzenie audio przestało działać — odtwarzanie bez dźwięku".to_string()
-                })
+                snap.engine
+                    .output_degraded
+                    .then(|| Msg::new("pl.output.stopped"))
             });
         i.av_skew_p95_ms = snap.av_skew.p95_abs_ms;
         i.plan_jumps = jumps;
@@ -539,7 +584,8 @@ fn refresh_info(shared: &Shared, live: &Live, gpu: &Gpu, jumps: u64) {
             .session
             .seek_report()
             .filter(|r| r.outcome == player::SeekOutcome::ExactUnavailable);
-        i.seek_notice = refused.map(|_| EXACT_UNAVAILABLE_NOTICE.to_string());
+        // shown next to the picture when an exact seek was refused (L-150): the user must not take the old picture for the requested frame
+        i.seek_notice = refused.map(|_| Msg::new("pl.exact-unavailable"));
         i.seek_refused_target_s = refused.map(|r| r.target as f64 / HNS_PER_S as f64);
     });
 }
@@ -957,14 +1003,58 @@ mod tests {
         assert!(w % 2 == 0 && h % 2 == 0);
     }
 
+    /// The engine words its notes in Polish and the interface recognises them. When the engine rewords one, this test fails instead of the English
+    /// interface silently showing Polish.
+    #[test]
+    fn the_words_of_the_player_engine_have_an_english_version() {
+        use super::{binding_message, engine_reason, output_name};
+        let engine = concat!(
+            include_str!("../../player-mf/src/lib.rs"),
+            include_str!("../../player/src/engine.rs"),
+            include_str!("../../player/src/sim.rs")
+        );
+        let english = |m: localization::Msg| m.render_in(localization::Lang::EN);
+        for (words, key) in [
+            ("brak ścieżek audio", "pl.why.no-audio"),
+            ("metadane kontenera niedostępne: ", "pl.why.no-metadata"),
+            ("nie można zdekodować ścieżki: ", "pl.why.not-decoded"),
+        ] {
+            assert!(engine.contains(words), "the engine still says {words:?}");
+            assert_eq!(engine_reason(words).key, key);
+            assert!(english(engine_reason(words)).is_ascii(), "{words}");
+        }
+        let hidden = "nazwy ścieżek nie są pokazane: ";
+        let rule = "przypisanie wg zmierzonej reguły kolejności (parametry ścieżek identyczne)";
+        assert!(engine.contains(hidden) && engine.contains(rule));
+        let note = binding_message(&format!("{hidden}brak ścieżek audio")).expect("shown");
+        assert_eq!(english(note), "track names are not shown: no audio tracks");
+        assert!(binding_message(rule).is_some_and(|m| english(m).is_ascii()));
+        assert!(binding_message("").is_none());
+        localization::set_current(localization::Lang::EN);
+        for silent in ["cisza", "cisza (urządzenie niedostępne)"] {
+            assert!(engine.contains(&format!("\"{silent}\"")), "{silent}");
+            assert!(output_name(silent).starts_with("silence"));
+        }
+        assert_eq!(
+            output_name("Głośniki (USB)"),
+            "Głośniki (USB)",
+            "a device keeps its name"
+        );
+    }
+
     #[test]
     fn only_h264_is_promised_and_every_refusal_explains_itself() {
         assert!(unsupported_reason(Some("h264"), false).is_none());
         assert!(
             unsupported_reason(Some("hevc"), false)
+                .map(|m| m.render_in(localization::Lang::PL))
                 .is_some_and(|m| m.contains("hevc") && m.contains("H.264"))
         );
-        assert!(unsupported_reason(Some("h264"), true).is_some_and(|m| m.contains("uszkodzony")));
+        assert!(
+            unsupported_reason(Some("h264"), true)
+                .map(|m| m.render_in(localization::Lang::PL))
+                .is_some_and(|m| m.contains("uszkodzony"))
+        );
         assert!(unsupported_reason(None, false).is_some());
     }
 }

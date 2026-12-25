@@ -8,8 +8,9 @@ use crate::budget::{
     AAC_FRAME_SAMPLES, AudioTrackBudget, Budget, BudgetError, BudgetInput,
     DEFAULT_RESERVE_PERMILLE, OverheadModel, audio_bytes,
 };
-use crate::caps::{Capabilities, EncoderCap, Problem, Source, validate};
+use crate::caps::{Capabilities, EncoderCap, Problem, Source, validate_in};
 use crate::geometry::{FpsPlan, Geometry, GeometryError, compute as compute_geometry};
+use crate::lang::MsgLang;
 use crate::request::{AudioMode, ExportRequest, MIX_SAMPLE_RATE, QualityMode};
 
 /// Lowest video bit rate (kbit/s) worth encoding in a size-limited export (below it the picture is not usable at any resolution a person chooses).
@@ -137,6 +138,8 @@ pub struct ExportPlan {
     pub geometry: Geometry,
     /// Audio tracks written.
     pub audio: Vec<AudioOut>,
+    /// Ids of the source tracks summed into the one stream of a mix (empty for the other audio modes).
+    pub mix_sources: Vec<String>,
     /// Output files.
     pub files: Vec<FilePlan>,
 }
@@ -161,21 +164,31 @@ pub enum PlanError {
 
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(MsgLang::Pl))
+    }
+}
+
+impl PlanError {
+    /// The message in the language the caller names.
+    #[must_use]
+    pub fn text(&self, lang: MsgLang) -> String {
+        let en = lang == MsgLang::En;
         match self {
-            PlanError::Invalid(ps) => {
-                for (i, p) in ps.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str("; ")?;
-                    }
-                    write!(f, "{p}")?;
-                }
-                Ok(())
-            }
-            PlanError::Geometry(g) => write!(f, "Rozmiar obrazu: {g}"),
-            PlanError::Budget { file_index, error } => {
-                write!(f, "Plik {}: {error}", file_index + 1)
-            }
-            PlanError::NoFiles => f.write_str("Nie ma czego eksportować (brak zakresów)"),
+            PlanError::Invalid(ps) => ps
+                .iter()
+                .map(|p| p.text(lang))
+                .collect::<Vec<_>>()
+                .join("; "),
+            PlanError::Geometry(g) if en => format!("Picture size: {g}"),
+            PlanError::Geometry(g) => format!("Rozmiar obrazu: {g}"),
+            PlanError::Budget { file_index, error } => format!(
+                "{} {}: {}",
+                if en { "File" } else { "Plik" },
+                file_index + 1,
+                error.text(lang)
+            ),
+            PlanError::NoFiles if en => "There is nothing to export (no ranges)".to_string(),
+            PlanError::NoFiles => "Nie ma czego eksportować (brak zakresów)".to_string(),
         }
     }
 }
@@ -214,13 +227,31 @@ pub fn build(
     tracks: &[TrackInput],
     overhead: OverheadModel,
 ) -> Result<ExportPlan, PlanError> {
+    build_in(req, source, caps, files, tracks, overhead, MsgLang::Pl)
+}
+
+/// [`build`] with the explanations of a refusal in the language the caller names. The plan itself does not depend on it.
+pub fn build_in(
+    req: &ExportRequest,
+    source: &Source,
+    caps: &Capabilities,
+    files: &[FileInput],
+    tracks: &[TrackInput],
+    overhead: OverheadModel,
+    lang: MsgLang,
+) -> Result<ExportPlan, PlanError> {
     if files.is_empty() {
         return Err(PlanError::NoFiles);
     }
-    let validated = validate(req, source, caps).map_err(PlanError::Invalid)?;
+    let validated = validate_in(req, source, caps, lang).map_err(PlanError::Invalid)?;
     let geometry = compute_geometry(&source.video, req.resolution, req.fps, &validated.encoder)
         .map_err(PlanError::Geometry)?;
     // the streams that will exist in the output: one per track, ONE mixed stream, or none (the budget below counts exactly these)
+    let mix_sources: Vec<String> = if req.audio_mode == AudioMode::Mix {
+        tracks.iter().map(|t| t.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
     let mixed;
     let (audio, tracks): (Vec<AudioOut>, &[TrackInput]) = match req.audio_mode {
         AudioMode::Separate => (
@@ -348,11 +379,12 @@ pub fn build(
         encoder: validated.encoder,
         geometry,
         audio,
+        mix_sources,
         files: out,
     })
 }
 
-fn fmt_fps(source: (u32, u32), plan: FpsPlan) -> String {
+fn fmt_fps(source: (u32, u32), plan: FpsPlan, lang: MsgLang) -> String {
     let show = |n: u32, d: u32| -> String {
         if d <= 1 {
             format!("{n}")
@@ -361,8 +393,17 @@ fn fmt_fps(source: (u32, u32), plan: FpsPlan) -> String {
         }
     };
     match plan {
+        FpsPlan::Passthrough if lang == MsgLang::En => format!(
+            "{} FPS (as in the source, no conversion to a constant frame rate)",
+            show(source.0, source.1.max(1))
+        ),
         FpsPlan::Passthrough => format!(
             "{} FPS (jak w źródle, bez konwersji na stałą liczbę klatek)",
+            show(source.0, source.1.max(1))
+        ),
+        FpsPlan::Constant { num, den } if lang == MsgLang::En => format!(
+            "{} FPS (constant frame rate, explicit conversion from {} FPS; frames are skipped)",
+            show(num, den),
             show(source.0, source.1.max(1))
         ),
         FpsPlan::Constant { num, den } => format!(
@@ -388,10 +429,18 @@ impl ExportPlan {
         self.files.iter().map(|f| f.duration_us).sum()
     }
 
-    /// Label/value rows for the summary shown before the export (Polish, the language of the interface). The caller adds source, number of ranges and the
-    /// destination folder, which this crate does not know.
+    /// Label/value rows for the summary shown before the export, in Polish. The caller adds source, number of ranges and the destination folder, which this
+    /// crate does not know.
     #[must_use]
     pub fn summary_rows(&self, source_fps: (u32, u32)) -> Vec<(String, String)> {
+        self.summary_rows_in(source_fps, MsgLang::Pl)
+    }
+
+    /// [`ExportPlan::summary_rows`] in the language the caller names.
+    #[must_use]
+    pub fn summary_rows_in(&self, source_fps: (u32, u32), lang: MsgLang) -> Vec<(String, String)> {
+        let en = lang == MsgLang::En;
+        let w = |pl: &'static str, english: &'static str| if en { english } else { pl };
         let r = &self.request;
         let mut rows = vec![
             (
@@ -399,44 +448,76 @@ impl ExportPlan {
                 format!("{} (.{})", r.container.label(), r.container.extension()),
             ),
             (
-                "Kodek".to_string(),
+                w("Kodek", "Codec").to_string(),
                 format!(
-                    "{} ({}) + AAC",
+                    "{} ({}){}",
                     r.video_codec.label(),
-                    self.encoder.id.ffmpeg_name()
+                    self.encoder.id.ffmpeg_name(),
+                    // the codec of the sound is named only when the file has sound
+                    if self.audio.is_empty() {
+                        w(", bez dźwięku", ", no sound")
+                    } else {
+                        " + AAC"
+                    }
                 ),
             ),
             (
-                "Rozdzielczość".to_string(),
+                w("Rozdzielczość", "Resolution").to_string(),
                 format!(
                     "{}×{}{}",
                     self.geometry.width,
                     self.geometry.height,
                     if self.geometry.scaled {
-                        " (przeskalowane z zachowaniem proporcji)"
+                        w(
+                            " (przeskalowane z zachowaniem proporcji)",
+                            " (scaled, proportions kept)",
+                        )
                     } else {
-                        " (jak w źródle)"
+                        w(" (jak w źródle)", " (as in the source)")
                     }
                 ),
             ),
-            ("FPS".to_string(), fmt_fps(source_fps, self.geometry.fps)),
+            (
+                "FPS".to_string(),
+                fmt_fps(source_fps, self.geometry.fps, lang),
+            ),
         ];
         if self.geometry.kept_source_because_not_enlarging {
             rows.push((
-                "Uwaga".to_string(),
-                "żądana rozdzielczość lub FPS były wyższe niż w źródle; nie są zwiększane"
-                    .to_string(),
+                w("Uwaga", "Note").to_string(),
+                w(
+                    "żądana rozdzielczość lub FPS były wyższe niż w źródle; nie są zwiększane",
+                    "the requested resolution or FPS was higher than in the source; it is not raised",
+                )
+                .to_string(),
             ));
         }
         rows.push((
-            "Ścieżki audio".to_string(),
+            w("Ścieżki audio", "Audio tracks").to_string(),
             if self.audio.is_empty() {
                 match self.request.audio_mode {
-                    AudioMode::None => "bez dźwięku (wybrano eksport bez audio)".to_string(),
-                    _ => "brak (wszystkie wyłączone)".to_string(),
+                    AudioMode::None => w(
+                        "brak strumieni (plik bez dźwięku)",
+                        "no streams (a file without sound)",
+                    )
+                    .to_string(),
+                    _ => w("brak (wszystkie wyłączone)", "none (all left out)").to_string(),
                 }
+            } else if self.request.audio_mode == AudioMode::Mix {
+                format!(
+                    "{} {} kbit/s, {}: {}",
+                    w("1 tor, miks", "1 track, mix"),
+                    self.audio[0].kbps,
+                    w("ze źródeł", "from sources"),
+                    self.mix_sources
+                        .iter()
+                        .map(|id| format!("{id} → {}", w("miks", "mix")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             } else {
-                self.audio
+                let streams = self
+                    .audio
                     .iter()
                     .map(|a| {
                         format!(
@@ -444,22 +525,39 @@ impl ExportPlan {
                             a.id,
                             a.kbps,
                             if (a.gain - 1.0).abs() > f32::EPSILON {
-                                format!(", wzmocnienie ×{:.2}", a.gain)
+                                format!(", {} ×{:.2}", w("wzmocnienie", "gain"), a.gain)
                             } else {
                                 String::new()
                             }
                         )
                     })
                     .collect::<Vec<_>>()
-                    .join("; ")
+                    .join("; ");
+                format!(
+                    "{}: {} — {streams}",
+                    w("osobne tory", "separate tracks"),
+                    self.audio.len()
+                )
             },
         ));
         rows.push((
-            "Tryb jakości".to_string(),
+            w("Tryb jakości", "Quality mode").to_string(),
             match r.quality {
-                QualityMode::Preferred(_) => "preferowana jakość (rozmiar zależy od treści; bez limitu)".to_string(),
+                QualityMode::Preferred(_) => w(
+                    "preferowana jakość (rozmiar zależy od treści; bez limitu)",
+                    "preferred quality (the size depends on the content; no limit)",
+                )
+                .to_string(),
+                QualityMode::TargetBitrate { video_kbps } if en => format!(
+                    "target picture bit rate {video_kbps} kbit/s (this is NOT a size limit)"
+                ),
                 QualityMode::TargetBitrate { video_kbps } => format!(
                     "docelowy bitrate obrazu {video_kbps} kbit/s (to NIE jest limit rozmiaru)"
+                ),
+                QualityMode::MaxSize(l) if en => format!(
+                    "maximum file size {}; the file is saved only if it has no more bytes when finished, up to {} attempts per file",
+                    l.describe_in(lang),
+                    r.max_attempts
                 ),
                 QualityMode::MaxSize(l) => format!(
                     "maksymalny rozmiar pliku {}; plik jest zapisywany tylko jeśli po zakończeniu ma nie więcej bajtów, do {} prób na plik",
@@ -470,20 +568,32 @@ impl ExportPlan {
         ));
         let total_expected: Option<u64> = self.files.iter().map(|f| f.size.expected_bytes).sum();
         rows.push((
-            "Szacowany rozmiar".to_string(),
+            w("Szacowany rozmiar", "Expected size").to_string(),
             match total_expected {
+                Some(b) if en => format!("about {} — an ESTIMATE, not a guarantee", fmt_mib(b)),
                 Some(b) => format!("ok. {} — ESTYMACJA, nie gwarancja", fmt_mib(b)),
-                None => "nieznany z góry (zależy od treści) — górna granica do kontroli miejsca na dysku: ".to_string()
+                None => w(
+                    "nieznany z góry (zależy od treści) — górna granica do kontroli miejsca na dysku: ",
+                    "not known in advance (it depends on the content) — upper bound for the free space check: ",
+                )
+                .to_string()
                     + &fmt_mib(self.files.iter().map(|f| f.size.upper_bound_bytes).sum()),
             },
         ));
         if let QualityMode::MaxSize(l) = r.quality {
             rows.push((
-                "Maksymalny rozmiar".to_string(),
-                format!(
-                    "{} dla KAŻDEGO pliku — gwarantowany tylko dla pliku zaakceptowanego po pomiarze rzeczywistej liczby bajtów",
-                    l.describe()
-                ),
+                w("Maksymalny rozmiar", "Maximum size").to_string(),
+                if en {
+                    format!(
+                        "{} for EACH file — guaranteed only for a file accepted after its real number of bytes was measured",
+                        l.describe_in(lang)
+                    )
+                } else {
+                    format!(
+                        "{} dla KAŻDEGO pliku — gwarantowany tylko dla pliku zaakceptowanego po pomiarze rzeczywistej liczby bajtów",
+                        l.describe()
+                    )
+                },
             ));
         }
         rows
@@ -650,6 +760,23 @@ mod tests {
         let mix = audio_plan(AudioMode::Mix, 3, 25_000_000);
         assert_eq!(mix.audio.len(), 1);
         assert_eq!(mix.audio[0].id, "mix");
+        assert_eq!(mix.mix_sources.len(), 3);
+        // the text says what the file will have: no codec of sound for a silent file, one stream for a mix, the number for separate ones
+        let text = |m: AudioMode| {
+            audio_plan(m, 3, 25_000_000)
+                .summary_rows((60, 1))
+                .into_iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            !text(AudioMode::None).contains("AAC"),
+            "{}",
+            text(AudioMode::None)
+        );
+        assert!(text(AudioMode::Mix).contains("1 tor, miks"));
+        assert!(text(AudioMode::Separate).contains("osobne tory: 3"));
         assert_eq!(audio_plan(AudioMode::None, 3, 25_000_000).audio.len(), 0);
         // no tracks at all: a mix has nothing to mix
         assert!(audio_plan(AudioMode::Mix, 0, 25_000_000).audio.is_empty());
@@ -786,6 +913,55 @@ mod tests {
         .unwrap();
         assert_eq!(p60.files[0].video_frames, 3600);
         assert_eq!(p30.files[0].video_frames, 1800);
+    }
+
+    #[test]
+    fn the_summary_and_the_refusals_have_an_english_form() {
+        let polish = |t: &str| t.chars().any(|c| "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ".contains(c));
+        let plan = build(
+            &limit_req(25_000_000),
+            &source((60, 1)),
+            &caps(),
+            &files(&[60]),
+            &tracks(2),
+            OverheadModel::PROPOSAL,
+        )
+        .unwrap();
+        let (pl, en) = (
+            plan.summary_rows((60, 1)),
+            plan.summary_rows_in((60, 1), MsgLang::En),
+        );
+        assert_eq!(pl.len(), en.len());
+        for (k, v) in &en {
+            assert!(!polish(k) && !polish(v), "{k}: {v}");
+        }
+        let refused = build_in(
+            &limit_req(10_000_000),
+            &source((60, 1)),
+            &caps(),
+            &files(&[1800]),
+            &tracks(5),
+            OverheadModel::PROPOSAL,
+            MsgLang::En,
+        )
+        .unwrap_err();
+        let t = refused.text(MsgLang::En);
+        assert!(t.starts_with("File 1:") && !polish(&t), "{t}");
+        let mut hdr = source((60, 1));
+        hdr.video.hdr = true;
+        hdr.video.bit_depth = 10;
+        let t = build_in(
+            &limit_req(25_000_000),
+            &hdr,
+            &caps(),
+            &files(&[60]),
+            &tracks(1),
+            OverheadModel::PROPOSAL,
+            MsgLang::En,
+        )
+        .unwrap_err()
+        .text(MsgLang::En);
+        assert!(t.contains("HDR") && !polish(&t), "{t}");
     }
 
     #[test]

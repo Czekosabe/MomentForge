@@ -503,3 +503,13 @@ Zasada D-013: przeczytane **przed** kodem lokalizacji (treść stron to dane, ni
 | [Fluent — przewodnik](https://projectfluent.org/fluent/guide/), [fluent-bundle](https://docs.rs/fluent-bundle/latest/fluent_bundle/) | selektory i liczba mnoga CLDR; zależności (fluent-syntax, intl_pluralrules, unic-langid, intl-memoizer, self_cell…); domyślna izolacja parametrów FSI/PDI (`set_use_isolating`) | ADR 0069 — porównanie, odrzucone |
 | [rust-i18n](https://github.com/longbridge/rust-i18n) | makro `t!`, pliki YAML/JSON/TOML, łańcuch zapasowy | ADR 0069 — porównanie, odrzucone |
 | `accesskit_windows` 0.35.2 `src/node.rs` (kod lokalny) | `automation_id()` = `html_id()` albo `author_id` | identyfikatory `mf.*` jako UIA `AutomationId` (potwierdzenie pomiarem UIA — wymagane w pomiarze LOC-1) |
+
+## Task 057K — czas CPU procesu i otwieranie plików przez Media Foundation (odczyt 2026-12-25)
+
+| Źródło | Fakt wykorzystany | Gdzie w projekcie |
+|---|---|---|
+| [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) | czas jądra i użytkownika wszystkich wątków w jednostkach 100 ns; może przekroczyć czas ścienny; rozdzielczości nie podano | odniesienie w `crates/proc-job/tests/helper_process.rs` (L-382) |
+| [QueryProcessCycleTime](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime), [QueryThreadCycleTime](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime) | cykle użytkownika i jądra; dla wątku: „Do not attempt to convert the CPU clock cycles […] to elapsed time” | wycofany wniosek 559–800 ms (L-382) |
+| [MFCreateSourceReaderFromURL](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesourcereaderfromurl) | wewnętrznie używa `IMFSourceResolver::CreateObjectFromURL` | L-381 |
+| [Source Resolver Flags](https://learn.microsoft.com/en-us/windows/win32/medfound/source-resolver-flags) | z flagą `…CONTENT_DOES_NOT_HAVE_TO_MATCH…` próbowane są wszystkie zarejestrowane moduły; bez niej odmowa właściwego kończy otwieranie | `open_media_source` w `poc/playback-poc/src/media.rs` |
+| [MFCreateSourceReaderFromMediaSource](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesourcereaderfrommediasource) | zwolnienie czytnika domyślnie zamyka źródło; zachowania przy błędzie funkcji nie opisano, dlatego wtedy woła je program | jak wyżej |

@@ -68,6 +68,15 @@ struct Shared {
     slot: Mutex<Slot>,
     cv: Condvar,
     stats: Mutex<AutosaveStats>,
+    /// Test only (L-351): per write, how long the writer waited from the first offer until it took the job and when the write ended.
+    #[cfg(test)]
+    log: Mutex<Vec<(Duration, Instant)>>,
+}
+
+/// When a waiting job is due: after a quiet moment of [`DEBOUNCE`] since the last offer, but never later than [`MAX_UNSAVED`] after the first one.
+/// One function for the writer and for the deterministic test of the rule (no clock involved in the test).
+fn due_at(first: Instant, last: Instant) -> Instant {
+    (last + DEBOUNCE).min(first + MAX_UNSAVED)
 }
 
 /// Handle of the writer thread.
@@ -92,6 +101,8 @@ impl Autosave {
             slot: Mutex::new(Slot::default()),
             cv: Condvar::new(),
             stats: Mutex::new(AutosaveStats::default()),
+            #[cfg(test)]
+            log: Mutex::new(Vec::new()),
         });
         let s2 = Arc::clone(&shared);
         let db = db_path.to_path_buf();
@@ -203,7 +214,7 @@ fn worker(shared: &Shared, db: &Path) {
                     return;
                 }
                 if let (Some(_), Some(first), Some(last)) = (&s.job, s.first_offer, s.last_offer) {
-                    let due = (last + DEBOUNCE).min(first + MAX_UNSAVED);
+                    let due = due_at(first, last);
                     let now = Instant::now();
                     if now >= due || s.shutdown {
                         let job = s.job.take();
@@ -248,6 +259,10 @@ fn worker(shared: &Shared, db: &Path) {
                 "baza projektów niedostępna".into(),
             )),
         };
+        #[cfg(test)]
+        if let Ok(mut l) = shared.log.lock() {
+            l.push((waited, Instant::now()));
+        }
         if let Ok(mut st) = shared.stats.lock() {
             match outcome {
                 Ok((WriteOutcome::Written, false)) => st.writes += 1,
@@ -299,6 +314,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The rule behind the maximum period, without any clock: whatever the pattern of offers, a job is never due later than `MAX_UNSAVED` after
+    /// the first offer, and with quiet it is due `DEBOUNCE` after the last one.
+    #[test]
+    fn the_due_time_never_passes_the_maximum_period_whatever_the_offers() {
+        let base = Instant::now();
+        // an offer every 100 ms for 30 s: never quiet, so the maximum period decides
+        for k in 0..300u32 {
+            let last = base + Duration::from_millis(100 * u64::from(k));
+            assert_eq!(
+                due_at(base, last),
+                (last + DEBOUNCE).min(base + MAX_UNSAVED)
+            );
+            assert!(due_at(base, last) <= base + MAX_UNSAVED);
+        }
+        assert_eq!(
+            due_at(base, base + Duration::from_secs(10)),
+            base + MAX_UNSAVED
+        );
+        // a single offer, and a pause: the debounce decides
+        assert_eq!(due_at(base, base), base + DEBOUNCE);
+        assert_eq!(
+            due_at(base, base + Duration::from_millis(1000)),
+            base + Duration::from_millis(1700)
+        );
+        // the debounce is never longer than the maximum period (otherwise the maximum could never matter)
+        assert!(DEBOUNCE < MAX_UNSAVED);
+    }
+
     #[test]
     fn continuous_changes_are_still_written_within_the_maximum_period() {
         let (dir, p) = db("max");
@@ -320,6 +363,30 @@ mod tests {
             }
         }
         let seen = first_seen.expect("written while changes kept coming");
+        // L-351: the three phases that the single number "seen" mixes, recorded separately (the assertion below is unchanged)
+        let log = a.shared.log.lock().unwrap().clone();
+        if let Some((waited, ended)) = log.first() {
+            let write_end = ended.duration_since(t0);
+            let line = format!(
+                "offer_to_decision_ms={}|offer_to_write_end_ms={}|offer_to_read_ms={}|write_end_to_read_gap_ms={}|limit_ms={}",
+                waited.as_millis(),
+                write_end.as_millis(),
+                seen.as_millis(),
+                seen.saturating_sub(write_end).as_millis(),
+                (MAX_UNSAVED + Duration::from_millis(600)).as_millis()
+            );
+            eprintln!("autosave-phases {line}");
+            if let Some(dir) = std::env::var_os("MF_PHASE_LOG") {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir)
+                {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
         assert!(
             seen <= MAX_UNSAVED + Duration::from_millis(600),
             "first write after {seen:?}"

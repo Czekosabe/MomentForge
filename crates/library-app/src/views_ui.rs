@@ -13,6 +13,7 @@ use egui::collapsing_header::CollapsingState;
 use library::db::FolderInfo;
 use library::query::{ClipQuery, DirFilter, FolderScope, Reader, SubDir};
 use library::views::{StoredView, ViewSpec, ViewStore};
+use localization::{Msg, t};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -47,6 +48,7 @@ pub struct ViewsUi {
     /// Saved views.
     pub saved: Vec<StoredView>,
     name_input: String,
+    new_view_open: bool,
     rename_input: String,
     selected_view: Option<i64>,
     confirm_delete: Option<i64>,
@@ -99,6 +101,7 @@ impl ViewsUi {
             store,
             saved,
             name_input: String::new(),
+            new_view_open: false,
             rename_input: String::new(),
             selected_view: None,
             confirm_delete: None,
@@ -176,27 +179,32 @@ impl ViewsUi {
 
     /// One line that says what the list shows (an empty selection is named, not hidden).
     pub fn describe(&self, folders: &[FolderInfo]) -> String {
+        let n = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
         let mut s = if self.all {
-            format!("wszystkie foldery ({})", folders.len())
+            Msg::new("desc.all").num("n", n(folders.len())).render()
         } else if self.checked.is_empty() {
-            "nie zaznaczono żadnego folderu — lista jest pusta".to_string()
+            t("desc.none")
         } else {
-            let n = folders
+            let chosen = folders
                 .iter()
                 .filter(|f| self.checked.contains(&f.id))
                 .count();
-            format!("wybrane foldery: {n} z {}", folders.len())
+            Msg::new("desc.some")
+                .num("n", n(chosen))
+                .num("total", n(folders.len()))
+                .render()
         };
-        if let Some((_, n)) = &self.dir {
-            s.push_str(&format!(", katalog „{n}”"));
+        if let Some((_, name)) = &self.dir {
+            s.push_str(&Msg::new("desc.dir").text("name", name.clone()).render());
         }
         if !self.all && !self.checked.is_empty() {
-            s.push_str(if self.subfolders {
-                ", z podfolderami"
+            s.push_str(&t(if self.subfolders {
+                "desc.sub"
             } else {
-                ", bez podfolderów"
-            });
+                "desc.nosub"
+            }));
         }
+
         if self.fav_only {
             s.push_str(", tylko ulubione");
         }
@@ -236,16 +244,19 @@ impl ViewsUi {
         let dirs = match self.tree.get(&(fid, key.to_string())) {
             Some(Node::Ready(d)) => d.clone(),
             Some(Node::Failed(e)) => {
-                ui.colored_label(crate::theme::ERROR, format!("katalogi: {e}"));
+                ui.colored_label(
+                    crate::theme::ERROR,
+                    Msg::new("sb.tree.failed").text("why", e.clone()).render(),
+                );
                 return false;
             }
             _ => {
-                ui.weak("wczytywanie…");
+                ui.weak(t("sb.tree.loading"));
                 return false;
             }
         };
         if dirs.is_empty() {
-            ui.weak("brak podkatalogów w indeksie");
+            ui.weak(t("sb.tree.empty"));
             return false;
         }
         for d in dirs {
@@ -271,20 +282,21 @@ impl ViewsUi {
         changed
     }
 
-    /// The folder list with ticks and the lazy tree. `row_extra` draws the per-folder buttons (scan, remove) under each folder.
+    /// The folder list with ticks and the lazy tree. `row_extra` draws the line under each folder name (the "only" button it is told about, the state and the
+    /// folder's menu) and returns whether "only" was clicked.
     /// Returns true when the folder selection changed.
     pub fn folder_list(
         &mut self,
         ui: &mut egui::Ui,
         folders: &[FolderInfo],
-        mut row_extra: impl FnMut(&mut egui::Ui, &FolderInfo),
+        mut row_extra: impl FnMut(&mut egui::Ui, &FolderInfo, bool) -> bool,
     ) -> bool {
         self.poll_tree();
         let mut changed = false;
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(self.all, "Wszystkie foldery")
-                .on_hover_text("Wszystkie nagrania ze wszystkich dodanych folderów")
+                .selectable_label(self.all, t("sb.all-folders"))
+                .on_hover_text(t("sb.all-folders.hint"))
                 .clicked()
                 && !self.all
             {
@@ -293,8 +305,8 @@ impl ViewsUi {
                 changed = true;
             }
             if ui
-                .selectable_label(!self.all, "Wybrane foldery")
-                .on_hover_text("Zaznacz jeden lub kilka folderów; brak zaznaczenia = pusta lista")
+                .selectable_label(!self.all, t("sb.chosen"))
+                .on_hover_text(t("sb.chosen.hint"))
                 .clicked()
                 && self.all
             {
@@ -307,29 +319,26 @@ impl ViewsUi {
         });
         if !self.all {
             ui.horizontal(|ui| {
-                if ui.small_button("Zaznacz wszystkie").clicked() {
+                if ui.small_button(t("sb.tick-all")).clicked() {
                     self.checked = folders.iter().map(|f| f.id).collect();
                     changed = true;
                 }
-                if ui.small_button("Odznacz wszystkie").clicked() {
+                if ui.small_button(t("sb.untick-all")).clicked() {
                     self.checked.clear();
                     self.dir = None;
                     changed = true;
                 }
             });
             if ui
-                .checkbox(&mut self.subfolders, "Z podfolderami")
-                .on_hover_text("Odznaczone: tylko pliki leżące bezpośrednio w folderze")
+                .checkbox(&mut self.subfolders, t("sb.subfolders"))
+                .on_hover_text(t("sb.subfolders.hint"))
                 .changed()
             {
                 changed = true;
             }
         }
         if !self.all && self.checked.is_empty() {
-            ui.colored_label(
-                crate::theme::WARNING,
-                "Nie zaznaczono żadnego folderu — lista jest pusta.",
-            );
+            ui.colored_label(crate::theme::WARNING, t("sb.none-ticked"));
         }
         ui.separator();
         for f in folders {
@@ -356,26 +365,22 @@ impl ViewsUi {
                     self.dir = None;
                     changed = true;
                 }
-                let only = !self.all
-                    && self.checked.len() == 1
-                    && self.checked.contains(&f.id)
-                    && self.dir.is_none();
-                let r = ui
-                    .selectable_label(only, "tylko")
-                    .on_hover_text(format!("{}\nPokaż wyłącznie ten folder", f.path));
-                if r.clicked() {
-                    self.all = false;
-                    self.checked = BTreeSet::from([f.id]);
-                    self.dir = None;
-                    changed = true;
-                }
             });
             header.body(|ui| {
                 if self.tree_children(ui, f.id, "") {
                     changed = true;
                 }
             });
-            row_extra(ui, f);
+            let only = !self.all
+                && self.checked.len() == 1
+                && self.checked.contains(&f.id)
+                && self.dir.is_none();
+            if row_extra(ui, f, only) {
+                self.all = false;
+                self.checked = BTreeSet::from([f.id]);
+                self.dir = None;
+                changed = true;
+            }
             ui.add_space(2.0);
         }
         changed
@@ -391,11 +396,11 @@ impl ViewsUi {
     ) -> Option<ViewSpec> {
         let mut apply = None;
         if self.store.is_none() {
-            ui.weak("Zapisane widoki są niedostępne (baza zajęta).");
+            ui.weak(t("sb.views.busy"));
             return None;
         }
         if self.saved.is_empty() {
-            ui.weak("Brak zapisanych widoków.");
+            ui.weak(t("sb.views.none"));
         }
         let mut refresh = false;
         let saved = self.saved.clone();
@@ -425,15 +430,30 @@ impl ViewsUi {
                 }
             });
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.name_input)
-                .hint_text("nazwa nowego widoku")
-                .desired_width(f32::INFINITY),
-        );
         if ui
-            .add_enabled(!self.name_input.trim().is_empty(), egui::Button::new("Zapisz bieżący widok"))
-            .on_hover_text("Zapisuje konfigurację (foldery, filtry, sortowanie, układ); żadne pliki nie są kopiowane")
+            .selectable_label(self.new_view_open, t("sb.views.new"))
             .clicked()
+        {
+            self.new_view_open = !self.new_view_open;
+        }
+        if !self.new_view_open {
+            self.name_input.clear();
+        }
+        if self.new_view_open {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.name_input)
+                    .hint_text(t("sb.views.name"))
+                    .desired_width(f32::INFINITY),
+            );
+        }
+        if self.new_view_open
+            && ui
+                .add_enabled(
+                    !self.name_input.trim().is_empty(),
+                    egui::Button::new(t("sb.views.save")),
+                )
+                .on_hover_text(t("sb.views.save.hint"))
+                .clicked()
             && let Some(s) = &self.store
         {
             let mut spec = current();

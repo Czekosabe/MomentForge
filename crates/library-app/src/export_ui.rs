@@ -5,6 +5,7 @@
 //!
 //! Texts shown to the user are Polish (the window's language); the code and comments are English.
 
+use crate::editor_ui::{tr_ed, trf_ed};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -65,6 +66,11 @@ impl Default for ExportPanel {
 }
 
 impl ExportPanel {
+    /// What the export will do with the sound (the File tab must not promise tracks an export leaves out).
+    pub fn audio_mode(&self) -> export_core::request::AudioMode {
+        self.request.audio_mode
+    }
+
     /// The panel with the default request (H.264 + AAC in MP4, source size and rate, preferred quality).
     #[must_use]
     pub fn new() -> Self {
@@ -107,7 +113,7 @@ impl ExportPanel {
             return;
         }
         let Some(dir) = ffmpeg_dir else {
-            self.probe = Probe::Failed("Brak skonfigurowanego FFmpeg.".into());
+            self.probe = Probe::Failed(tr_ed("ed.ffmpeg-is-not-configured-2"));
             return;
         };
         let (tx, rx) = channel();
@@ -126,8 +132,16 @@ impl ExportPanel {
             });
         self.probe = match spawned {
             Ok(_) => Probe::Running(rx),
-            Err(e) => Probe::Failed(format!("Nie można odczytać parametrów pliku: {e}")),
+            Err(e) => Probe::Failed(trf_ed("ed.the-file-s-parameters", &[&e])),
         };
+    }
+
+    /// Test seam: the facts a probe would have read, given by the test. Pictures made this way say that they are a simulation; no test of
+    /// written files uses it.
+    #[cfg(test)]
+    pub fn set_probe_for_test(&mut self, source: Source, env: &Environment) {
+        self.caps = Capabilities::builtin().resolve(env);
+        self.probe = Probe::Ready(Box::new(source));
     }
 
     /// Collects the worker's answer.
@@ -140,15 +154,10 @@ impl ExportPanel {
                 self.caps = Capabilities::builtin().resolve(&env);
                 self.probe = Probe::Ready(Box::new(s));
             }
-            Ok(Err(e)) => {
-                self.probe = Probe::Failed(format!(
-                    "Nie udało się odczytać parametrów pliku źródłowego: {e}"
-                ))
-            }
+            Ok(Err(e)) => self.probe = Probe::Failed(trf_ed("ed.the-source-file-s-2", &[&e])),
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                self.probe =
-                    Probe::Failed("Odczyt parametrów pliku zakończył się nieoczekiwanie.".into());
+                self.probe = Probe::Failed(tr_ed("ed.reading-the-file-s"));
             }
         }
     }
@@ -159,9 +168,11 @@ impl ExportPanel {
         r.quality = match self.mode {
             ModeSel::Preferred => QualityMode::Preferred(self.profile),
             ModeSel::Bitrate => QualityMode::TargetBitrate {
-                video_kbps: self.bitrate_text.trim().parse().map_err(|_| {
-                    "Bitrate obrazu musi być liczbą całkowitą (kbit/s).".to_string()
-                })?,
+                video_kbps: self
+                    .bitrate_text
+                    .trim()
+                    .parse()
+                    .map_err(|_| tr_ed("ed.the-video-bitrate-must").to_string())?,
             },
             ModeSel::MaxSize => QualityMode::MaxSize(
                 ByteLimit::parse(&format!(
@@ -169,7 +180,7 @@ impl ExportPanel {
                     self.limit_text.trim(),
                     UNITS[self.limit_unit.min(UNITS.len() - 1)]
                 ))
-                .map_err(|e| format!("Limit rozmiaru: {e}"))?,
+                .map_err(|e| trf_ed("ed.size-limit", &[&e.text(crate::editor_ui::msg_lang())]))?,
             ),
         };
         Ok(r)
@@ -186,9 +197,9 @@ impl ExportPanel {
     /// Draws the controls. Disabled values are not offered: only what the capability table verified can be chosen, the rest is listed as unavailable.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Gotowe ustawienia:");
+            ui.label(tr_ed("ed.presets"));
             for p in Preset::ALL {
-                if ui.button(p.label()).clicked() {
+                if ui.button(preset_name(p)).clicked() {
                     self.apply_preset(p);
                 }
             }
@@ -197,29 +208,40 @@ impl ExportPanel {
             let named = Preset::ALL
                 .iter()
                 .find(|p| current.as_ref() == Some(&p.request()))
-                .map(|p| p.label());
-            ui.colored_label(GREY, format!("Ustawienia: {}", named.unwrap_or("własne")));
+                .map(|p| preset_name(*p));
+            ui.colored_label(
+                GREY,
+                trf_ed(
+                    "ed.settings-named",
+                    &[&named.unwrap_or_else(|| tr_ed("ed.custom"))],
+                ),
+            );
         });
         match &self.probe {
             Probe::Idle => {}
             Probe::Running(_) => {
-                ui.colored_label(GREY, "Odczytuję parametry pliku źródłowego…");
+                ui.colored_label(GREY, tr_ed("ed.reading-the-source-file"));
             }
             Probe::Ready(s) => {
                 ui.colored_label(
                     GREY,
-                    format!(
-                        "Źródło: {}×{}, {} {:.2} FPS{}, {}-bit",
-                        s.video.width,
-                        s.video.height,
-                        s.video.codec,
-                        f64::from(s.video.fps.0) / f64::from(s.video.fps.1.max(1)),
-                        if s.video.variable_rate {
-                            " (zmienna liczba klatek)"
-                        } else {
-                            ""
-                        },
-                        s.video.bit_depth
+                    trf_ed(
+                        "ed.source-fps-bit",
+                        &[
+                            &s.video.width,
+                            &s.video.height,
+                            &s.video.codec,
+                            &format!(
+                                "{:.2}",
+                                f64::from(s.video.fps.0) / f64::from(s.video.fps.1.max(1))
+                            ),
+                            &if s.video.variable_rate {
+                                " (zmienna liczba klatek)"
+                            } else {
+                                ""
+                            },
+                            &s.video.bit_depth,
+                        ],
                     ),
                 );
             }
@@ -227,82 +249,6 @@ impl ExportPanel {
                 ui.colored_label(WARN, e);
             }
         }
-        // container and codec: only what the table verified
-        let mkv_ok = self
-            .caps
-            .container_allows(
-                Container::Matroska,
-                self.request.video_codec,
-                self.request.audio_codec,
-            )
-            .is_verified();
-        let hevc_ok = self
-            .caps
-            .container_allows(
-                self.request.container,
-                VideoCodec::Hevc,
-                self.request.audio_codec,
-            )
-            .is_verified();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Format:");
-            ui.radio_value(&mut self.request.container, Container::Mp4, "MP4");
-            if mkv_ok {
-                ui.radio_value(&mut self.request.container, Container::Matroska, "MKV");
-            }
-            ui.label("Kodek:");
-            ui.radio_value(
-                &mut self.request.video_codec,
-                VideoCodec::H264,
-                "H.264 + AAC",
-            );
-            if hevc_ok {
-                ui.radio_value(
-                    &mut self.request.video_codec,
-                    VideoCodec::Hevc,
-                    "HEVC + AAC",
-                );
-            }
-            if !mkv_ok || !hevc_ok {
-                ui.colored_label(
-                    GREY,
-                    "MKV/HEVC: niedostępne w tej wersji (jeszcze niezweryfikowane)",
-                );
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            // short lists are radio groups, not drop-downs: every choice is a named control (screen readers, UI automation; L-98)
-            ui.label("Rozdzielczość:");
-            let label = |c: ResolutionChoice| match c {
-                ResolutionChoice::Source => "jak w źródle".to_string(),
-                ResolutionChoice::MaxHeight(h) => format!("do {h}p"),
-            };
-            ui.radio_value(
-                &mut self.request.resolution,
-                ResolutionChoice::Source,
-                label(ResolutionChoice::Source),
-            );
-            for h in [1080u32, 720, 480, 360] {
-                let c = ResolutionChoice::MaxHeight(h);
-                ui.radio_value(&mut self.request.resolution, c, label(c));
-            }
-            ui.separator();
-            ui.label("Klatki na sekundę:");
-            let flabel = |c: FpsChoice| match c {
-                FpsChoice::Source => "jak w źródle".to_string(),
-                FpsChoice::AtMost(n) => format!("do {n} FPS (stała)"),
-            };
-            ui.radio_value(
-                &mut self.request.fps,
-                FpsChoice::Source,
-                flabel(FpsChoice::Source),
-            );
-            for n in [60u32, 30] {
-                let c = FpsChoice::AtMost(n);
-                ui.radio_value(&mut self.request.fps, c, flabel(c));
-            }
-            ui.colored_label(GREY, "nigdy nie powiększam rozmiaru ani liczby klatek");
-        });
         // the encoder that would write the chosen codec (the first of the table for it)
         let enc = self
             .caps
@@ -312,43 +258,61 @@ impl ExportPanel {
         let bitrate_ok = enc.is_some_and(|e| e.bitrate.is_verified());
         let size_ok = enc.is_some_and(|e| e.max_size.is_verified());
         ui.horizontal_wrapped(|ui| {
-            ui.label("Jakość:");
-            ui.radio_value(&mut self.mode, ModeSel::Preferred, "preferowana jakość (rozmiar wynika z treści)");
+            ui.label(tr_ed("ed.quality"));
+            ui.radio_value(
+                &mut self.mode,
+                ModeSel::Preferred,
+                tr_ed("ed.preferred-quality-the-size"),
+            );
             if bitrate_ok {
-                ui.radio_value(&mut self.mode, ModeSel::Bitrate, "docelowy bitrate (rozmiar przybliżony)");
+                ui.radio_value(
+                    &mut self.mode,
+                    ModeSel::Bitrate,
+                    tr_ed("ed.target-bitrate-approximate-size"),
+                );
             }
             if size_ok {
-                ui.radio_value(&mut self.mode, ModeSel::MaxSize, "maksymalny rozmiar pliku (twardy limit)");
+                ui.radio_value(
+                    &mut self.mode,
+                    ModeSel::MaxSize,
+                    tr_ed("ed.maximum-file-size-hard"),
+                );
             }
             if !bitrate_ok || !size_ok {
-                ui.colored_label(
-                    GREY,
-                    "docelowy bitrate / maksymalny rozmiar: niedostępne w tej wersji (jeszcze niezweryfikowane)",
-                );
+                ui.colored_label(GREY, tr_ed("ed.target-bitrate-maximum-size"));
             }
         });
         match self.mode {
             ModeSel::Preferred => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Profil:");
-                    ui.radio_value(&mut self.profile, QualityProfile::High, "wysoka");
-                    ui.radio_value(&mut self.profile, QualityProfile::Balanced, "zrównoważona");
-                    ui.radio_value(&mut self.profile, QualityProfile::Compact, "kompaktowa");
+                    ui.label(tr_ed("ed.profile"));
+                    ui.radio_value(
+                        &mut self.profile,
+                        QualityProfile::High,
+                        tr_ed("ed.profile-high"),
+                    );
+                    ui.radio_value(
+                        &mut self.profile,
+                        QualityProfile::Balanced,
+                        tr_ed("ed.balanced"),
+                    );
+                    ui.radio_value(
+                        &mut self.profile,
+                        QualityProfile::Compact,
+                        tr_ed("ed.profile-compact"),
+                    );
                 });
             }
             ModeSel::Bitrate => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Bitrate obrazu (kbit/s):");
+                    ui.label(tr_ed("ed.video-bitrate-kbit-s-2"));
                     ui.add(egui::TextEdit::singleline(&mut self.bitrate_text).desired_width(80.0));
-                    ui.colored_label(
-                        GREY,
-                        "to cel, nie limit: plik może być większy lub mniejszy",
-                    );
+                    ui.colored_label(GREY, tr_ed("ed.a-target-not-a"));
                 });
             }
             ModeSel::MaxSize => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Maksymalny rozmiar:");
+                    ui.label(tr_ed("ed.maximum-size"));
                     ui.add(egui::TextEdit::singleline(&mut self.limit_text).desired_width(70.0));
                     for (i, u) in UNITS.iter().enumerate() {
                         ui.radio_value(&mut self.limit_unit, i, *u);
@@ -359,37 +323,132 @@ impl ExportPanel {
                             self.limit_unit = 0;
                         }
                     }
-                    ui.colored_label(
-                        GREY,
-                        "MB = 1 000 000 bajtów, MiB = 1 048 576 bajtów; plik większy od limitu nie zostanie zapisany",
-                    );
+                    ui.colored_label(GREY, tr_ed("ed.mb-bytes-mib-bytes"));
                 });
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Dźwięk:");
+            ui.label(tr_ed("ed.sound"));
             for m in AudioMode::ALL {
-                ui.radio_value(&mut self.request.audio_mode, m, m.label());
+                ui.radio_value(&mut self.request.audio_mode, m, audio_name(m));
             }
             ui.colored_label(
                 GREY,
                 match self.request.audio_mode {
-                    AudioMode::Separate => "każda wybrana ścieżka osobno (wyciszenie w podglądzie nie wyłącza ścieżki z eksportu)",
-                    AudioMode::Mix => "jedna ścieżka ze zsumowanych: przesunięcia i głośności zachowane, bez normalizacji, szczyty ograniczone",
-                    AudioMode::None => "plik bez dźwięku",
+                    AudioMode::Separate => tr_ed("ed.each-chosen-track-separately"),
+                    AudioMode::Mix => tr_ed("ed.one-track-summed-from"),
+                    AudioMode::None => tr_ed("ed.file-without-sound"),
                 },
             );
         });
         if self.request.audio_mode != AudioMode::None {
             ui.horizontal_wrapped(|ui| {
                 ui.label(if self.request.audio_mode == AudioMode::Mix {
-                    "AAC miksu (kbit/s):"
+                    tr_ed("ed.aac-mix")
                 } else {
-                    "AAC (kbit/s na ścieżkę):"
+                    tr_ed("ed.aac-kbit-s-per")
                 });
                 ui.add(egui::Slider::new(&mut self.request.audio_kbps, 64..=320));
-                ui.colored_label(GREY, "wybór i głośność ścieżek: panel „Ścieżki dźwięku”");
+                ui.colored_label(GREY, tr_ed("ed.choice-and-volume-of"));
             });
         }
+        // codec, container, size of the picture and frame rate: the choices most saves never touch
+        egui::CollapsingHeader::new(tr_ed("ed.format-codec-resolution-and"))
+            .id_salt("export-advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                // container and codec: only what the table verified
+                let mkv_ok = self
+                    .caps
+                    .container_allows(
+                        Container::Matroska,
+                        self.request.video_codec,
+                        self.request.audio_codec,
+                    )
+                    .is_verified();
+                let hevc_ok = self
+                    .caps
+                    .container_allows(
+                        self.request.container,
+                        VideoCodec::Hevc,
+                        self.request.audio_codec,
+                    )
+                    .is_verified();
+                let silent = self.request.audio_mode == export_core::request::AudioMode::None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr_ed("ed.format"));
+                    ui.radio_value(&mut self.request.container, Container::Mp4, "MP4");
+                    if mkv_ok {
+                        ui.radio_value(&mut self.request.container, Container::Matroska, "MKV");
+                    }
+                    ui.label(tr_ed("ed.codec"));
+                    ui.radio_value(
+                        &mut self.request.video_codec,
+                        VideoCodec::H264,
+                        if silent { "H.264" } else { "H.264 + AAC" },
+                    );
+                    if hevc_ok {
+                        ui.radio_value(
+                            &mut self.request.video_codec,
+                            VideoCodec::Hevc,
+                            if silent { "HEVC" } else { "HEVC + AAC" },
+                        );
+                    }
+                    if !mkv_ok || !hevc_ok {
+                        ui.colored_label(GREY, tr_ed("ed.mkv-hevc-not-available"));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    // short lists are radio groups, not drop-downs: every choice is a named control (screen readers, UI automation; L-98)
+                    ui.label(tr_ed("ed.resolution"));
+                    let label = |c: ResolutionChoice| match c {
+                        ResolutionChoice::Source => tr_ed("ed.as-in-the-source").to_string(),
+                        ResolutionChoice::MaxHeight(h) => format!("do {h}p"),
+                    };
+                    ui.radio_value(
+                        &mut self.request.resolution,
+                        ResolutionChoice::Source,
+                        label(ResolutionChoice::Source),
+                    );
+                    for h in [1080u32, 720, 480, 360] {
+                        let c = ResolutionChoice::MaxHeight(h);
+                        ui.radio_value(&mut self.request.resolution, c, label(c));
+                    }
+                    ui.separator();
+                    ui.label(tr_ed("ed.frames-per-second"));
+                    let flabel = |c: FpsChoice| match c {
+                        FpsChoice::Source => tr_ed("ed.as-in-the-source").to_string(),
+                        FpsChoice::AtMost(n) => trf_ed("ed.up-to-fps-constant", &[&n]),
+                    };
+                    ui.radio_value(
+                        &mut self.request.fps,
+                        FpsChoice::Source,
+                        flabel(FpsChoice::Source),
+                    );
+                    for n in [60u32, 30] {
+                        let c = FpsChoice::AtMost(n);
+                        ui.radio_value(&mut self.request.fps, c, flabel(c));
+                    }
+                    ui.colored_label(GREY, tr_ed("ed.the-size-and-the"));
+                });
+            });
+    }
+}
+
+/// The preset's name in the interface language (the engine's own names are Polish).
+fn preset_name(p: Preset) -> String {
+    match p {
+        Preset::PreferredQuality => tr_ed("ed.preset-preferred"),
+        Preset::CompactFile => tr_ed("ed.preset-compact"),
+        other => other.label().to_string(),
+    }
+}
+
+/// The audio mode's name in the interface language.
+fn audio_name(m: AudioMode) -> String {
+    match m {
+        AudioMode::Separate => tr_ed("ed.audio-separate"),
+        AudioMode::Mix => tr_ed("ed.audio-mix"),
+        AudioMode::None => tr_ed("ed.audio-none"),
     }
 }

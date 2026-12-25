@@ -2,6 +2,7 @@
 //! reserve of any rate control, so the unit is part of every user-facing limit and the limit itself is stored ONLY as an integer number of bytes.
 //! A limit that is not a whole number of bytes is rounded DOWN (a limit is never exceeded by rounding).
 
+use crate::lang::MsgLang;
 use std::fmt;
 
 /// Bytes in one MB (10^6).
@@ -73,6 +74,28 @@ impl fmt::Display for LimitError {
             ),
             LimitError::TooLarge => f.write_str("the limit is larger than 1 TiB"),
             LimitError::UnknownUnit(u) => write!(f, "unknown unit '{u}' (use MB, MiB, GB or GiB)"),
+        }
+    }
+}
+
+impl LimitError {
+    /// The message in the language the caller names (`Display` is the English one).
+    #[must_use]
+    pub fn text(&self, lang: MsgLang) -> String {
+        if lang == MsgLang::En {
+            return self.to_string();
+        }
+        match self {
+            LimitError::Syntax(s) => {
+                format!("„{s}” to nie jest rozmiar (przykłady: 25 MB, 12.5 MiB)")
+            }
+            LimitError::TooSmall(b) => format!(
+                "limit {b} bajtów jest za mały dla jakiegokolwiek filmu (minimum {MIN_LIMIT_BYTES} bajtów)"
+            ),
+            LimitError::TooLarge => "limit jest większy niż 1 TiB".to_string(),
+            LimitError::UnknownUnit(u) => {
+                format!("nieznana jednostka „{u}” (użyj MB, MiB, GB lub GiB)")
+            }
         }
     }
 }
@@ -152,8 +175,18 @@ impl ByteLimit {
     /// Text for the interface that shows BOTH units, so that nobody has to guess which one is meant.
     #[must_use]
     pub fn describe(self) -> String {
+        self.describe_in(MsgLang::Pl)
+    }
+
+    /// [`ByteLimit::describe`] in the language the caller names.
+    #[must_use]
+    pub fn describe_in(self, lang: MsgLang) -> String {
+        let bytes = match lang {
+            MsgLang::Pl => "bajtów",
+            MsgLang::En => "bytes",
+        };
         format!(
-            "{} bajtów ({:.2} MB = {:.2} MiB)",
+            "{} {bytes} ({:.2} MB = {:.2} MiB)",
             self.0,
             self.0 as f64 / MB as f64,
             self.0 as f64 / MIB as f64

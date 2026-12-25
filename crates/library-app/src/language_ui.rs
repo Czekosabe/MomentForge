@@ -198,6 +198,9 @@ impl Language {
             .collapsible(false)
             .resizable(true)
             .default_width(460.0)
+            .constrain_to(crate::start_ui::below_nav(ctx))
+            .max_height(crate::start_ui::below_nav(ctx).height() - 44.0)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.label(t("lang.choose"));
                 ui.horizontal_wrapped(|ui| {
@@ -362,7 +365,7 @@ mod tests {
     #[test]
     fn every_key_used_by_the_application_exists_in_the_english_base() {
         const PREFIXES: &[&str] = &[
-            "app.", "common.", "nav.", "lang.", "rec.", "mon.", "avail.", "hk.",
+            "app.", "common.", "nav.", "lang.", "rec.", "mon.", "avail.", "hk.", "ed.",
         ];
         let base = &localization::translations().base().entries;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

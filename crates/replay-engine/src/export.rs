@@ -2,7 +2,7 @@
 //! of a clip from closed fragments, a verified publication, and the release of the protection (always, whatever happened).
 
 use crate::session::{Engine, Inner, SegFile, apply_evictions, lock, log_call};
-use crate::types::{Cause, EngineError, EngineState, ExportStrategy, SaveReport};
+use crate::types::{Cause, EngineError, EngineState, ExportStrategy, SaveMarks, SaveReport};
 use replay_buffer::{BufferError, SaveId, SaveOutcome, SessionId, Us};
 use std::fs;
 use std::io::Write;
@@ -127,6 +127,10 @@ impl Engine {
             inner.active_exports.fetch_add(1, Ordering::SeqCst);
             (id, session, shadow)
         };
+        // the range is pinned: how long the command took from its acceptance to the protection of its range
+        let pinned_ms = accepted_at.elapsed().as_millis() as u64;
+        // the audio mode is fixed at the acceptance (a test that switches modes between two commands must not race with the export threads)
+        let mode = inner.audio_mode();
         let slot: Arc<(Mutex<Option<SaveReport>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let handle = SaveHandle {
@@ -141,8 +145,18 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("mf-replay-export".into())
             .spawn(move || {
-                let report =
-                    run_export(&inner2, id, session, t_us, x_us, accepted_at, &out, shadow);
+                let report = run_export(
+                    &inner2,
+                    id,
+                    session,
+                    t_us,
+                    x_us,
+                    accepted_at,
+                    &out,
+                    shadow,
+                    pinned_ms,
+                    mode,
+                );
                 {
                     let mut g = lock(&inner2.shared);
                     if g.reports.len() >= 64 {
@@ -201,6 +215,9 @@ pub(crate) fn failed(
         audio_tail_missing: 0,
         export_ms: 0,
         processes: 0,
+        stages: Vec::new(),
+        marks: SaveMarks::default(),
+        audio_mode: None,
     }
 }
 
@@ -214,7 +231,15 @@ fn run_export(
     accepted_at: Instant,
     out_dir: &Path,
     shadow: Option<SaveId>,
+    pinned_ms: u64,
+    mode: crate::types::AudioMode,
 ) -> SaveReport {
+    let ms = |at: Instant| at.saturating_duration_since(accepted_at).as_millis() as u64;
+    let mut marks = SaveMarks {
+        pinned_ms: Some(pinned_ms),
+        started_ms: Some(ms(Instant::now())),
+        ..SaveMarks::default()
+    };
     let mut guard = ReleaseGuard {
         inner,
         id,
@@ -250,6 +275,7 @@ fn run_export(
             Err(e) => return failed(id, session, t, x, accepted_at, format!("{e:?}")),
         }
     };
+    marks.tail_ready_ms = Some(ms(Instant::now()));
     // the controlled delay of the test hook (the range is already pinned)
     let delay =
         Instant::now() + Duration::from_millis(inner.export_delay_ms.load(Ordering::SeqCst));
@@ -276,6 +302,8 @@ fn run_export(
             ticket_complete: ticket.complete,
             head_shortfall: ticket.head_shortfall,
             tail_shortfall: ticket.tail_shortfall,
+            marks: marks.clone(),
+            mode,
         };
         let rep = crate::exact::export_exact(&inp, inner.strategy());
         if rep.failure.is_none() {
@@ -342,7 +370,7 @@ fn run_export(
         let _ = fs::remove_file(&part);
         return failed(id, session, t, x, accepted_at, e);
     }
-    if let Err(e) = verify(inner, &part, video_samples) {
+    if let Err(e) = verify(inner, &part, video_samples, None) {
         let _ = fs::remove_file(&part);
         return failed(id, session, t, x, accepted_at, e);
     }
@@ -389,6 +417,9 @@ fn run_export(
         audio_tail_missing: 0,
         export_ms: 0,
         processes: 2,
+        stages: Vec::new(),
+        marks: SaveMarks::default(),
+        audio_mode: None,
     }
 }
 
@@ -504,26 +535,79 @@ fn remux(inner: &Inner, init: &[u8], frags: &[SegFile], part: &Path) -> Result<(
 }
 
 /// An independent look at the finished file: the streams exist and the video packet count is what the fragments announced.
-pub(crate) fn verify(inner: &Inner, path: &Path, expected_video: u64) -> Result<(), String> {
+pub(crate) fn verify(
+    inner: &Inner,
+    path: &Path,
+    expected_video: u64,
+    sink: Option<&crate::exact::StageSink>,
+) -> Result<(), String> {
     log_call(&inner.cfg, &inner.calls, "export-verify");
-    let out = Command::new(&inner.cfg.ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-count_packets",
-            "-show_entries",
-            "stream=codec_type,nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("verify-start: {e}"))?;
-    if !out.status.success() {
+    let started = Instant::now();
+    let started_ms = sink.map_or(0, |s| s.accepted_at.elapsed().as_millis() as u64);
+    // the probe is supervised like every other process: in a job (the tree dies with it), bounded in time, its cost accounted
+    let job = proc_job::Job::new_kill_on_close().map_err(|e| format!("job-object-{e}"))?;
+    let mut cmd = Command::new(&inner.cfg.ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-count_packets",
+        "-show_entries",
+        "stream=codec_type,nb_read_packets",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut child =
+        proc_job::spawn_in_job(&job, &mut cmd).map_err(|e| format!("verify-start: {e}"))?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(o) = stdout.as_mut() {
+            let _ = o.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let limit = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < limit && !inner.cancel_exports.load(Ordering::SeqCst) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                job.terminate(1);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout_bytes = reader.join().unwrap_or_default();
+    if let Some(s) = sink {
+        let acct = job.accounting().unwrap_or_default();
+        s.push(crate::types::StageRecord {
+            save: s.save,
+            session: s.session,
+            tag: "export-verify".into(),
+            pid,
+            started_ms,
+            wall_ms: started.elapsed().as_millis() as u64,
+            cpu_user_ms: acct.user_ms,
+            cpu_kernel_ms: acct.kernel_ms,
+            read_bytes: acct.read_bytes,
+            write_bytes: acct.write_bytes,
+            ok: status.is_some_and(|x| x.success()),
+            ..crate::types::StageRecord::default()
+        });
+    }
+    if !status.is_some_and(|x| x.success()) {
         return Err("verify-ffprobe-failed".into());
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let text = String::from_utf8_lossy(&stdout_bytes).to_string();
     let (mut video, mut audio) = (None, 0usize);
     for l in text.lines() {
         let mut it = l.trim().split(',');

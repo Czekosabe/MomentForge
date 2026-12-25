@@ -23,6 +23,8 @@ pub struct Prepared {
     pub out_format: &'static str,
     /// Things the user may want to know about how the facts were obtained (estimated durations).
     pub notes: Vec<String>,
+    /// The same remarks in English.
+    pub notes_en: Vec<String>,
 }
 
 /// Why a scan cannot be edited at all.
@@ -128,6 +130,7 @@ pub fn prepare(scan: Scan, input_extension: &str) -> Result<Prepared, PrepareErr
     let mut unindexed = Vec::new();
     let mut audio_streams = Vec::new();
     let mut notes = Vec::new();
+    let mut notes_en = Vec::new();
     for s in scan.streams.iter().filter(|s| s.kind == StreamKind::Audio) {
         let id = track_id(s, &scan.streams);
         audio_streams.push((id.clone(), s.index));
@@ -149,6 +152,7 @@ pub fn prepare(scan: Scan, input_extension: &str) -> Result<Prepared, PrepareErr
                 Some(m) if missing <= (s.packets.len() / 100).max(2) => {
                     fill = m;
                     notes.push(format!("{id}: czas trwania {missing} pakietów oszacowano na {m} tyknięć (najczęstszy w tej ścieżce)"));
+                    notes_en.push(format!("{id}: the duration of {missing} packets was estimated as {m} ticks (the most common one on this track)"));
                 }
                 _ => {
                     unindexed.push((id, "packet durations are not stated"));
@@ -182,6 +186,7 @@ pub fn prepare(scan: Scan, input_extension: &str) -> Result<Prepared, PrepareErr
         audio_streams,
         out_format,
         notes,
+        notes_en,
         scan,
     })
 }

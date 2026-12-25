@@ -81,18 +81,50 @@ fn plan(
 }
 
 /// The refusals of the guards: a run that is longer than the smoke limit needs the decision id; no run is longer than the hard limit.
-fn check_limits(total_s: u64, full_decision: Option<&str>) -> Result<(), String> {
+fn check_limits(
+    total_s: u64,
+    authorisation: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     if total_s > FULL_LIMIT_S {
         return Err(format!(
             "a run of {total_s} s is longer than the hard limit of {FULL_LIMIT_S} s"
         ));
     }
-    if total_s > SMOKE_LIMIT_S && full_decision.is_none_or(str::is_empty) {
-        return Err(format!(
-            "a run of {total_s} s is longer than the {SMOKE_LIMIT_S} s smoke limit: the full run needs its own decision (MF_SOAK_FULL=<decision id>)"
-        ));
+    if total_s > SMOKE_LIMIT_S {
+        authorisation().map_err(|why| {
+            format!(
+                "a run of {total_s} s is longer than the {SMOKE_LIMIT_S} s smoke limit and the full trial is not authorised: {why}"
+            )
+        })?;
     }
     Ok(())
+}
+
+/// The authorisation of the REAL repository: the decision named by `MF_SOAK_FULL` must exist in the committed `docs/DECISIONS.md`, name this very plan and
+/// scope, and be valid today. A non-empty string is worth nothing.
+fn real_authorisation() -> Result<(), String> {
+    let id = std::env::var("MF_SOAK_FULL").unwrap_or_default();
+    let root = common::repo_root();
+    let decisions = std::fs::read_to_string(root.join("docs").join("DECISIONS.md"))
+        .map_err(|e| format!("docs/DECISIONS.md unreadable: {e}"))?;
+    let plan = std::fs::read_to_string(
+        root.join("docs")
+            .join("procedures")
+            .join("INSTANT_REPLAY_STABILITY_8H.md"),
+    )
+    .map_err(|e| format!("the plan is unreadable: {e}"))?;
+    let clean = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--", "docs/DECISIONS.md"])
+        .current_dir(&root)
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.is_empty());
+    common::judge::authorise_full(&common::judge::Authorisation {
+        decision_id: &id,
+        decisions_text: &decisions,
+        decisions_committed: clean,
+        plan_text: &plan,
+        today_days: common::judge::today_days(),
+    })
 }
 
 /// The guards of the running trial: `None` when all is well, else the reason to stop with FAIL.
@@ -118,10 +150,6 @@ fn guard(
         ));
     }
     None
-}
-
-fn ceil_div(a: u128, b: u128) -> u128 {
-    a.div_ceil(b)
 }
 
 #[test]
@@ -186,12 +214,12 @@ fn lengths_never_exceed_the_history_and_the_schedule_is_sorted() {
 
 #[test]
 fn a_run_longer_than_the_smoke_limit_needs_its_decision_and_none_passes_the_hard_limit() {
-    assert!(check_limits(SMOKE_LIMIT_S, None).is_ok());
-    assert!(check_limits(SMOKE_LIMIT_S + 1, None).is_err());
-    assert!(check_limits(SMOKE_LIMIT_S + 1, Some("")).is_err());
-    assert!(check_limits(8 * 3600, Some("D-999")).is_ok());
-    assert!(check_limits(FULL_LIMIT_S, Some("D-999")).is_ok());
-    assert!(check_limits(FULL_LIMIT_S + 1, Some("D-999")).is_err());
+    assert!(check_limits(SMOKE_LIMIT_S, || Err("none".into())).is_ok());
+    assert!(check_limits(SMOKE_LIMIT_S + 1, || Err("none".into())).is_err());
+    assert!(check_limits(SMOKE_LIMIT_S + 1, || Err("no decision".into())).is_err());
+    assert!(check_limits(8 * 3600, || Ok(())).is_ok());
+    assert!(check_limits(FULL_LIMIT_S, || Ok(())).is_ok());
+    assert!(check_limits(FULL_LIMIT_S + 1, || Ok(())).is_err());
 }
 
 #[test]
@@ -209,6 +237,19 @@ fn the_guards_stop_on_time_disk_and_buffer_and_stay_quiet_otherwise() {
         guard(30 * gb, 20 * gb, 126, 100, 10, 20).is_some(),
         "buffer"
     );
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 fn free_bytes(path: &Path) -> u64 {
@@ -256,8 +297,7 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
     let min_free = env_u64("MF_SOAK_MIN_FREE_GB", 20) * 1024 * 1024 * 1024;
-    let full = std::env::var("MF_SOAK_FULL").ok();
-    check_limits(total_s, full.as_deref()).expect("limits");
+    check_limits(total_s, real_authorisation).expect("limits");
     let schedule = if count > 0 {
         Schedule::Count { n: count }
     } else {
@@ -286,8 +326,8 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
     cfg.strategy = ExportStrategy::Exact;
     cfg.max_bytes = env_u64("MF_SOAK_MAX_BYTES", 600 * 1024 * 1024);
     let limit = cfg.max_bytes;
-    let fps = u128::from(cfg.fps);
     let ffmpeg = cfg.ffmpeg.clone();
+    let session = 21u8;
     let (prov, _c) = SynthProvider::new(
         1920,
         1080,
@@ -297,9 +337,17 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
         Duration::from_millis(1500),
         21,
     );
-    let engine = Engine::start(cfg, Box::new(prov.with_noise_rows(270))).expect("start");
+    let engine = Engine::start(
+        cfg.clone(),
+        Box::new(prov.with_noise_rows(270).with_session(session)),
+    )
+    .expect("start");
+    let origin = engine.origin();
+    let mut peak_model_bytes = 0u64;
+    let mut peak_buffer_dir = 0u64;
+    let mut peak_library_dir = 0u64;
     let mut csv = std::fs::File::create(work.join("soak.csv")).expect("csv");
-    writeln!(csv, "t_s,free_bytes,buffer_bytes,segments,pinned,active_saves,frames_written,fragments_rejected,encoder_starts").expect("csv");
+    writeln!(csv, "t_s,free_bytes,buffer_bytes,segments,pinned,active_saves,frames_written,fragments_rejected,encoder_starts,buffer_dir_bytes,library_dir_bytes").expect("csv");
     let started = Instant::now();
     let mut next_sample = 0u64;
     let mut handles = Vec::new();
@@ -311,9 +359,13 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
             next_sample = el + 10;
             let st = engine.stats();
             let free = free_bytes(&work);
+            let (bdir, ldir) = (dir_bytes(&work.join("buffer")), dir_bytes(&library));
+            peak_model_bytes = peak_model_bytes.max(st.bytes);
+            peak_buffer_dir = peak_buffer_dir.max(bdir);
+            peak_library_dir = peak_library_dir.max(ldir);
             writeln!(
                 csv,
-                "{el},{free},{},{},{},{},{},{},{}",
+                "{el},{free},{},{},{},{},{},{},{},{bdir},{ldir}",
                 st.bytes,
                 st.segments,
                 st.pinned_segments,
@@ -342,9 +394,21 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
                 p.at_s
             };
             if el >= due {
+                // everything the judge will expect is written down NOW, from this test's own clock, before any file exists
+                let accepted = Instant::now();
+                let claim = common::judge::Claim {
+                    id: idx as u64 + 1,
+                    session,
+                    t_us: accepted.duration_since(origin).as_micros() as u64,
+                    requested_us: p.length_s * 1_000_000,
+                    history_start_us: 0,
+                    fps: 60,
+                    tracks: 3,
+                };
                 let h = engine
-                    .request_save(Instant::now(), Duration::from_secs(p.length_s), &clips)
+                    .request_save(accepted, Duration::from_secs(p.length_s), &clips)
                     .expect("accepted");
+                assert_eq!(h.t_us, claim.t_us, "T is bound at the acceptance");
                 println!(
                     "SOAK save {} issued at {el} s: {} s{}",
                     idx + 1,
@@ -355,7 +419,7 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
                         ""
                     }
                 );
-                handles.push((idx, p.length_s, h));
+                handles.push((idx, p.length_s, h, claim));
                 last_issue_s = el;
                 idx += 1;
             }
@@ -363,33 +427,55 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let mut bad = Vec::new();
-    for (i, len, h) in handles {
+    let mut no_evidence = Vec::new();
+    for (i, len, h, claim) in handles {
         let rep = h.wait(Duration::from_secs(180)).expect("report");
         if rep.failure.is_some() || !rep.complete {
             bad.push(format!("save {}: {rep:?}", i + 1));
             continue;
         }
         let path = rep.path.clone().expect("clip");
-        let frames =
-            replay_engine::verify::read_frames(&ffmpeg, &path, Some(&call_log)).expect("decode");
-        let seq = replay_engine::verify::check_sequence(&frames);
-        let lo = ceil_div(rep.clip_from_us as u128 * fps, 1_000_000) as u32;
-        let hi = ceil_div(rep.clip_to_us as u128 * fps, 1_000_000) as u32 - 1;
+        let frames = replay_engine::verify::read_frames(&ffmpeg, &path, Some(&call_log))
+            .expect("decode pictures");
+        let pcm = replay_engine::verify::decode_audio(
+            &ffmpeg,
+            &path,
+            3,
+            path.parent().expect("dir"),
+            false,
+            Some(&call_log),
+        )
+        .expect("decode audio");
+        let verdict = common::judge::judge(
+            &claim,
+            &common::judge::Observation {
+                frames: &frames,
+                pcm: &pcm,
+                delay: 0,
+                report_t_us: rep.t_us,
+                report_x_us: rep.x_us,
+            },
+        );
         println!(
-            "SOAK save {} ({len} s): ready {} ms, frames {:?}..{:?} = {} (expected {lo}..{hi}) {seq:?}",
+            "SOAK save {} ({len} s): ready {} ms, T={} us X={} us, {} pictures, {} audio tracks: {verdict:?}",
             i + 1,
             rep.ready_ms,
-            seq.first,
-            seq.last,
-            seq.frames
+            claim.t_us,
+            claim.expectation().x_us,
+            frames.len(),
+            pcm.len()
         );
-        if seq.first != Some(lo)
-            || seq.last != Some(hi)
-            || seq.gaps + seq.repeats + seq.unreadable + seq.out_of_order != 0
-        {
-            bad.push(format!("save {}: {seq:?} expected {lo}..{hi}", i + 1));
+        match verdict {
+            common::judge::Evidence::Pass => {}
+            common::judge::Evidence::Fail(why) => bad.push(format!("save {}: {why:?}", i + 1)),
+            common::judge::Evidence::Unproven(why) => {
+                no_evidence.push(format!("save {}: {why}", i + 1))
+            }
         }
     }
+    println!(
+        "SOAK peaks: model {peak_model_bytes} B, directory sizes: buffer {peak_buffer_dir} B, library {peak_library_dir} B (model limit {limit} B; emergency stop at 1.25 x, PASS needs the normal limit)"
+    );
     let st = engine.stats();
     println!("SOAK final stats: {st:?}");
     let stop = engine.stop(Duration::from_secs(20));
@@ -397,7 +483,15 @@ fn the_trial_saves_on_schedule_and_verifies_every_clip() {
         "SOAK stop: exit {:?}, leftover {}",
         stop.encoder_exit_code, stop.leftover_files
     );
+    assert!(
+        no_evidence.is_empty(),
+        "NO EVIDENCE (a detector failed; the run proves nothing): {no_evidence:#?}"
+    );
     assert!(bad.is_empty(), "{bad:#?}");
+    assert!(
+        peak_model_bytes <= limit,
+        "PASS needs the buffer at the normal limit, not only under the emergency one: peak {peak_model_bytes} > {limit}"
+    );
     assert_eq!(st.encoder_starts, 1, "capture never restarted");
     assert_eq!(
         (st.fragments_rejected, st.pinned_segments, st.active_saves),
@@ -432,4 +526,307 @@ fn the_edges_of_the_schedule_and_the_guards_are_exact() {
     assert!(guard(999, 1000, 1, 100, 1, 10).is_some());
     // the time guard: exactly the limit is allowed
     assert_eq!(guard(1000, 1000, 1, 100, 10, 10), None);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Task 054: the events of the full plan (source rotation every 2 h, encoder failure at 3 h, application crash and restart at 5 h, controlled no-space at 6 h),
+// their order when they coincide, and what every session must show afterwards. Pure logic: it runs in the ordinary test run, on a virtual clock.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+/// Order of simultaneous steps = the order of the variants: a source change first (it defines the session the rest happens in), then a failure of the
+/// encoder, then a crash of the whole application, then the explicit restart, then the start and the end of the no-space window, and a save LAST (it sees the
+/// state the events left). Two events with the same second never run in parallel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum EventKind {
+    SourceRotation,
+    EncoderFailure,
+    AppCrash,
+    /// The explicit test command that enables Instant Replay again and selects the source again: nothing starts by itself after a crash or a failure.
+    Restart,
+    NoSpaceStart,
+    NoSpaceEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum What {
+    Event(EventKind),
+    Save { index: usize, length_s: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Step {
+    at_s: u64,
+    what: What,
+    /// A save that falls into a downtime or into the no-space window: the expected outcome is a refusal or a failure, never a clip.
+    expects_clip: bool,
+}
+
+/// The default events of the 8 h plan (seconds from the start of the trial), relative to a total of `total_s`; `downtime_s` is the time between a failure or a
+/// crash and the explicit restart, and the length of the no-space window.
+fn plan_events(total_s: u64, downtime_s: u64) -> Vec<(u64, EventKind)> {
+    let h = total_s / 8; // one eighth: 1 h of the 8 h plan
+    let mut e = vec![
+        (2 * h, EventKind::SourceRotation),
+        (3 * h, EventKind::EncoderFailure),
+        (3 * h + downtime_s, EventKind::Restart),
+        (4 * h, EventKind::SourceRotation),
+        (5 * h, EventKind::AppCrash),
+        (5 * h + downtime_s, EventKind::Restart),
+        (6 * h, EventKind::SourceRotation),
+        (6 * h, EventKind::NoSpaceStart),
+        (6 * h + downtime_s, EventKind::NoSpaceEnd),
+    ];
+    e.sort_by_key(|(t, k)| (*t, *k));
+    e
+}
+
+fn timeline(saves: &[Planned], events: &[(u64, EventKind)], downtime_s: u64) -> Vec<Step> {
+    let down: Vec<(u64, u64)> = events
+        .iter()
+        .filter(|(_, k)| {
+            matches!(
+                k,
+                EventKind::EncoderFailure | EventKind::AppCrash | EventKind::NoSpaceStart
+            )
+        })
+        .map(|(t, _)| (*t, *t + downtime_s))
+        .collect();
+    let mut steps: Vec<Step> = events
+        .iter()
+        .map(|(t, k)| Step {
+            at_s: *t,
+            what: What::Event(*k),
+            expects_clip: false,
+        })
+        .collect();
+    for (i, p) in saves.iter().enumerate() {
+        let in_down = down.iter().any(|(a, b)| p.at_s >= *a && p.at_s < *b);
+        steps.push(Step {
+            at_s: p.at_s,
+            what: What::Save {
+                index: i,
+                length_s: p.length_s,
+            },
+            expects_clip: !in_down,
+        });
+    }
+    // stable by (second, rank): events by their kind, a save after every event of the same second
+    steps.sort_by_key(|s| {
+        (
+            s.at_s,
+            match s.what {
+                What::Event(k) => k as u8,
+                What::Save { .. } => 100,
+            },
+        )
+    });
+    steps
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionExpectation {
+    start_s: u64,
+    end_s: u64,
+    /// The history encoder starts once per session: a failure ends the session, a new one begins only with the explicit restart.
+    encoder_starts: u32,
+    ends_by: &'static str,
+}
+
+fn expected_sessions(steps: &[Step], total_s: u64) -> Vec<SessionExpectation> {
+    let mut out = Vec::new();
+    let mut start = Some(0u64);
+    for s in steps {
+        let What::Event(k) = s.what else { continue };
+        match k {
+            EventKind::SourceRotation => {
+                if let Some(st) = start.take() {
+                    out.push(SessionExpectation {
+                        start_s: st,
+                        end_s: s.at_s,
+                        encoder_starts: 1,
+                        ends_by: "source rotation",
+                    });
+                }
+                start = Some(s.at_s);
+            }
+            EventKind::EncoderFailure | EventKind::AppCrash => {
+                if let Some(st) = start.take() {
+                    let by = if k == EventKind::AppCrash {
+                        "application crash"
+                    } else {
+                        "encoder failure"
+                    };
+                    out.push(SessionExpectation {
+                        start_s: st,
+                        end_s: s.at_s,
+                        encoder_starts: 1,
+                        ends_by: by,
+                    });
+                }
+            }
+            EventKind::Restart => start = Some(s.at_s),
+            EventKind::NoSpaceStart | EventKind::NoSpaceEnd => {}
+        }
+    }
+    if let Some(st) = start {
+        out.push(SessionExpectation {
+            start_s: st,
+            end_s: total_s,
+            encoder_starts: 1,
+            ends_by: "end of the trial",
+        });
+    }
+    out
+}
+
+#[test]
+fn simultaneous_events_have_one_fixed_order_and_a_save_always_comes_last() {
+    let saves = plan(
+        8 * 3600,
+        300,
+        Schedule::Every { period_s: 420 },
+        &[15, 30, 60, 120, 300],
+        300,
+        10,
+    );
+    let ev = plan_events(8 * 3600, 120);
+    let steps = timeline(&saves, &ev, 120);
+    // at 6 h: the rotation, then the start of the no-space window (the window therefore applies to the NEW session)
+    let at6: Vec<&What> = steps
+        .iter()
+        .filter(|s| s.at_s == 6 * 3600)
+        .map(|s| &s.what)
+        .collect();
+    assert_eq!(at6[0], &What::Event(EventKind::SourceRotation));
+    assert_eq!(at6[1], &What::Event(EventKind::NoSpaceStart));
+    // a save in the same second as an event follows it
+    let a_save_second = EventKind::SourceRotation;
+    let forced = timeline(
+        &[Planned {
+            at_s: 2 * 3600,
+            length_s: 30,
+            overlaps_previous: false,
+        }],
+        &plan_events(8 * 3600, 120),
+        120,
+    );
+    let at2: Vec<&What> = forced
+        .iter()
+        .filter(|s| s.at_s == 2 * 3600)
+        .map(|s| &s.what)
+        .collect();
+    assert_eq!(at2[0], &What::Event(a_save_second));
+    assert!(matches!(at2[1], What::Save { .. }));
+    // the whole timeline is sorted by time and deterministic
+    assert!(steps.windows(2).all(|w| w[0].at_s <= w[1].at_s));
+    assert_eq!(steps, timeline(&saves, &ev, 120));
+    // after a crash or a failure nothing starts by itself: a Restart event follows each, exactly once
+    let kinds: Vec<EventKind> = steps
+        .iter()
+        .filter_map(|s| {
+            if let What::Event(k) = s.what {
+                Some(k)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == EventKind::Restart).count(),
+        2
+    );
+    for (i, k) in kinds.iter().enumerate() {
+        if matches!(k, EventKind::EncoderFailure | EventKind::AppCrash) {
+            assert!(
+                kinds[i + 1..].contains(&EventKind::Restart),
+                "no restart after {k:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_full_schedule_on_a_virtual_clock_keeps_its_counts_sessions_and_downtimes() {
+    // 8 h in microseconds of wall time: the schedule is walked, nothing sleeps and nothing is started
+    let total = 8 * 3600;
+    let saves = plan(
+        total,
+        300,
+        Schedule::Every { period_s: 420 },
+        &[15, 30, 60, 120, 300],
+        300,
+        10,
+    );
+    assert_eq!(saves.len(), 68);
+    let ev = plan_events(total, 120);
+    let steps = timeline(&saves, &ev, 120);
+    let (mut issued, mut refused, mut sessions_open) = (0usize, 0usize, 1usize);
+    let mut clock = 0u64;
+    for s in &steps {
+        assert!(s.at_s >= clock, "time never runs backwards");
+        clock = s.at_s;
+        match &s.what {
+            What::Save { .. } if s.expects_clip => issued += 1,
+            What::Save { .. } => refused += 1,
+            What::Event(EventKind::Restart) => sessions_open += 1,
+            What::Event(EventKind::SourceRotation) => sessions_open += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(issued + refused, 68, "every planned save is accounted for");
+    assert!(
+        refused <= 3,
+        "only the saves inside a downtime are refused: {refused}"
+    );
+    assert!(issued >= 65);
+    // sessions: 0-2h, 2h-3h(failure), restart 3h..4h, 4h-5h(crash), restart 5h..6h, 6h-8h  => the rotation at 6 h opens the last one
+    let ses = expected_sessions(&steps, total);
+    assert_eq!(sessions_open, 1 + 3 + 2);
+    assert_eq!(
+        ses.iter()
+            .map(|s| (s.start_s / 3600, s.ends_by))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, "source rotation"),
+            (2, "encoder failure"),
+            (3, "source rotation"), // the restart after the failure at 3 h opens a session that the 4 h rotation ends
+            (4, "application crash"),
+            (5, "source rotation"),
+            (6, "end of the trial"),
+        ]
+    );
+    assert!(
+        ses.iter().all(|s| s.encoder_starts == 1),
+        "one history encoder start per session, never a restart inside one"
+    );
+    assert!(ses.windows(2).all(|w| w[0].end_s <= w[1].start_s + 3600));
+}
+
+#[test]
+fn the_shortened_real_trial_keeps_the_same_order_in_at_most_600_s() {
+    let total = 540;
+    let ev = plan_events(total, 20);
+    assert!(ev.iter().all(|(t, _)| *t <= total));
+    assert_eq!(
+        ev.iter().map(|(_, k)| *k).collect::<Vec<_>>(),
+        plan_events(8 * 3600, 20)
+            .iter()
+            .map(|(_, k)| *k)
+            .collect::<Vec<_>>(),
+        "the same events in the same order as the 8 h plan"
+    );
+    let saves = plan(
+        total,
+        45,
+        Schedule::Every { period_s: 40 },
+        &[10, 20, 40],
+        40,
+        4,
+    );
+    let steps = timeline(&saves, &ev, 20);
+    assert!(steps.iter().all(|s| s.at_s <= total));
+    assert!(
+        total <= SMOKE_LIMIT_S,
+        "a synthetic trial of this session stays within the smoke limit"
+    );
 }

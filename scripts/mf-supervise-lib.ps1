@@ -245,12 +245,13 @@ function Start-MfSampler {
         [string]$ScriptFile = (Join-Path $PSScriptRoot 'mf-sampler.ps1'),
         [Parameter(Mandatory)][string]$CsvFile,
         [int]$IntervalMs = 500,
-        [Parameter(Mandatory)][int]$MaxSeconds
+        [Parameter(Mandatory)][int]$MaxSeconds,
+        [string]$ExtraArguments = ''   # 057H: optional further arguments of the sampler script (-MarkerFile, -DiagFile, -CounterDll)
     )
     $pwsh = (Get-Command pwsh).Source
     $csvFull = Get-MfFullPath $CsvFile
     if (Test-Path -LiteralPath $csvFull) { Move-Item -LiteralPath $csvFull -Destination "$csvFull.prev-$([DateTime]::UtcNow.Ticks)" }   # evidence is never overwritten
-    $h = Start-MfSupervised -FilePath $pwsh -ArgumentList ('-NoProfile -NonInteractive -File "{0}" -OutFile "{1}" -IntervalMs {2} -MaxSeconds {3}' -f $ScriptFile, (Get-MfFullPath $CsvFile), $IntervalMs, $MaxSeconds) -OutFile "$CsvFile.sampler.out" -ErrFile "$CsvFile.sampler.err"
+    $h = Start-MfSupervised -FilePath $pwsh -ArgumentList (('-NoProfile -NonInteractive -File "{0}" -OutFile "{1}" -IntervalMs {2} -MaxSeconds {3}' -f $ScriptFile, (Get-MfFullPath $CsvFile), $IntervalMs, $MaxSeconds) + $(if ($ExtraArguments) { " $ExtraArguments" })) -OutFile "$CsvFile.sampler.out" -ErrFile "$CsvFile.sampler.err"
     $h | Add-Member -NotePropertyName CsvFile -NotePropertyValue (Get-MfFullPath $CsvFile) -Force
     $h | Add-Member -NotePropertyName IntervalMs -NotePropertyValue $IntervalMs -Force
     $h

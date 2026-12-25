@@ -28,8 +28,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread,
@@ -171,6 +172,36 @@ impl ProcessIdentity {
     }
 }
 
+/// What the processes of a job have used so far (the accounting of the operating system; cumulative, includes finished processes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobAccounting {
+    /// CPU time in user mode / kernel mode, in milliseconds.
+    pub user_ms: u64,
+    pub kernel_ms: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+    /// Processes ever started in the job (including children of the first one).
+    pub total_processes: u32,
+}
+
+impl JobAccounting {
+    /// The counters as the system states them: both times are in units of 100 ns.
+    fn of(info: &JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION) -> Self {
+        let to_ms = |t: i64| u64::try_from(t).unwrap_or(0) / 10_000;
+        JobAccounting {
+            user_ms: to_ms(info.BasicInfo.TotalUserTime),
+            kernel_ms: to_ms(info.BasicInfo.TotalKernelTime),
+            read_bytes: info.IoInfo.ReadTransferCount,
+            write_bytes: info.IoInfo.WriteTransferCount,
+            read_ops: info.IoInfo.ReadOperationCount,
+            write_ops: info.IoInfo.WriteOperationCount,
+            total_processes: info.BasicInfo.TotalProcesses,
+        }
+    }
+}
+
 /// A Job Object that kills its processes when closed.
 #[derive(Debug)]
 pub struct Job {
@@ -209,6 +240,27 @@ impl Job {
         let ok =
             unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), child.as_raw_handle()) };
         if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    /// The CPU time and I/O the job's processes used (Task 052: the cost of one export stage is measured, not estimated). `None` when the system refuses.
+    /// The counters survive the end of the processes while the job handle is open, so a stage can be read after it finished.
+    #[must_use]
+    pub fn accounting(&self) -> Option<JobAccounting> {
+        let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+        // SAFETY: valid job handle owned by `self`; `info` is a live, initialised struct of exactly the size passed; the optional return-length pointer is null.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicAndIoAccountingInformation,
+                (&raw mut info).cast::<c_void>(),
+                size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(JobAccounting::of(&info))
     }
 
     /// Terminates every process of the job.
@@ -463,6 +515,21 @@ where
 mod tests {
     use super::*;
 
+    /// The arithmetic alone, on known values (L-382): ten million units of 100 ns are one second, and each time keeps its own place.
+    #[test]
+    fn job_times_are_converted_from_100_ns_units_without_mixing_them() {
+        let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+        info.BasicInfo.TotalUserTime = 10_000_000;
+        info.BasicInfo.TotalKernelTime = 4_567_899;
+        info.BasicInfo.TotalProcesses = 2;
+        info.IoInfo.WriteTransferCount = 3_000_000;
+        let a = JobAccounting::of(&info);
+        assert_eq!((a.user_ms, a.kernel_ms), (1_000, 456));
+        assert_eq!((a.write_bytes, a.total_processes), (3_000_000, 2));
+        // more than 32 bits of units (about 7 minutes) are not cut
+        info.BasicInfo.TotalUserTime = 36_000_000_000;
+        assert_eq!(JobAccounting::of(&info).user_ms, 3_600_000);
+    }
     #[test]
     fn identity_of_this_process_is_alive_and_a_wrong_start_is_not() {
         let me = ProcessIdentity::current();

@@ -1,7 +1,9 @@
 //! "Pokaż w Eksploratorze": opens Windows Explorer with a file selected. Nothing is moved, renamed or deleted; the file is only revealed.
 
+#[cfg(not(test))]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
+#[cfg(not(test))]
 use std::process::Command;
 
 /// Builds the exact argument Explorer expects: `/select,"<path>"` (the quotes belong to the path, not to the whole argument).
@@ -28,6 +30,13 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("plik nie istnieje (dysk odłączony lub plik przeniesiony)".into());
     }
+    // Task 056: the tests and the evidence build only record the request (Explorer is a window of the user's desktop)
+    #[cfg(test)]
+    {
+        crate::fictional::record_reveal(path);
+        Ok(())
+    }
+    #[cfg(not(test))]
     Command::new("explorer.exe")
         .raw_arg(select_argument(&s))
         .spawn()

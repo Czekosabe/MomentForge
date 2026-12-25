@@ -86,10 +86,23 @@ pub(crate) struct Inner {
     pub(crate) drop_fragment: AtomicU64,
     /// Test hook: the strategy of the next exports (0 = the configured one, 1 = whole fragments, 2 = exact, 3 = full re-encode).
     pub(crate) strategy_override: AtomicU64,
+    /// Test hook: the audio mode of the next exact exports (0 = the default of the engine, 1.. = [`crate::AudioMode`] in declaration order).
+    pub(crate) audio_mode_override: AtomicU64,
     pub(crate) done: (Mutex<bool>, Condvar),
 }
 
 impl Inner {
+    /// The audio mode of the exact exports: the default of the engine unless a test chose another.
+    pub(crate) fn audio_mode(&self) -> crate::AudioMode {
+        match self.audio_mode_override.load(Ordering::SeqCst) {
+            1 => crate::AudioMode::Combined,
+            2 => crate::AudioMode::CombinedAudioFeed,
+            3 => crate::AudioMode::PerTrack,
+            4 => crate::AudioMode::PerTrackAudioFeed,
+            _ => crate::DEFAULT_AUDIO_MODE,
+        }
+    }
+
     /// The strategy of the exports: the configured one unless a test chose another.
     pub(crate) fn strategy(&self) -> crate::ExportStrategy {
         match self.strategy_override.load(Ordering::SeqCst) {
@@ -591,6 +604,7 @@ impl Engine {
             export_delay_ms: AtomicU64::new(0),
             drop_fragment: AtomicU64::new(0),
             strategy_override: AtomicU64::new(0),
+            audio_mode_override: AtomicU64::new(0),
             done: (Mutex::new(false), Condvar::new()),
         });
         let child = Arc::new(Mutex::new(Some(child)));
@@ -693,6 +707,17 @@ impl Engine {
             crate::ExportStrategy::FullReencode => 3,
         };
         self.inner.strategy_override.store(v, Ordering::SeqCst);
+    }
+
+    /// Test hook: chooses how the audio of the exact exports requested from now on is produced (the measurements compare the modes on the same material).
+    pub fn set_audio_mode_for_test(&self, m: crate::AudioMode) {
+        let v = match m {
+            crate::AudioMode::Combined => 1,
+            crate::AudioMode::CombinedAudioFeed => 2,
+            crate::AudioMode::PerTrack => 3,
+            crate::AudioMode::PerTrackAudioFeed => 4,
+        };
+        self.inner.audio_mode_override.store(v, Ordering::SeqCst);
     }
 
     /// Test hook: the fragment with file number `no` is treated as damaged when the watcher finds it (it is deleted and counted): a controlled gap.

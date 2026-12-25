@@ -83,3 +83,18 @@ Odzyskiwanie: dla manifestu `preparing`/`never-recorded` `.part` jest `Preparati
 
 Skrót Start/Stop w przygotowaniu (A4; zastępuje regułę sesji 5 „skrót ignorowany w całym rozruchu"): celowe naciśnięcie anuluje przygotowanie (ta sama ścieżka co przycisk Stop, także po utracie źródła); powtórzenie naciśnięcia startującego (auto-repeat, drganie styków) odfiltrowuje istniejąca reguła `HOTKEY_MIN_INTERVAL` 500 ms (rejestracja `MOD_NOREPEAT`); naciśnięcie w stanie `Stopping` lub przy odmowie z żywą sesją nic nie zmienia; naciśnięcie bezpośrednio po zakończeniu sesji (≤ 500 ms: spóźnione zdarzenie, drugie naciśnięcie anulowania) niczego nie startuje; bez sesji toggle startuje wyłącznie źródło wybrane przez użytkownika.
 
+## Aktualizacja 057M (2026-12-25; D-332; L-384; decyzja D bez zmian, zmieniona kolejność kroków)
+
+**Problem:** oś czasu i `origin` były ustalane przed przepisaniem manifestu (odczyt, zapis, `sync_all`, zmiana nazwy). W tym czasie producent nie czytał źródła. Przy zapisie dłuższym niż ok. 100 ms krótka kolejka źródła (3 obrazy) gubiła początek, a Stop lub koniec źródła nie był już sprawdzany.
+
+**Kolejność po gotowości kodera:**
+
+1. `EncoderReady`; manifest `Recording` zapisany i zsynchronizowany jako `manifest.txt.writing` (prawdziwy nadal mówi `preparing`);
+2. opróżnienie rozgrzewki (≤ 250 ms) i pomiar fazy siatki (≤ 500 ms), jak dotąd;
+3. zmiana nazwy manifestu; w krokach 1 i 3 dysk pracuje w krótkim wątku `mf-manifest`, a producent cały czas czyta źródło;
+4. opróżnienie źródła (≤ 100 ms), `t0` = najbliższa **następna** granica siatki; producent czyta źródło aż do niej. Jeżeli wątek obudzi się później niż slot po niej, wybiera następną (najwyżej 8 prób);
+5. ostatni odczyt źródła rozstrzyga: Stop lub koniec → bez osi i bez `Recording`, manifest wraca do `preparing`, a zamknięcie sesji zapisuje `never-recorded` i usuwa wyłącznie własne pliki; w przeciwnym razie `origin` → `T0Published` → `Recording`, bez pracy dyskowej pomiędzy.
+
+**Skutki:** przygotowanie trwa dłużej o najwyżej ok. slot i czas opróżnienia źródła; obraz ze znacznikiem sprzed `t0`, który dotrze, gdy slot 1 jest otwarty, jest rozgrzewką. Obcy plik `manifest.txt.writing` w folderze oznacza odmowę startu. Utrata źródła, L-371, CFR i limity kolejek bez zmian. `FrameFeed::start_step` jest wyłącznie punktem dla testów (domyślnie nic nie robi).
+
+**Granice:** awaria między krokiem 3 a pierwszym zapisanym obrazem zostawia materiał z jednym obrazem, klasyfikowany jako nagranie do odzyskania (bezpieczny kierunek, jak dotąd). Jeżeli cały wątek nagrywarki stoi, źródło może zgubić ostatnią zmianę nieruchomiejącego okna; dotyczy to każdej chwili nagrania, nie tylko startu.

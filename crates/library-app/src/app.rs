@@ -6,7 +6,7 @@ use crate::video::{self, Cmd as VCmd, Video};
 use crate::views_ui::ViewsUi;
 use crate::{Args, MAIN_START, VRAM_DEDICATED, VRAM_SHARED};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
-use library::query::{ClipQuery, ClipRow, GameFilter, GroupBy, RuleFilter, SortKey};
+use library::query::{ClipQuery, ClipRow, FolderScope, GameFilter, GroupBy, RuleFilter, SortKey};
 use library::service::{Cmd, LibraryService, QueryRequest, QueryResponse, QueryService, Wakeup};
 use library::thumbs::{ThumbCache, ThumbConfig, ThumbService, ThumbWant, thumb_key};
 use library::views::ViewSpec;
@@ -25,8 +25,15 @@ use std::time::{Duration, Instant};
 const PAGE: i64 = 128;
 /// Pages kept in memory (bounded: 24 x 128 rows).
 const MAX_PAGES: usize = 24;
-const CARD_W: f32 = 184.0;
-const CARD_H: f32 = 156.0;
+/// Cards (057): about 320 points wide in a large window (three in a row at 1360 points), about 210 in a small one; the picture is 16:9.
+const CARD_IDEAL_W: f32 = 320.0;
+const CARD_IDEAL_W_SMALL: f32 = 210.0;
+/// Space between cards.
+const CARD_GAP: f32 = 16.0;
+/// Height of the text block under the picture of a card (title, details, state).
+const CARD_TEXT_H: f32 = 64.0;
+/// Width under which the small-window layout is used (points).
+pub(crate) const SMALL_WINDOW_W: f32 = 900.0;
 const ROW_H: f32 = 70.0;
 /// Height of a group header in the grouped list.
 const GROUP_H: f32 = 30.0;
@@ -89,12 +96,71 @@ pub fn clock_text(seconds: f64) -> String {
 /// `123 MiB` / `1.4 GiB`.
 #[must_use]
 pub fn size_text(b: i64) -> String {
+    // the unit follows the size: a small positive file is never shown as "0 MiB"
     let mib = b as f64 / 1_048_576.0;
     if mib >= 1024.0 {
         format!("{:.1} GiB", mib / 1024.0)
-    } else {
+    } else if mib >= 1.0 || b <= 0 {
         format!("{mib:.0} MiB")
+    } else if b >= 1024 {
+        format!("{:.0} KiB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
     }
+}
+
+/// The stored result of a scan ("ok: N files (...)", "cancelled") in the language of the interface; anything else is shown as it is.
+#[must_use]
+pub fn scan_result_text(stored: &str) -> String {
+    if stored == "cancelled" {
+        return t("scan.cancelled");
+    }
+    let n: Vec<i64> = stored
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if stored.starts_with("ok:") && n.len() == 7 {
+        let mut m = Msg::new("scan.done");
+        for (name, v) in [
+            "files",
+            "new",
+            "changed",
+            "same",
+            "damaged",
+            "unsupported",
+            "errors",
+        ]
+        .iter()
+        .zip(n)
+        {
+            m = m.num(name, v);
+        }
+        return m.render();
+    }
+    stored.to_string()
+}
+
+/// The scan result under a folder, in a place of constant height (057I, L-379): the result comes when the scan ends, and whatever is below it (the "add
+/// folder" form) must not move under the pointer. The room is that of a usual result at this width; a longer text is cut with an ellipsis and is
+/// read in full in the hint and in the folder options.
+fn scan_result_slot(ui: &mut egui::Ui, stored: Option<&str>) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = ui.available_width();
+    let usual = scan_result_text(
+        "ok: 10 files (10 new, 0 changed, 0 unchanged), 0 damaged, 0 unsupported, 0 dir errors",
+    );
+    let room = ui.painter().layout(usual, font.clone(), GREY, width);
+    let size = Vec2::new(width, room.size().y);
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_min_height(size.y);
+        if let Some(r) = stored {
+            let text = scan_result_text(r);
+            let mut job = egui::text::LayoutJob::simple(text.clone(), font, GREY, width);
+            job.wrap.max_rows = room.rows.len().max(1);
+            ui.add(egui::Label::new(job).show_tooltip_when_elided(false))
+                .on_hover_text(text);
+        }
+    });
 }
 
 /// At most `n` characters (never splits a character), with an ellipsis.
@@ -171,6 +237,26 @@ pub fn placeholder_reason(r: &ClipRow) -> Option<&'static str> {
             Some(_) => Some("inny kodek"),
             None => Some("brak wideo"),
         },
+    }
+}
+
+/// The words of a card in the language of the interface; the names of codecs stay as they are.
+fn card_word(raw: &str) -> String {
+    match raw {
+        "brak pliku" => t("card.missing"),
+        "dysk niedostępny" => t("card.offline"),
+        "uszkodzony" => t("card.damaged"),
+        "nieobsługiwany" => t("card.unsupported"),
+        "analiza…" => t("card.analysing"),
+        "inny kodek" => t("card.other-codec"),
+        "brak wideo" => t("card.no-video"),
+        "BRAK PLIKU" => t("card.badge.missing"),
+        "NIEDOSTĘPNY" => t("card.badge.offline"),
+        "USZKODZONY" => t("card.badge.damaged"),
+        "NIEOBSŁUGIWANY" => t("card.badge.unsupported"),
+        "CZĘŚCIOWE DANE" => t("card.badge.partial"),
+        "W TRAKCIE ANALIZY" => t("card.badge.analysing"),
+        other => other.to_string(),
     }
 }
 
@@ -430,6 +516,18 @@ pub struct App {
     only_avail: bool,
     list_mode: bool,
     add_path: String,
+    /// Test only: while set, the answers of the query thread stay in their channel, so a test fixes the order of "layout" and "data arrived".
+    #[cfg(test)]
+    hold_answers_for_test: bool,
+    /// Answers taken from the library thread while they are held; delivered in one frame when the test lets them go.
+    #[cfg(test)]
+    held_for_test: Vec<library::service::QueryResponse>,
+    /// What the scanner is said to be doing (a test controls the frame in which a scan ends).
+    #[cfg(test)]
+    status_for_test: Option<library::service::ServiceStatus>,
+    /// How many times the typed path was sent.
+    #[cfg(test)]
+    adds_for_test: u32,
     /// Include sub-folders when a folder is added (default yes).
     add_recursive: bool,
     /// The native folder dialog while it is open (its own thread; polled every frame).
@@ -445,6 +543,15 @@ pub struct App {
     open_tag: u64,
     /// Path of the film the player was last told to open (cleared when it is closed): "Otwórz klip" is active for any OTHER clip (L-111).
     opened_path: Option<String>,
+    /// 056C: on a window too narrow for folders + grid + player the player is folded into a thin bar; this is the person's choice to unfold it
+    preview_user_open: bool,
+    /// Library (057): the tab of the player's tool column; the folder panel and the tool column of a small window are opened on demand.
+    player_tab: library_view::PlayerTab,
+    nav_open: bool,
+    /// The "Add folder" form is to be opened in the next frame (the button of the empty library).
+    add_open: bool,
+    tools_open: bool,
+    details_open: bool,
     /// A film waiting for the answer to "the open film has an unsaved edit" (never opened and never discarded without that answer).
     pending_open: Option<OpenTarget>,
     open_t: Option<(u64, Instant)>,
@@ -471,6 +578,18 @@ pub struct App {
     language: crate::language_ui::Language,
     /// The language the window title was last set in (the title follows a switch without a restart).
     title_lang: Option<localization::Lang>,
+    /// Task 055: the screen shown (Start / Library / Recording), the moment it changed (the 150 ms transition) and the one drawn the frame before.
+    screen: crate::start_ui::Screen,
+    screen_since: Option<Instant>,
+    /// Task 056: whether the editor was open the frame before (opening it brings the Library forward; leaving it for another screen is the user's choice).
+    editor_was_active: bool,
+    /// The decoration of the Start screen (computed once per size), the brand icon and the three latest clips of the Start screen.
+    start_cache: crate::start_ui::StartCache,
+    brand: Option<egui::TextureHandle>,
+    recent: Vec<ClipRow>,
+    /// Total clips of the library as the Start screen last heard it (None until the first answer) and whether the list needs a new question.
+    recent_total: Option<i64>,
+    recent_stale: bool,
     /// State of the seek-series benchmark.
     seek_series: SeekSeries,
     /// Time of the last fast preview seek sent while the seek bar is dragged (Task 020: at most one every 120 ms).
@@ -520,7 +639,7 @@ pub struct App {
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
-fn setup_fonts(ctx: &egui::Context) {
+pub(crate) fn setup_fonts(ctx: &egui::Context) {
     // No bundled fonts (their licences would enter the dependency list): the system UI font is loaded at run time.
     let mut fonts = egui::FontDefinitions::default();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
@@ -541,6 +660,12 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+/// A stable accessibility id for a control, independent of the shown text and of the interface language.
+fn stable_id(ui: &egui::Ui, r: &egui::Response, id: &str) {
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
 }
 
 impl App {
@@ -596,6 +721,20 @@ impl App {
             Arc::new(MfThumbGenerator),
         );
         let tex_limit = args.thumb_mem_mib * 1_048_576;
+        // the application opens on Start; a scripted run (benchmarks, self-tests, the review script) works on the Library, as before
+        let scripted = args.bench.is_some()
+            || args.ui_review.is_some()
+            || args.editor_selftest.is_some()
+            || args.recovery_selftest.is_some()
+            || args.recovery_file.is_some()
+            || args.seek_targets.is_some()
+            || args.selftest_cycles > 0;
+        let initial_screen = args.screen.unwrap_or(if scripted {
+            crate::start_ui::Screen::Library
+        } else {
+            crate::start_ui::Screen::Start
+        });
+        let open_recorder = initial_screen == crate::start_ui::Screen::Recording;
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             lib: svc,
@@ -640,6 +779,14 @@ impl App {
             only_avail: false,
             list_mode: false,
             add_path: String::new(),
+            #[cfg(test)]
+            hold_answers_for_test: false,
+            #[cfg(test)]
+            held_for_test: Vec::new(),
+            #[cfg(test)]
+            status_for_test: None,
+            #[cfg(test)]
+            adds_for_test: 0,
             add_recursive: true,
             picker: None,
             confirm_remove: None,
@@ -649,6 +796,12 @@ impl App {
             preview: None,
             open_tag: 1,
             opened_path: None,
+            preview_user_open: false,
+            player_tab: library_view::PlayerTab::default(),
+            nav_open: false,
+            add_open: false,
+            tools_open: false,
+            details_open: false,
             pending_open: None,
             open_t: None,
             open_lat: Vec::new(),
@@ -666,6 +819,21 @@ impl App {
             replay: crate::replay_ui::ReplayPanel::new(&args.dirs.settings),
             language,
             title_lang: None,
+            screen: initial_screen,
+            screen_since: None,
+            editor_was_active: false,
+            start_cache: crate::start_ui::StartCache::default(),
+            brand: Some(cc.egui_ctx.load_texture(
+                "mf-brand",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [256, 256],
+                    include_bytes!("../../../assets/branding/derived/window-icon-256.rgba"),
+                ),
+                egui::TextureOptions::LINEAR,
+            )),
+            recent: Vec::new(),
+            recent_total: None,
+            recent_stale: true,
             seek_series: SeekSeries::default(),
             seek_preview_at: None,
             ui_master: (1.0, false),
@@ -711,7 +879,7 @@ impl App {
             visible_wanting: 0,
             visible_decodable: 0,
             grid_cols: 1,
-            grid_item_h: CARD_H,
+            grid_item_h: 200.0,
             first_idx: 0,
             last_idx: 0,
             started: Instant::now(),
@@ -732,14 +900,18 @@ impl App {
         if app.args.bench.is_none() {
             app.editor.enable_projects(app.db_path.clone());
         }
+        #[cfg(test)]
+        app.hotkeys.use_fictional_registrar();
         app.requery(true, true);
         app.build_bench();
+        app.recorder.set_open(open_recorder);
         Ok(app)
     }
 
     // ---- queries -----------------------------------------------------------------------------------------------------------------------------
 
     fn requery(&mut self, reset_scroll: bool, facets: bool) {
+        self.recent_stale = true;
         self.gen_no += 1;
         self.gen_query = self.query.clone();
         self.last_requery = Instant::now();
@@ -841,7 +1013,7 @@ impl App {
     fn on_response(&mut self, r: QueryResponse) {
         self.responses += 1;
         if let Some(e) = &r.error {
-            self.notice = Some(format!("Błąd zapytania do biblioteki: {e}"));
+            self.notice = Some(Msg::new("notice.query").text("why", e.clone()).render());
             if r.aux {
                 self.org_count_pending = false;
                 if let Some(ed) = &mut self.org.editor {
@@ -1035,6 +1207,16 @@ impl App {
     }
 
     fn on_aux(&mut self, r: QueryResponse) {
+        if r.generation == RECENT_GEN {
+            self.recent = r
+                .pages
+                .into_iter()
+                .next()
+                .map(|(_, rows)| rows)
+                .unwrap_or_default();
+            self.recent_total = r.total;
+            return;
+        }
         if let Some(t) = r.tags {
             self.org.lists.tags = t;
         }
@@ -1144,7 +1326,7 @@ impl App {
         match self.views.save_smart(id, &spec) {
             Ok(new_id) => {
                 self.org.editor = None;
-                self.notice = Some(format!("Zapisano inteligentną kolekcję „{name}”."));
+                self.notice = Some(Msg::new("notice.smart-saved").text("name", name).render());
                 self.set_source(Source::Smart(new_id));
             }
             Err(e) => {
@@ -1212,6 +1394,7 @@ impl App {
                         .pages
                         .values()
                         .flatten()
+                        .chain(self.recent.iter())
                         .find(|row| row.id == r.id)
                         .map(|row| (row.size_bytes, row.modified_ms));
                     if let Some((size, modified)) = cur {
@@ -1283,21 +1466,23 @@ impl App {
         let ffmpeg = self.editor.ffmpeg_dir().map(std::path::Path::to_path_buf);
         let use_ffmpeg = hevc && self.ffmpeg_mode && ffmpeg.is_some();
         let unplayable = match state {
-            ClipState::Missing => Some("Plik nie istnieje w tym miejscu (przeniesiony lub usunięty poza aplikacją). Wpis w bibliotece zachowano.".to_string()),
-            ClipState::Unavailable => Some("Folder tego klipu jest teraz niedostępny (odłączony dysk?). Wpis w bibliotece zachowano.".to_string()),
+            ClipState::Missing => Some(localization::t("open.missing")),
+            ClipState::Unavailable => Some(localization::t("open.offline")),
             ClipState::Available if use_ffmpeg && !damaged => None,
-            ClipState::Available => video::unsupported_reason(hevc_codec.as_deref(), damaged).map(|m| {
-                if hevc && !damaged {
-                    let how = if ffmpeg.is_none() {
-                        "uruchom okno z --ffmpeg-dir <folder z DLL> (albo MF_FFMPEG_DIR) i zaznacz tryb eksperymentalny"
+            ClipState::Available => {
+                video::unsupported_reason(hevc_codec.as_deref(), damaged).map(|m| {
+                    if hevc && !damaged {
+                        let how = Msg::new(if ffmpeg.is_none() {
+                            "open.hevc.start"
+                        } else {
+                            "open.hevc.switch"
+                        });
+                        format!("{} {}", m.render(), Msg::new("open.hevc").sub("how", how))
                     } else {
-                        "zaznacz „Tryb eksperymentalny FFmpeg (HEVC)” pod przyciskami"
-                    };
-                    format!("{m} HEVC można otworzyć w trybie eksperymentalnym: {how}.")
-                } else {
-                    m
-                }
-            }),
+                        m.render()
+                    }
+                })
+            }
         };
         if let Some(msg) = unplayable {
             self.video.send(VCmd::Close);
@@ -1307,7 +1492,7 @@ impl App {
         // the editor shows ONE clip; opening another one ends the editing session. A running save (or a queued export) is NOT cancelled by this: the
         // open is refused until it ends, so its plan and its source stay as they were
         if self.editor.saving() {
-            self.notice = Some("Trwa zapis lub eksport tego filmu — poczekaj albo anuluj go, zanim otworzysz inny klip.".into());
+            self.notice = Some(localization::t("open.saving"));
             return;
         }
         if !discard && self.editor.has_unsaved_edit() {
@@ -1323,6 +1508,7 @@ impl App {
         self.seek_t = None;
         self.seek_drag = false;
         self.opened_path = Some(path.clone());
+        self.preview_user_open = true; // opening a clip shows it, also on a narrow window
         self.open_tag += 1;
         self.open_t = Some((self.open_tag, Instant::now()));
         self.video.send(VCmd::Open {
@@ -1419,7 +1605,7 @@ impl App {
         }
         let info = self.video.info();
         if let Some(e) = info.error {
-            self.notice = Some(format!("Odtwarzacz: {e}"));
+            self.notice = Some(Msg::new("notice.player").text("why", e).render());
         }
     }
 
@@ -1458,188 +1644,286 @@ impl App {
             ui.ctx()
                 .accesskit_node_builder(r.id, |n| n.set_author_id(id.to_string()));
         };
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label(t("nav.search"));
-            // the field is named by its (translated) label for assistive technology
-            let r = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(t("nav.search.hint"))
-                        .desired_width(200.0),
-                )
-                .labelled_by(label.id);
-            id(ui, &r, "mf.nav.search");
-            changed |= r.changed();
-            egui::ComboBox::from_id_salt("sort")
-                .selected_text(
-                    Msg::new("nav.sort")
-                        .text("key", sort_name(self.sort))
-                        .render(),
-                )
-                .show_ui(ui, |ui| {
-                    for k in [
-                        SortKey::Date,
-                        SortKey::Modified,
-                        SortKey::Name,
-                        SortKey::Game,
-                        SortKey::Size,
-                        SortKey::Duration,
-                        SortKey::Resolution,
-                        SortKey::Fps,
-                        SortKey::Codec,
-                    ] {
-                        changed |= ui
-                            .selectable_value(&mut self.sort, k, sort_name(k))
-                            .changed();
+        let narrow = ui.ctx().content_rect().width() < SMALL_WINDOW_W;
+        ui.add_space(8.0);
+        // Row 1 (057): the title (in a small window: the named entry to the views and folders), search, filters, a short sort, grid / list, more
+        ui.horizontal(|ui| {
+            if narrow {
+                let r = ui
+                    .selectable_label(self.nav_open, t("lib.panel"))
+                    .on_hover_text(t("lib.panel.hint"));
+                id(ui, &r, "mf.nav.panel");
+                if r.clicked() {
+                    self.nav_open = !self.nav_open;
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(t("lib.title"))
+                        .strong()
+                        .size(28.0)
+                        .color(crate::theme::TEXT),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // right to left: the last control is added first
+                let more = ui.menu_button(t("lib.more"), |ui| {
+                    ui.set_min_width(220.0);
+                    changed |= ui.checkbox(&mut self.desc, t("nav.descending")).changed();
+                    changed |= ui
+                        .checkbox(&mut self.org.search_notes, t("nav.search-notes"))
+                        .on_hover_text(t("nav.search-notes.hint"))
+                        .changed();
+                    // an HEVC clip is refused until the switch is on, so the switch cannot live only in the player of an opened clip
+                    let r = ui
+                        .checkbox(&mut self.ffmpeg_mode, t("pl.ffmpeg"))
+                        .on_hover_text(t("pl.ffmpeg.hint"));
+                    id(ui, &r, "mf.lib.hevc");
+                    if let Some(w) = &self.watcher {
+                        let st = w.status();
+                        let mut on = st.enabled;
+                        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+                        let hover = Msg::new(if st.left_damaged > 0 {
+                            "nav.watch.hint-damaged"
+                        } else {
+                            "nav.watch.hint"
+                        })
+                        .num(
+                            "watches",
+                            n(u64::try_from(st.os_watches).unwrap_or(u64::MAX)),
+                        )
+                        .num("pending", n(u64::try_from(st.pending).unwrap_or(u64::MAX)))
+                        .num("indexed", n(st.indexed))
+                        .num("missing", n(st.marked_missing))
+                        .num("reconciles", n(st.reconciles))
+                        .num("damaged", n(st.left_damaged))
+                        .render();
+                        let r = ui.checkbox(&mut on, t("nav.watch")).on_hover_text(hover);
+                        id(ui, &r, "mf.nav.watch");
+                        if r.changed() {
+                            w.set_enabled(on);
+                        }
+                        if !st.note.is_empty() {
+                            // the watcher's own note: inventoried for LOC-2
+                            ui.small(st.note);
+                        } else if st.pending > 0 {
+                            ui.small(
+                                Msg::new("nav.watch.pending")
+                                    .num("n", n(u64::try_from(st.pending).unwrap_or(u64::MAX)))
+                                    .render(),
+                            );
+                        }
                     }
                 });
-            changed |= ui.checkbox(&mut self.desc, t("nav.descending")).changed();
-            ui.label(t("nav.group"));
-            for (g, text, tip) in [
-                (None, "nav.group.none", "nav.group.none-hint"),
-                (Some(GroupBy::Game), "nav.group.game", "nav.group.game-hint"),
-                (
-                    Some(GroupBy::Month),
-                    "nav.group.month",
-                    "nav.group.month-hint",
-                ),
-                (
-                    Some(GroupBy::Folder),
-                    "nav.group.folder",
-                    "nav.group.folder-hint",
-                ),
-            ] {
-                if ui
-                    .selectable_label(self.org.group_by == g, t(text))
-                    .on_hover_text(t(tip))
-                    .clicked()
-                {
-                    self.org.group_by = g;
-                    changed = true;
-                }
-            }
-            changed |= ui
-                .checkbox(&mut self.org.search_notes, t("nav.search-notes"))
-                .on_hover_text(t("nav.search-notes.hint"))
-                .changed();
-            ui.separator();
-            ui.selectable_value(&mut self.list_mode, false, t("nav.view.grid"));
-            ui.selectable_value(&mut self.list_mode, true, t("nav.view.list"));
-            ui.separator();
-            let active = self.filters_active();
-            let label = if active > 0 {
-                Msg::new("nav.filters.active")
-                    .num("n", i64::try_from(active).unwrap_or(i64::MAX))
-                    .render()
-            } else {
-                t("nav.filters")
-            };
-            let r = ui
-                .selectable_label(self.filters_open || active > 0, label)
-                .on_hover_text(t("nav.filters.hint"));
-            id(ui, &r, "mf.nav.filters");
-            if r.clicked() {
-                self.filters_open = !self.filters_open;
-            }
-            ui.separator();
-            let r = ui
-                .button(t("nav.refresh"))
-                .on_hover_text(t("nav.refresh.hint"));
-            id(ui, &r, "mf.nav.refresh");
-            if r.clicked() {
-                self.lib.send(Cmd::ScanAll);
-            }
-            if let Some(w) = &self.watcher {
-                let st = w.status();
-                let mut on = st.enabled;
-                let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-                let hover = Msg::new(if st.left_damaged > 0 {
-                    "nav.watch.hint-damaged"
+                id(ui, &more.response, "mf.nav.more");
+                ui.add_space(4.0);
+                ui.selectable_value(&mut self.list_mode, true, t("nav.view.list"));
+                ui.selectable_value(&mut self.list_mode, false, t("nav.view.grid"));
+                ui.add_space(4.0);
+                let short = match (self.sort, self.desc) {
+                    (SortKey::Date, true) => t("lib.sort.newest"),
+                    (SortKey::Date, false) => t("lib.sort.oldest"),
+                    (k, _) => sort_name(k),
+                };
+                let sort_box = egui::ComboBox::from_id_salt("sort")
+                    .selected_text(short)
+                    .show_ui(ui, |ui| {
+                        for k in [
+                            SortKey::Date,
+                            SortKey::Modified,
+                            SortKey::Name,
+                            SortKey::Game,
+                            SortKey::Size,
+                            SortKey::Duration,
+                            SortKey::Resolution,
+                            SortKey::Fps,
+                            SortKey::Codec,
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.sort, k, sort_name(k))
+                                .changed();
+                        }
+                    });
+                id(ui, &sort_box.response, "mf.nav.sort");
+                ui.add_space(4.0);
+                let active = self.filters_active();
+                let label = if active > 0 {
+                    Msg::new("nav.filters.active")
+                        .num("n", i64::try_from(active).unwrap_or(i64::MAX))
+                        .render()
                 } else {
-                    "nav.watch.hint"
-                })
-                .num(
-                    "watches",
-                    n(u64::try_from(st.os_watches).unwrap_or(u64::MAX)),
-                )
-                .num("pending", n(u64::try_from(st.pending).unwrap_or(u64::MAX)))
-                .num("indexed", n(st.indexed))
-                .num("missing", n(st.marked_missing))
-                .num("reconciles", n(st.reconciles))
-                .num("damaged", n(st.left_damaged))
-                .render();
-                let r = ui.checkbox(&mut on, t("nav.watch")).on_hover_text(hover);
-                id(ui, &r, "mf.nav.watch");
-                if r.changed() {
-                    w.set_enabled(on);
+                    t("nav.filters")
+                };
+                let r = ui
+                    .selectable_label(self.filters_open || active > 0, label)
+                    .on_hover_text(t("nav.filters.hint"));
+                id(ui, &r, "mf.nav.filters");
+                if r.clicked() {
+                    self.filters_open = !self.filters_open;
                 }
-                if !st.note.is_empty() {
-                    // the watcher's own note: inventoried for LOC-2
-                    ui.small(st.note);
-                } else if st.pending > 0 {
-                    ui.small(
-                        Msg::new("nav.watch.pending")
-                            .num("n", n(u64::try_from(st.pending).unwrap_or(u64::MAX)))
+                ui.add_space(4.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text(t("nav.search.hint"))
+                        .desired_width(if narrow { 150.0 } else { 280.0 }),
+                );
+                // the field is named for assistive technology by its (translated) hint; there is no separate visible label
+                let name = t("nav.search");
+                ui.ctx().accesskit_node_builder(r.id, |n| {
+                    n.set_label(name.trim_end_matches(':').to_string())
+                });
+                id(ui, &r, "mf.nav.search");
+                changed |= r.changed();
+            });
+        });
+        ui.add_space(4.0);
+        let st = self.lib.status();
+        #[cfg(test)]
+        let st = self.status_for_test.clone().unwrap_or(st);
+        // Row 2: what the list shows, how many results, a running scan, grouping, ticking, refresh
+        ui.horizontal(|ui| {
+            let results = Msg::new("lib.results").num("n", self.total).render();
+            let title = self.views.describe(&self.folders);
+            if st.scanning.is_some() {
+                // a running scan needs room beside the buttons: a title too long for the rest is cut (in full in its hint)
+                let wide = |s: &str| {
+                    ui.painter()
+                        .layout_no_wrap(s.into(), egui::TextStyle::Body.resolve(ui.style()), GREY)
+                        .size()
+                        .x
+                };
+                let gap = ui.spacing().item_spacing.x;
+                let button = 2.0 * ui.spacing().button_padding.x + gap;
+                let taken: f32 = ["nav.refresh", "lib.select", "lib.group", "scan.cancel"]
+                    .iter()
+                    .map(|k| wide(&t(k)) + button)
+                    .sum();
+                let room = ui.available_width() - taken - wide(&results) - 2.0 * gap - 40.0;
+                let mut job = egui::text::LayoutJob::simple(
+                    title,
+                    egui::FontId::proportional(19.0),
+                    crate::theme::TEXT,
+                    room.max(0.0),
+                );
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let galley = ui.painter().layout_job(job);
+                ui.label(galley);
+            } else {
+                ui.label(
+                    egui::RichText::new(title)
+                        .strong()
+                        .size(19.0)
+                        .color(crate::theme::TEXT),
+                );
+            }
+            ui.colored_label(GREY, results);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = ui
+                    .button(t("nav.refresh"))
+                    .on_hover_text(t("nav.refresh.hint"));
+                id(ui, &r, "mf.nav.refresh");
+                if r.clicked() {
+                    self.lib.send(Cmd::ScanAll);
+                }
+                if self.total > 0
+                    && ui
+                        .button(t("lib.select"))
+                        .on_hover_text("Zaznacza klipy z wczytanych stron listy (do 5000), aby działać na nich zbiorczo. Ctrl+A. Esc czyści zaznaczenie.")
+                        .clicked()
+                {
+                    self.select_loaded();
+                }
+                let group_menu = ui.menu_button(t("lib.group"), |ui| {
+                    for (g, text, tip) in [
+                        (None, "nav.group.none", "nav.group.none-hint"),
+                        (Some(GroupBy::Game), "nav.group.game", "nav.group.game-hint"),
+                        (
+                            Some(GroupBy::Month),
+                            "nav.group.month",
+                            "nav.group.month-hint",
+                        ),
+                        (
+                            Some(GroupBy::Folder),
+                            "nav.group.folder",
+                            "nav.group.folder-hint",
+                        ),
+                    ] {
+                        if ui
+                            .selectable_label(self.org.group_by == g, t(text))
+                            .on_hover_text(t(tip))
+                            .clicked()
+                        {
+                            self.org.group_by = g;
+                            changed = true;
+                            ui.close();
+                        }
+                    }
+                });
+                id(ui, &group_menu.response, "mf.nav.group");
+                // a running scan is told in the free part of this row: a row of its own came and went with every scan and moved the whole view
+                if let Some((_, name)) = &st.scanning {
+                    if ui.small_button(t("scan.cancel")).clicked() {
+                        self.lib.cancel_scan();
+                    }
+                    let p = &st.progress;
+                    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+                    let text = Msg::new("scan.running")
+                        .text("name", clip_chars(name, 30))
+                        .num("files", n(p.files_seen))
+                        .num("new", n(p.new))
+                        .num("changed", n(p.changed))
+                        .num("same", n(p.unchanged))
+                        .render();
+                    ui.add(egui::Label::new(text).truncate());
+                }
+            });
+        });
+        // what limits the results, and the way back
+        let searching = !self.search.trim().is_empty();
+        let active = self.filters_active();
+        if searching || active > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(crate::theme::WARNING, t("lib.limits"));
+                if searching {
+                    ui.label(format!("„{}”", clip_chars(self.search.trim(), 30)));
+                }
+                if active > 0 {
+                    ui.label(
+                        Msg::new("nav.filters.active")
+                            .num("n", i64::try_from(active).unwrap_or(i64::MAX))
                             .render(),
                     );
                 }
-            }
-            ui.separator();
-            let rec = ui
-                .button(t("nav.recorder"))
-                .on_hover_text(t("nav.recorder.hint"));
-            // a stable accessibility id, independent of the shown text (Task 036)
-            id(ui, &rec, "mf.rec.open");
-            if rec.clicked() {
-                self.recorder.toggle();
-            }
-            let r = ui
-                .button(t("nav.hotkeys"))
-                .on_hover_text(t("nav.hotkeys.hint"));
-            id(ui, &r, "mf.nav.hotkeys");
-            if r.clicked() {
-                self.hotkeys.toggle();
-            }
-            let r = ui
-                .button(t("nav.replay"))
-                .on_hover_text(t("nav.replay.hint"));
-            id(ui, &r, "mf.nav.replay");
-            if r.clicked() {
-                self.replay.toggle();
-            }
-            let r = ui.button(t("nav.about")).on_hover_text(t("nav.about.hint"));
-            id(ui, &r, "mf.nav.about");
-            if r.clicked() {
-                self.about.toggle();
-            }
-            // the language setting: its label names both languages, so it can be found whatever the current language is
-            let r = ui
-                .button(t("nav.language"))
-                .on_hover_text(t("nav.language.hint"));
-            id(ui, &r, "mf.nav.language");
-            if r.clicked() {
-                self.language.toggle();
-            }
-        });
+                if ui.small_button(t("lib.clear-all")).clicked() {
+                    self.search.clear();
+                    self.clear_filters();
+                    changed = true;
+                }
+            });
+        }
         if self.filters_open {
             ui.horizontal_wrapped(|ui| {
                 let game_text = match &self.game_sel {
-                    GameFilter::Any => "Wszystkie gry".to_string(),
-                    GameFilter::NoGame => "Bez gry".to_string(),
+                    GameFilter::Any => t("fl.all-games"),
+                    GameFilter::NoGame => t("fl.no-game"),
                     GameFilter::Named(n) => clip_chars(n, 24),
                 };
                 egui::ComboBox::from_id_salt("game")
                     .selected_text(game_text)
                     .show_ui(ui, |ui| {
                         changed |= ui
-                            .selectable_value(&mut self.game_sel, GameFilter::Any, "Wszystkie gry")
+                            .selectable_value(
+                                &mut self.game_sel,
+                                GameFilter::Any,
+                                t("fl.all-games"),
+                            )
                             .changed();
                         for (g, n) in &self.games {
                             let (val, text) = match g {
                                 Some(name) => {
                                     (GameFilter::Named(name.clone()), format!("{name} ({n})"))
                                 }
-                                None => (GameFilter::NoGame, format!("Bez gry ({n})")),
+                                None => (GameFilter::NoGame, format!("{} ({n})", t("fl.no-game"))),
                             };
                             changed |= ui.selectable_value(&mut self.game_sel, val, text).changed();
                         }
@@ -1648,17 +1932,17 @@ impl App {
                     .add(egui::Slider::new(&mut self.min_mib, 0..=2000).text("min MiB"))
                     .changed();
                 let presets = [
-                    "Dowolna data",
-                    "ostatnie 7 dni",
-                    "ostatnie 30 dni",
-                    "ostatni rok",
+                    t("fl.date.any"),
+                    t("fl.date.7"),
+                    t("fl.date.30"),
+                    t("fl.date.year"),
                 ];
                 let before = self.date_preset;
                 egui::ComboBox::from_id_salt("date")
-                    .selected_text(presets[self.date_preset])
+                    .selected_text(presets[self.date_preset].clone())
                     .show_ui(ui, |ui| {
                         for (i, p) in presets.iter().enumerate() {
-                            ui.selectable_value(&mut self.date_preset, i, *p);
+                            ui.selectable_value(&mut self.date_preset, i, p.as_str());
                         }
                     });
                 if before != self.date_preset {
@@ -1668,59 +1952,35 @@ impl App {
                     changed = true;
                 }
                 changed |= ui
-                    .checkbox(&mut self.only_avail, "tylko dostępne")
+                    .checkbox(&mut self.only_avail, t("fl.only-avail"))
                     .changed();
                 changed |= ui
-                    .checkbox(&mut self.views.fav_only, "tylko ulubione")
+                    .checkbox(&mut self.views.fav_only, t("fl.only-fav"))
                     .changed();
-                if self.filters_active() > 0 && ui.button("Wyczyść filtry").clicked() {
+                if self.filters_active() > 0 && ui.button(t("fl.clear")).clicked() {
                     self.clear_filters();
                     changed = true;
                 }
+                ui.separator();
+                self.org.thresholds(ui);
             });
         }
         if changed {
             self.apply_inputs();
         }
-        let st = self.lib.status();
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "{} klipów w widoku — {}",
-                self.total,
-                self.views.describe(&self.folders)
-            ));
-            if let Some((_, name)) = &st.scanning {
-                let p = &st.progress;
-                ui.separator();
-                ui.label(format!(
-                    "Skanowanie „{}”: {} plików, nowe {}, zmienione {}, bez zmian {}",
-                    clip_chars(name, 30),
-                    p.files_seen,
-                    p.new,
-                    p.changed,
-                    p.unchanged
-                ));
-                if ui.small_button("Anuluj skanowanie").clicked() {
-                    self.lib.cancel_scan();
+        if st.last_error.is_some() || st.last_info.is_some() || self.org.message.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(e) = &st.last_error {
+                    ui.colored_label(crate::theme::ERROR, clip_chars(e, 100));
+                } else if let Some(m) = &st.last_info {
+                    ui.colored_label(crate::theme::SUCCESS, clip_chars(m, 100));
                 }
-            }
-            if let Some(e) = &st.last_error {
-                ui.colored_label(crate::theme::ERROR, clip_chars(e, 100));
-            } else if let Some(m) = &st.last_info {
-                ui.colored_label(crate::theme::SUCCESS, clip_chars(m, 100));
-            }
-            if let Some(m) = &self.org.message {
-                ui.colored_label(crate::theme::WARNING, clip_chars(m, 100));
-            }
-            if self.total > 0
-                && ui
-                    .small_button("Zaznacz załadowane")
-                    .on_hover_text("Zaznacza klipy z wczytanych stron listy (do 5000), aby działać na nich zbiorczo. Ctrl+A. Esc czyści zaznaczenie.")
-                    .clicked()
-            {
-                self.select_loaded();
-            }
-        });
+                if let Some(m) = &self.org.message {
+                    ui.colored_label(crate::theme::WARNING, clip_chars(m, 100));
+                }
+            });
+        }
+        ui.add_space(4.0);
     }
 
     /// Number of advanced filters that differ from the defaults (the search text and the sort order are not counted: they are always visible).
@@ -1752,49 +2012,84 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::CollapsingHeader::new("Biblioteka")
+                egui::CollapsingHeader::new(t("sb.library"))
                     .default_open(true)
                     .show(ui, |ui| self.org.library_section(ui));
-                egui::CollapsingHeader::new("Foldery źródłowe")
+                egui::CollapsingHeader::new(t("sb.folders"))
                     .default_open(true)
                     .show(ui, |ui| {
-                        changed = self.views.folder_list(ui, &folders, |ui, f| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(GREY, f.state.label());
-                                if ui.small_button("Skanuj").clicked() {
-                                    self.lib.send(Cmd::ScanFolder(f.id));
-                                }
-                                if self.confirm_remove == Some(f.id) {
-                                    if ui
-                                        .small_button("Potwierdź usunięcie z biblioteki")
-                                        .clicked()
-                                    {
-                                        remove = Some(f.id);
+                        changed = self.views.folder_list(ui, &folders, |ui, f, only| {
+                            let mut pick_only = false;
+                            ui.horizontal_wrapped(|ui| {
+                                pick_only = ui
+                                    .selectable_label(only, t("sb.only"))
+                                    .on_hover_text(format!("{}\n{}", f.path, t("sb.only.hint")))
+                                    .clicked();
+                                let state = f.state.label();
+                                ui.colored_label(
+                                    GREY,
+                                    match state {
+                                        "available" => t("sb.state.available"),
+                                        "offline" => t("sb.state.offline"),
+                                        other => other.to_string(),
+                                    },
+                                );
+                                let menu = ui.menu_button(t("sb.folder-options"), |ui| {
+                                    let scan = ui.button(t("sb.scan"));
+                                    stable_id(ui, &scan, &format!("mf.lib.folder-scan.{}", f.id));
+                                    if scan.clicked() {
+                                        self.lib.send(Cmd::ScanFolder(f.id));
+                                        ui.close();
                                     }
-                                } else if ui
-                                    .small_button("Usuń z biblioteki")
-                                    .on_hover_text(
-                                        "Usuwa tylko wpisy indeksu; pliki na dysku zostają nietknięte",
-                                    )
-                                    .clicked()
-                                {
-                                    self.confirm_remove = Some(f.id);
-                                }
+                                    if self.confirm_remove == Some(f.id) {
+                                        let ok = ui.button(t("sb.remove.confirm"));
+                                        stable_id(
+                                            ui,
+                                            &ok,
+                                            &format!("mf.lib.folder-remove-confirm.{}", f.id),
+                                        );
+                                        if ok.clicked() {
+                                            remove = Some(f.id);
+                                            ui.close();
+                                        }
+                                    } else {
+                                        let rm = ui
+                                            .button(t("sb.remove"))
+                                            .on_hover_text(t("sb.remove.hint"));
+                                        stable_id(
+                                            ui,
+                                            &rm,
+                                            &format!("mf.lib.folder-remove.{}", f.id),
+                                        );
+                                        if rm.clicked() {
+                                            self.confirm_remove = Some(f.id);
+                                        }
+                                    }
+                                    if let Some(r) = &f.last_scan_result {
+                                        ui.colored_label(GREY, scan_result_text(r));
+                                    }
+                                });
+                                stable_id(
+                                    ui,
+                                    &menu.response,
+                                    &format!("mf.lib.folder-menu.{}", f.id),
+                                );
                             });
-                            if let Some(r) = &f.last_scan_result {
-                                ui.colored_label(GREY, clip_chars(r, 40));
-                            }
+                            scan_result_slot(ui, f.last_scan_result.as_deref());
+                            pick_only
                         });
                         ui.separator();
-egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
+                        egui::CollapsingHeader::new(t("sb.add-folder"))
+.id_salt("add-folder")
 .default_open(false)
+.open(std::mem::take(&mut self.add_open).then_some(true))
 .show(ui, |ui| {
-                    ui.label("Dodaj folder:");
-                    ui.checkbox(&mut self.add_recursive, "Z podfolderami");
+                    ui.label(t("sb.add-folder.label"));
+                    ui.checkbox(&mut self.add_recursive, t("sb.subfolders"));
                     let dialog_open = self.picker.is_some();
                     if ui
-                        .add_enabled(!dialog_open, egui::Button::new("Wybierz folder…"))
-                        .on_hover_text("Standardowe okno Windows; nic nie jest kopiowane ani zmieniane")
+                        .add_enabled(!dialog_open, egui::Button::new(t("sb.pick")))
+                        .on_hover_text(t("sb.pick.hint"))
                         .clicked()
                     {
                         self.picker = Some(crate::winshell::pick_folder(None));
@@ -1825,13 +2120,16 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                         }
                     }
                     ui.add_space(2.0);
-                    ui.label("…albo wpisz ścieżkę:");
-                    ui.add(
+                    ui.label(t("sb.or-path"));
+                    let field = ui.add(
                         egui::TextEdit::singleline(&mut self.add_path)
                             .hint_text(r"D:\Klipy")
                             .desired_width(f32::INFINITY),
                     );
-                    if ui.button("Dodaj i skanuj").clicked() && !self.add_path.trim().is_empty() {
+                    stable_id(ui, &field, "mf.lib.add-path");
+                    let add = ui.button(t("sb.add-go"));
+                    stable_id(ui, &add, "mf.lib.add-go");
+                    if add.clicked() && !self.add_path.trim().is_empty() {
                         let path = PathBuf::from(self.add_path.trim());
                         if self.replay.folder_conflict(&path) {
                             self.notice = Some(t("rp.folder-conflict"));
@@ -1840,20 +2138,24 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                                 path,
                                 recursive: self.add_recursive,
                             });
+                            #[cfg(test)]
+                            {
+                                self.adds_for_test += 1;
+                            }
                         }
                         self.add_path.clear();
                     }
                     ui.separator();
-                    ui.label("Dane aplikacji:");
+                    ui.label(t("sb.appdata"));
                     ui.colored_label(
                         GREY,
                         clip_chars(&self.args.dirs.root.display().to_string(), 44),
                     )
                     .on_hover_text(self.args.dirs.root.display().to_string());
                     if ui
-                        .small_button("Wyczyść miniatury z dysku")
+                        .small_button(t("sb.clear-thumbs"))
                         .on_hover_text(
-                            "Usuwa tylko pamięć podręczną miniatur; biblioteka, ulubione i gry zostają. Miniatury powstaną ponownie.",
+                            t("sb.clear-thumbs.hint"),
                         )
                         .clicked()
                     {
@@ -1864,20 +2166,22 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                         ));
                     }
                     });
-});
-                egui::CollapsingHeader::new("Zapisane widoki i inteligentne kolekcje")
+                    });
+                egui::CollapsingHeader::new(t("sb.saved"))
                     .default_open(true)
                     .show(ui, |ui| {
                         apply = self.views.views_section(ui, || cur.clone());
                         ui.separator();
                         self.org.smart_section(ui, &saved);
                     });
-                egui::CollapsingHeader::new("Kolekcje ręczne")
+                egui::CollapsingHeader::new(t("sb.manual"))
                     .default_open(true)
                     .show(ui, |ui| self.org.collections_section(ui));
-                egui::CollapsingHeader::new("Tagi")
+                egui::CollapsingHeader::new(t("sb.tags"))
                     .default_open(true)
                     .show(ui, |ui| self.org.tags_section(ui, &saved));
+                // room under the last entry so that it can be scrolled fully into view
+                ui.add_space(28.0);
             });
         if let Some(id) = remove {
             self.lib.send(Cmd::RemoveFolder(id));
@@ -1913,15 +2217,22 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                     ui.label(d.to_string());
                     ui.label("Lista jest celowo pusta (nie pokazujemy więcej klipów, niż reguła pierwotnie dopuszczała). Wybierz „Edytuj regułę…” i popraw ją.");
                 } else if self.folders.is_empty() {
-                    ui.heading("Biblioteka jest pusta");
-                    ui.label("Dodaj folder z nagraniami (panel „Foldery” po lewej, „Dodaj folder”). Pliki zostają tam, gdzie są — biblioteka tylko je indeksuje.");
-                } else if !self.search.trim().is_empty() || self.filters_active() > 0 {
-                    ui.heading("Brak wyników");
-                    if !self.search.trim().is_empty() {
-                        ui.label(format!("Nic nie pasuje do „{}”.", clip_chars(self.search.trim(), 40)));
+                    ui.heading(t("empty.title"));
+                    ui.label(t("empty.text"));
+                    ui.add_space(8.0);
+                    let r = ui.add(crate::theme::primary_button(t("empty.add")));
+                    stable_id(ui, &r, "mf.lib.empty-add");
+                    if r.clicked() {
+                        self.add_open = true;
+                        self.nav_open = true;
                     }
-                    ui.label("Filtry zawężają widok; nic nie zostało usunięte.");
-                    if ui.button("Wyczyść wyszukiwanie i filtry").clicked() {
+                } else if !self.search.trim().is_empty() || self.filters_active() > 0 {
+                    ui.heading(t("empty.noresults"));
+                    if !self.search.trim().is_empty() {
+                        ui.label(Msg::new("empty.nomatch").text("text", clip_chars(self.search.trim(), 40)).render());
+                    }
+                    ui.label(t("empty.filters"));
+                    if ui.button(t("empty.clear")).clicked() {
                         clear = true;
                     }
                 } else if !self.views.all && self.views.checked.is_empty() {
@@ -1952,7 +2263,18 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
         let (cols, item_w, item_h) = if self.list_mode {
             (1usize, avail_w, ROW_H)
         } else {
-            (((avail_w / CARD_W).floor() as usize).max(1), CARD_W, CARD_H)
+            let ideal = if avail_w >= SMALL_WINDOW_W {
+                CARD_IDEAL_W
+            } else {
+                CARD_IDEAL_W_SMALL
+            };
+            let cols = ((avail_w / ideal).round() as usize).max(1);
+            let w = avail_w / cols as f32;
+            (
+                cols,
+                w,
+                (w - CARD_GAP) * 9.0 / 16.0 + CARD_TEXT_H + CARD_GAP,
+            )
         };
         self.grid_cols = cols;
         self.grid_item_h = item_h;
@@ -2087,9 +2409,10 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
                     if idx >= total {
                         break;
                     }
+                    let gap = if list_mode { 6.0 } else { CARD_GAP };
                     let rect = Rect::from_min_size(
                         origin + Vec2::new(col as f32 * item_w, row_y),
-                        Vec2::new(item_w - 6.0, item_h - 6.0),
+                        Vec2::new(item_w - gap, item_h - gap),
                     );
                     if !ui.is_rect_visible(rect) {
                         continue;
@@ -2258,340 +2581,24 @@ egui::CollapsingHeader::new("Dodaj folder i dane aplikacji")
         }
     }
 
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        let info = self.video.info();
-        self.review.preview_rect = (ui.max_rect().min.x, ui.max_rect().width());
-        ui.heading("Podgląd");
-        let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, w * 9.0 / 16.0), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-        match (&self.preview, info.open) {
-            (Some(t), true) => {
-                let sz = t.size_vec2();
-                let s = (rect.width() / sz.x).min(rect.height() / sz.y);
-                ui.painter().image(
-                    t.id(),
-                    Rect::from_center_size(rect.center(), sz * s),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            _ => {
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    if self.selected.is_some() {
-                        "kliknij „Otwórz klip” lub dwukrotnie klip"
-                    } else {
-                        "wybierz klip"
-                    },
-                    FontId::proportional(13.0),
-                    crate::theme::TEXT_DIM,
-                );
-            }
-        }
-        if let Some(n) = &self.notice {
-            ui.colored_label(crate::theme::WARNING, n);
-        }
-        if !info.open || self.ui_tracks.len() != info.tracks.len() {
-            // a new clip: start from what the player reports (gain 1, not muted)
-            self.ui_tracks = info.tracks.iter().map(|t| (t.gain, t.muted)).collect();
-        }
-        ui.horizontal(|ui| {
-            let has = self.selected.is_some();
-            if ui
-                .add_enabled(
-                    has && (!info.open
-                        || self.selected.as_ref().map(|r| r.path.as_str())
-                            != self.opened_path.as_deref()),
-                    crate::theme::primary_button("Otwórz klip"),
-                )
-                .clicked()
-            {
-                self.open_selected();
-            }
-            if ui
-                .add_enabled(has, egui::Button::new("Pokaż w Eksploratorze"))
-                .on_hover_text("Otwiera Eksplorator z zaznaczonym plikiem; plik nie jest zmieniany")
-                .clicked()
-                && let Some(c) = &self.selected
-                && let Err(e) = crate::explorer::reveal(std::path::Path::new(&c.path))
-            {
-                self.notice = Some(format!("Eksplorator: {e}"));
-            }
-            let label = if info.playing {
-                "Pauza"
-            } else if info.ended {
-                "Od początku"
-            } else {
-                "Odtwarzaj"
-            };
-            if ui
-                .add_enabled(info.open, egui::Button::new(label))
-                .clicked()
-            {
-                self.video.send(if info.playing {
-                    VCmd::Pause
-                } else {
-                    VCmd::Play
-                });
-            }
-            if ui
-                .add_enabled(info.open, egui::Button::new("Stop"))
-                .clicked()
-            {
-                self.video.send(VCmd::Stop);
-            }
-            if ui
-                .add_enabled(info.open, egui::Button::new("Zamknij"))
-                .clicked()
-            {
-                self.opened_path = None;
-                self.video.send(VCmd::Close);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let editable = self.selected.as_ref().is_some_and(|r| {
-                r.state == ClipState::Available && !matches!(r.meta_state, MetaState::Damaged | MetaState::Unsupported)
-            });
-            if ui
-                .add_enabled(editable && !self.editor.is_active(), egui::Button::new("Edytuj zakresy…"))
-                .on_hover_text("Wybierz kilka zakresów klipu i zapisz je bez ponownego kodowania (oryginał nie jest zmieniany).")
-                .clicked()
-                && let Some(r) = self.selected.clone()
-            {
-                self.editor.begin(
-                    &self.ctx,
-                    crate::editor_ui::ClipRef { path: PathBuf::from(&r.path), name: r.file_name.clone(), identity: r.identity.clone(), codec: r.video_codec.clone() },
-                );
-            }
-            ui.checkbox(&mut self.ffmpeg_mode, "Tryb eksperymentalny FFmpeg (HEVC)")
-                .on_hover_text("Odtwarzanie HEVC przez osobną bibliotekę FFmpeg wskazaną przez --ffmpeg-dir. Tylko dla własnych, zaufanych plików. H.264 zawsze używa dotychczasowej ścieżki.");
-        });
-        if let Some(n) = &self.editor.notice {
-            ui.colored_label(crate::theme::WARNING, n);
-        }
-        self.editor.unfinished_ui(ui);
-        if let Some(clip) = self.editor.recovery_ui(ui) {
-            self.editor.begin(&self.ctx, clip);
-        }
-        if let Some(row) = self.selected.clone() {
-            self.org.details(ui, &row);
-        }
-        if info.open && !info.backend.is_empty() {
-            ui.colored_label(GREY, format!("Dekoder: {}", info.backend));
-        }
-        if info.open && info.duration_s > 0.0 {
-            // the seek bar shows the dragged position while dragging and the player's (audio-master) position otherwise
-            let mut pos = if self.seek_drag {
-                self.seek_pos
-            } else {
-                (info.pos_s / info.duration_s).clamp(0.0, 1.0) as f32
-            };
-            // rail widths are derived from the panel width but only ever scoped, so the panel can shrink again (no feedback growth)
-            let panel_w = ui.available_width();
-            let r = ui
-                .scope(|ui| {
-                    ui.spacing_mut().slider_width = (panel_w - 24.0).max(60.0);
-                    ui.add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false))
-                })
-                .inner;
-            if r.dragged() {
-                self.seek_drag = true;
-                self.seek_pos = pos;
-                // fast preview while dragging (nearest access point, throttled); the exact seek follows when the button is released
-                if self
-                    .seek_preview_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
-                {
-                    self.seek_preview_at = Some(Instant::now());
-                    self.seek_tag += 1;
-                    self.video.send(VCmd::SeekPreview {
-                        t: (f64::from(pos) * info.duration_s * 1e7) as i64,
-                        tag: self.seek_tag,
-                    });
-                }
-            }
-            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                self.seek_drag = false;
-                self.seek_preview_at = None;
-                self.seek_tag += 1;
-                self.seek_t = Some((self.seek_tag, Instant::now()));
-                self.video.send(VCmd::Seek {
-                    t: (f64::from(pos) * info.duration_s * 1e7) as i64,
-                    tag: self.seek_tag,
-                });
-            }
-            let shown = if self.seek_drag {
-                f64::from(self.seek_pos) * info.duration_s
-            } else {
-                info.pos_s
-            };
-            ui.horizontal(|ui| {
-                ui.monospace(format!(
-                    "{} / {}",
-                    clock_text(shown),
-                    clock_text(info.duration_s)
-                ));
-                ui.colored_label(GREY, format!("{}×{}", info.src_size.0, info.src_size.1));
-                if info.ended {
-                    ui.colored_label(GREY, "koniec klipu");
-                }
-            });
-            // master volume + mute (kept across clips)
-            let mut changed = false;
-            let rail = (panel_w - 210.0).clamp(60.0, 220.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().slider_width = rail;
-                changed |= ui
-                    .checkbox(&mut self.ui_master.1, "Wycisz")
-                    .on_hover_text("Wyciszenie całości (nie zmienia głośności Windows)")
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.ui_master.0, 0.0..=2.0)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .text("Głośność"),
-                    )
-                    .changed();
-            });
-            if changed {
-                self.video.send(VCmd::SetMaster {
-                    gain: self.ui_master.0,
-                    muted: self.ui_master.1,
-                });
-            }
-            // audio tracks: independent mute and gain; the name is the one the recorder wrote, never a guessed role
-            if info.tracks.is_empty() {
-                ui.colored_label(GREY, "Klip nie ma ścieżek audio.");
-            }
-            for (i, t) in info.tracks.iter().enumerate() {
-                let Some(edit) = self.ui_tracks.get_mut(i) else {
-                    break;
-                };
-                let mut ch = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = rail;
-                    ch |= ui
-                        .checkbox(&mut edit.1, "")
-                        .on_hover_text("Wycisz tę ścieżkę")
-                        .changed();
-                    let name = if t.by_rule {
-                        format!("{} ≈", t.label)
-                    } else {
-                        t.label.clone()
-                    };
-                    let l = ui.add(egui::Label::new(name).truncate()).on_hover_text(if t.by_rule {
-                        format!("{}\nNazwa przypisana wg zmierzonej reguły kolejności kontenera (parametry ścieżek są identyczne, więc nie da się jej zweryfikować z metadanych).", t.detail)
-                    } else if t.unverified {
-                        format!("{}\nNie udało się powiązać tej ścieżki z jej wpisem w kontenerze — pokazano nazwę neutralną.", t.detail)
-                    } else {
-                        t.detail.clone()
-                    });
-                    let _ = l;
-                    ch |= ui
-                        .add_enabled(
-                            t.problem.is_empty(),
-                            egui::Slider::new(&mut edit.0, 0.0..=2.0)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                        )
-                        .changed();
-                });
-                if !t.problem.is_empty() {
-                    ui.colored_label(crate::theme::WARNING, &t.problem);
-                }
-                if ch {
-                    self.video.send(VCmd::SetTrack {
-                        index: i,
-                        gain: edit.0,
-                        muted: edit.1,
-                    });
-                }
-            }
-            if let Some(w) = &info.audio_warning {
-                ui.colored_label(crate::theme::WARNING, w);
-            } else if !info.audio_output.is_empty() {
-                ui.colored_label(GREY, format!("Wyjście audio: {}", info.audio_output));
-            }
-            if let Some(n) = &info.audio_note {
-                ui.colored_label(GREY, n);
-            }
-            if let Some(n) = &info.seek_notice {
-                ui.colored_label(crate::theme::WARNING, n);
-            }
-        }
-        ui.separator();
-        let Some(c) = self.selected.clone() else {
-            return;
-        };
-        ui.add(egui::Label::new(egui::RichText::new(c.file_name.as_str()).strong()).truncate())
-            .on_hover_text(c.file_name.as_str());
-        egui::Grid::new("details").num_columns(2).show(ui, |ui| {
-            let mut kv = |k: &str, v: String| {
-                ui.colored_label(GREY, k);
-                // long values are cut at the panel edge (hover shows all) instead of widening the panel
-                ui.add(egui::Label::new(v.as_str()).truncate())
-                    .on_hover_text(v.as_str());
-                ui.end_row();
-            };
-            kv("Ścieżka", clip_chars(&c.path, 70));
-            kv("Rozmiar", size_text(c.size_bytes));
-            kv("Długość", dur_text(c.duration_ms));
-            kv(
-                "Kontener",
-                c.container.clone().unwrap_or_else(|| "—".into()),
-            );
-            kv(
-                "Wideo",
-                format!(
-                    "{} {}x{} @ {}",
-                    c.video_codec.clone().unwrap_or_else(|| "—".into()),
-                    c.width.unwrap_or(0),
-                    c.height.unwrap_or(0),
-                    c.fps_milli
-                        .map_or("—".into(), |f| format!("{:.2}", f as f64 / 1000.0))
-                ),
-            );
-            kv(
-                "Ścieżki audio",
-                c.audio_tracks.map_or("—".into(), |n| n.to_string()),
-            );
-            kv(
-                "Data nagrania",
-                c.recorded_ms.map_or("brak w pliku".into(), date_text),
-            );
-            kv(
-                "Data modyfikacji",
-                c.modified_ms.map_or("—".into(), date_text),
-            );
-            kv(
-                "Gra",
-                c.game
-                    .clone()
-                    .unwrap_or_else(|| "— (brak informacji)".into()),
-            );
-            kv("Stan pliku", c.state.label().to_string());
-            kv(
-                "Metadane",
-                format!(
-                    "{:?}{}",
-                    c.meta_state,
-                    c.meta_error
-                        .as_deref()
-                        .map(|e| format!(" — {}", clip_chars(e, 50)))
-                        .unwrap_or_default()
-                ),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Gra:");
-            ui.add(egui::TextEdit::singleline(&mut self.game_edit).desired_width(140.0));
-            if ui.button("Przypisz").clicked() {
-                let g =
-                    (!self.game_edit.trim().is_empty()).then(|| self.game_edit.trim().to_string());
-                self.lib.send(Cmd::SetClipGame(vec![c.id], g));
-            }
-        });
+    /// Every texture an own part of the application holds (the logo, the preview frame, the thumbnails, the About window, the editor tiles, the window
+    /// previews): the provenance gate of the evidence images accepts no other texture than these and the font atlas.
+    #[cfg(test)]
+    pub(crate) fn owned_texture_ids_for_test(&self) -> Vec<egui::TextureId> {
+        let mut v: Vec<egui::TextureId> = Vec::new();
+        v.extend(self.brand.iter().map(egui::TextureHandle::id));
+        v.extend(self.preview.iter().map(egui::TextureHandle::id));
+        v.extend(self.textures.values().map(|t| t.handle.id()));
+        v.extend(self.about.texture_ids_for_test());
+        v.extend(self.editor.texture_ids_for_test());
+        v.extend(self.recorder.texture_ids_for_test());
+        v
+    }
+
+    /// The folders the library reads (source of every thumbnail and clip name on screen).
+    #[cfg(test)]
+    pub(crate) fn library_roots_for_test(&self) -> Vec<String> {
+        self.folders.iter().map(|f| f.path.clone()).collect()
     }
 
     // ---- measurement -------------------------------------------------------------------------------------------------------------------------
@@ -4105,10 +4112,9 @@ fn paint_item(
             Vec2::new(TILE.0 as f32 * 0.6, TILE.1 as f32 * 0.6),
         )
     } else {
-        Rect::from_min_size(
-            rect.min + Vec2::new(8.0, 6.0),
-            Vec2::new(TILE.0 as f32, TILE.1 as f32),
-        )
+        // 057: the picture fills the card width (16:9)
+        let w = rect.width() - 16.0;
+        Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(w, w * 9.0 / 16.0))
     };
     if let Some(t) = tex {
         painter.image(
@@ -4118,14 +4124,55 @@ fn paint_item(
             Color32::WHITE,
         );
     } else {
-        painter.rect_filled(trect, 2.0, crate::theme::BG_WIDGET);
-        painter.text(
-            trect.center(),
-            Align2::CENTER_CENTER,
-            reason.unwrap_or("ładowanie…"),
-            FontId::proportional(10.5),
-            dim,
+        painter.rect_filled(trect, 6.0, crate::theme::BG_WIDGET);
+        // three states that differ at a glance: loading (dim), no thumbnail for this file (text), a failure (warning colour)
+        let (text, col) = match reason {
+            None => (t("card.loading"), dim),
+            Some("brak podglądu") => (t("card.nothumb"), crate::theme::WARNING),
+            Some(r @ ("brak pliku" | "dysk niedostępny" | "uszkodzony" | "nieobsługiwany")) => {
+                (card_word(r), crate::theme::WARNING)
+            }
+            Some(r) => (card_word(r), dim),
+        };
+        if !list {
+            // a drawn film-frame mark (no glyph font dependency)
+            let c = trect.center() - Vec2::new(0.0, 12.0);
+            let r = (trect.height() * 0.12).clamp(8.0, 20.0);
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(r * 2.4, r * 1.8)),
+                4.0,
+                egui::Stroke::new(1.5, col),
+                egui::StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-r * 0.4, -r * 0.5),
+                    c + Vec2::new(-r * 0.4, r * 0.5),
+                    c + Vec2::new(r * 0.55, 0.0),
+                ],
+                col,
+                egui::Stroke::NONE,
+            ));
+        }
+        // the state text wraps inside the picture (a narrow card must not overflow it)
+        let galley = painter.layout(
+            text,
+            FontId::proportional(if list {
+                10.5
+            } else if trect.width() < 260.0 {
+                11.5
+            } else {
+                13.0
+            }),
+            col,
+            (trect.width() - 16.0).max(40.0),
         );
+        let at = if list {
+            trect.center()
+        } else {
+            trect.center() + Vec2::new(0.0, trect.height() * 0.12)
+        };
+        painter.galley(at - galley.size() / 2.0, galley, col);
     }
     let date = date_text(c.sort_date_ms);
     let game = c.game.clone().unwrap_or_else(|| "—".into());
@@ -4151,7 +4198,7 @@ fn paint_item(
             font.clone(),
             dim,
         );
-        if let Some(b) = status_badge(c) {
+        if let Some(b) = status_badge(c).map(card_word) {
             painter.text(
                 Pos2::new(x0, rect.min.y + 44.0),
                 Align2::LEFT_TOP,
@@ -4161,45 +4208,74 @@ fn paint_item(
             );
         }
     } else {
-        painter.text(
-            rect.min + Vec2::new(8.0, 100.0),
-            Align2::LEFT_TOP,
-            clip_chars(&c.file_name, 28),
-            font.clone(),
-            fg,
-        );
-        painter.text(
-            rect.min + Vec2::new(8.0, 114.0),
-            Align2::LEFT_TOP,
-            format!(
-                "{} · {} · {}",
-                dur_text(c.duration_ms),
-                size_text(c.size_bytes),
-                clip_chars(&game, 14)
+        // duration in the corner of the picture, the favourite mark in the opposite corner
+        let dur = dur_text(c.duration_ms);
+        let badge_font = FontId::proportional(12.0);
+        let galley = painter.layout_no_wrap(dur, badge_font, crate::theme::TEXT);
+        let b = Rect::from_min_size(
+            Pos2::new(
+                trect.right() - galley.size().x - 18.0,
+                trect.bottom() - 28.0,
             ),
-            font.clone(),
-            dim,
+            galley.size() + Vec2::new(12.0, 8.0),
         );
-        let line3 = status_badge(c).map_or(date, ToString::to_string);
-        painter.text(
-            rect.min + Vec2::new(8.0, 128.0),
-            Align2::LEFT_TOP,
-            line3,
-            font,
-            if status_badge(c).is_some() {
-                crate::theme::WARNING
-            } else {
-                dim
-            },
-        );
+        painter.rect_filled(b, 6.0, Color32::from_black_alpha(215));
+        painter.galley(b.min + Vec2::new(6.0, 4.0), galley, crate::theme::TEXT);
         if c.favorite {
             // drawn, not typed: the system UI font has no star glyph
+            painter.circle_filled(
+                trect.right_top() + Vec2::new(-20.0, 20.0),
+                14.0,
+                Color32::from_black_alpha(190),
+            );
             paint_star(
                 painter,
-                rect.right_top() + Vec2::new(-14.0, 13.0),
-                7.0,
+                trect.right_top() + Vec2::new(-20.0, 20.0),
+                8.0,
                 crate::theme::ACCENT,
             );
+        }
+        let x = rect.min.x + 8.0;
+        let y = trect.bottom() + 10.0;
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            clip_chars(&c.file_name, ((rect.width() - 16.0) / 7.5) as usize),
+            FontId::proportional(14.5),
+            fg,
+        );
+        let meta = if game == "—" {
+            format!("{date} · {}", size_text(c.size_bytes))
+        } else {
+            format!(
+                "{date} · {} · {}",
+                clip_chars(&game, 18),
+                size_text(c.size_bytes)
+            )
+        };
+        painter.text(
+            Pos2::new(x, y + 20.0),
+            Align2::LEFT_TOP,
+            meta,
+            FontId::proportional(12.5),
+            dim,
+        );
+        let tech = match (c.width, c.height, c.fps_milli) {
+            (Some(w), Some(h), Some(f)) if w > 0 && h > 0 => {
+                format!("{h}p · {} FPS", (f as f64 / 1000.0).round())
+            }
+            _ => String::new(),
+        };
+        if let Some(bdg) = status_badge(c).map(card_word) {
+            painter.text(
+                Pos2::new(x, y + 38.0),
+                Align2::LEFT_TOP,
+                bdg,
+                font,
+                crate::theme::WARNING,
+            );
+        } else if !tech.is_empty() {
+            painter.text(Pos2::new(x, y + 38.0), Align2::LEFT_TOP, tech, font, dim);
         }
     }
 }
@@ -4220,6 +4296,215 @@ fn paint_star(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
             color,
             egui::Stroke::NONE,
         ));
+    }
+}
+
+/// Generation number of the aux question for the latest clips of the Start screen (never equal to a list generation).
+const RECENT_GEN: u64 = u64::MAX - 7;
+/// The Start screen shows at most this many clips.
+const RECENT_N: i64 = 3;
+/// The fade and slide when the screen changes.
+const SCREEN_FADE: Duration = Duration::from_millis(150);
+
+impl App {
+    /// Changes the screen. Nothing is started or stopped by it (the history of Instant Replay and a running recording go on); the picker of the
+    /// Recording screen is opened and closed with it, the thumbnail wishes of the screen that is left are dropped.
+    fn set_screen(&mut self, s: crate::start_ui::Screen) {
+        use crate::start_ui::Screen;
+        if s == self.screen {
+            return;
+        }
+        self.recorder.set_open(s == Screen::Recording);
+        // Task 056: the player lives on the Library; a clip that plays is paused when the Library is left (its position and the open clip stay), so that
+        // no sound is left behind a screen that has no control for it
+        if self.screen == Screen::Library && self.video.info().playing {
+            self.video.send(VCmd::Pause);
+        }
+        self.screen = s;
+        self.screen_since = if self.ctx.global_style().animation_time > 0.0 {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.last_wants.clear();
+        if s == Screen::Start {
+            self.recent_stale = true;
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// The latest clips for the Start screen: one small aux question, asked when the list is stale (the screen was entered or the library changed).
+    fn request_recent(&mut self) {
+        self.recent_stale = false;
+        self.q.submit(QueryRequest {
+            aux: true,
+            generation: RECENT_GEN,
+            query: Arc::new(ClipQuery {
+                sort: SortKey::Date,
+                descending: true,
+                scope: FolderScope::All,
+                ..ClipQuery::default()
+            }),
+            pages: vec![(0, RECENT_N)],
+            want_count: true,
+            ..QueryRequest::default()
+        });
+    }
+
+    /// The screens other than the Library: drawn in the central area with a short fade (none when animations are off).
+    fn other_screen(&mut self, ui: &mut egui::Ui) {
+        use crate::start_ui::{Screen, transition};
+        let ctx = ui.ctx().clone();
+        let (alpha, dy) = match self.screen_since {
+            Some(t0) => {
+                let (a, dy) = transition(t0.elapsed(), SCREEN_FADE);
+                if a >= 1.0 {
+                    self.screen_since = None;
+                } else {
+                    ctx.request_repaint();
+                }
+                (a, dy)
+            }
+            None => (1.0, 0.0),
+        };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(crate::theme::BG_APP))
+            .show(ui, |ui| {
+                let rect = ui.max_rect().translate(Vec2::new(0.0, dy));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                child.set_opacity(alpha);
+                match self.screen {
+                    Screen::Start => self.start_content(&mut child),
+                    Screen::Recording => {
+                        let m = crate::start_ui::page_margin(child.max_rect().width());
+                        let w = (child.max_rect().width() - 2.0 * m).max(280.0);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(&mut child, |ui| {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(m);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(w);
+                                        self.recorder.show_inline(ui);
+                                    });
+                                });
+                            });
+                    }
+                    Screen::Library => {}
+                }
+            });
+    }
+
+    fn start_content(&mut self, ui: &mut egui::Ui) {
+        use crate::start_ui::{RecentCard, StartAct, StartInput};
+        if self.recent_stale {
+            self.request_recent();
+        }
+        let (status, settings) = self.replay.snapshot();
+        // the clock of the dial moves once a second while a buffer exists; nothing is repainted otherwise
+        if status.state.capturing() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        let choices = self.replay.history_choices();
+        let save_choices = self.replay.save_choices();
+        let shortcut = self
+            .hotkeys
+            .active_binding_text(crate::hotkeys::HotkeyAction::SaveReplay);
+        // thumbnails of the shown clips only (a bounded list of three); the grid's wishes are dropped when the screen changes
+        if !self.args.no_thumbs {
+            let list: Vec<ThumbWant> =
+                self.recent
+                    .iter()
+                    .filter(|c| {
+                        placeholder_reason(c).is_none()
+                            && !self.textures.get(&c.id).is_some_and(|t| {
+                                t.size == c.size_bytes && t.modified == c.modified_ms
+                            })
+                    })
+                    .map(|c| ThumbWant {
+                        id: c.id,
+                        key: thumb_key(&c.uid, c.size_bytes, c.modified_ms),
+                        path: c.path.clone().into(),
+                    })
+                    .collect();
+            let sig: Vec<String> = list.iter().map(|w| w.key.clone()).collect();
+            if sig != self.last_wants {
+                self.thumbs.want(&list);
+                self.last_wants = sig;
+            }
+        }
+        let frame_no = self.frames_total;
+        let cards: Vec<RecentCard<'_>> = self
+            .recent
+            .iter()
+            .map(|c| {
+                let tex = self
+                    .textures
+                    .get(&c.id)
+                    .filter(|t| t.size == c.size_bytes && t.modified == c.modified_ms);
+                if let Some(t) = tex {
+                    t.last_used.set(frame_no);
+                }
+                let stem = std::path::Path::new(&c.file_name)
+                    .file_stem()
+                    .map_or_else(|| c.file_name.clone(), |s| s.to_string_lossy().into_owned());
+                let sub = match &c.game {
+                    Some(g) if !g.is_empty() => format!("{g} \u{00B7} {}", size_text(c.size_bytes)),
+                    _ => size_text(c.size_bytes),
+                };
+                RecentCard {
+                    id: c.id,
+                    title: stem,
+                    subtitle: sub,
+                    duration: c
+                        .duration_ms
+                        .map(|d| crate::replay_model::fmt_clock(d.max(0) as u64))
+                        .unwrap_or_default(),
+                    texture: tex.map(|t| &t.handle),
+                }
+            })
+            .collect();
+        let inp = StartInput {
+            status: &status,
+            save_s: settings.save_s,
+            history_s: settings.history_s,
+            history_choices: &choices,
+            save_choices: &save_choices,
+            window_label: None,
+            shortcut,
+            recent: &cards,
+            library_empty: self.recent_total == Some(0),
+        };
+        let acts = crate::start_ui::start_screen(ui, &mut self.start_cache, &inp);
+        drop(cards);
+        for a in acts {
+            match a {
+                StartAct::OpenLibrary | StartAct::ShowAll => {
+                    self.set_screen(crate::start_ui::Screen::Library)
+                }
+                StartAct::OpenDetails => self.replay.open_details(),
+                StartAct::OpenClip(id) => {
+                    if let Some(row) = self.recent.iter().find(|r| r.id == id).cloned() {
+                        self.set_screen(crate::start_ui::Screen::Library);
+                        self.select(&row);
+                        self.open_selected();
+                    }
+                }
+                StartAct::RevealClip(id) => {
+                    if let Some(row) = self.recent.iter().find(|r| r.id == id)
+                        && let Err(e) = crate::explorer::reveal(std::path::Path::new(&row.path))
+                    {
+                        self.notice = Some(
+                            Msg::new("notice.reveal")
+                                .text("why", e.to_string())
+                                .render(),
+                        );
+                    }
+                }
+                other => self.replay.start_act(&other),
+            }
+        }
     }
 }
 
@@ -4317,8 +4602,23 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(400));
             }
         }
-        for r in self.q.poll() {
-            self.on_response(r);
+        #[cfg(test)]
+        let held = self.hold_answers_for_test;
+        #[cfg(not(test))]
+        let held = false;
+        #[cfg(test)]
+        if held {
+            let answers = self.q.poll();
+            self.held_for_test.extend(answers);
+        } else {
+            for r in std::mem::take(&mut self.held_for_test) {
+                self.on_response(r);
+            }
+        }
+        if !held {
+            for r in self.q.poll() {
+                self.on_response(r);
+            }
         }
         {
             let (query, folders, list_mode, org) =
@@ -4382,7 +4682,75 @@ impl eframe::App for App {
         }
         // 2. draw
         self.open_dialog(ui.ctx());
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        // Task 055: the bar (brand, Start / Library / Recording, settings) is on every screen; the library's own controls only on the Library
+        // Task 056: opening the editor brings the Library forward (the clip is edited in its central area); after that the user may go to another screen:
+        // the editor, its save and its queue go on (`poll` runs every frame) and the bar keeps a chip that leads back
+        let editor_now = self.editor.is_active();
+        if editor_now && !self.editor_was_active && self.screen != crate::start_ui::Screen::Library
+        {
+            self.set_screen(crate::start_ui::Screen::Library);
+        }
+        self.editor_was_active = editor_now;
+        let nav_status = crate::start_ui::NavStatus {
+            recording: self.recorder.activity().map(|a| {
+                let key = match a.state_key {
+                    "recording" => "nav.rec.recording",
+                    "source-lost" => "nav.rec.source-lost",
+                    "stopping" => "nav.rec.stopping",
+                    _ => "nav.rec.starting",
+                };
+                (t(key), a.can_stop)
+            }),
+            editing: (editor_now && self.screen != crate::start_ui::Screen::Library).then(|| {
+                t(if self.editor.saving() {
+                    "nav.edit.saving"
+                } else {
+                    "nav.edit.open"
+                })
+            }),
+        };
+        let nav_h = crate::start_ui::nav_height(ctx.content_rect().height());
+        let mut shown = self.screen;
+        let brand = self.brand.clone();
+        let nav_act = egui::Panel::top("nav")
+            .exact_size(nav_h)
+            .frame(egui::Frame::new().fill(crate::theme::BG_APP))
+            .show(ui, |ui| {
+                crate::start_ui::nav_bar(ui, &mut shown, brand.as_ref(), &nav_status)
+            })
+            .inner;
+        if shown != self.screen {
+            self.set_screen(shown);
+        }
+        match nav_act {
+            Some(crate::start_ui::NavAct::Language) => self.language.toggle(),
+            Some(crate::start_ui::NavAct::Hotkeys) => self.hotkeys.toggle(),
+            Some(crate::start_ui::NavAct::ReplayDetails) => self.replay.toggle(),
+            Some(crate::start_ui::NavAct::About) => self.about.toggle(),
+            Some(crate::start_ui::NavAct::StopRecording) => {
+                let _ = self.recorder.command(
+                    crate::recorder_ui::RecCommand::Stop,
+                    crate::recorder_ui::CommandOrigin::Button,
+                    &ctx,
+                );
+            }
+            None => {}
+        }
+        if self.screen == crate::start_ui::Screen::Library
+            && self.lib_mode() == library_view::LibMode::Browse
+        {
+            let m = crate::start_ui::page_margin(ui.ctx().content_rect().width()) as i8;
+            egui::Panel::top("top")
+                .frame(
+                    egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin {
+                        left: m,
+                        right: m,
+                        top: 4,
+                        bottom: 4,
+                    }),
+                )
+                .show(ui, |ui| self.top_bar(ui));
+        }
         if ui.ctx().input(|i| i.key_pressed(egui::Key::F1)) {
             self.about.toggle();
         }
@@ -4395,72 +4763,25 @@ impl eframe::App for App {
             self.about.toggle();
         }
         self.about.show(ui.ctx());
-        self.recorder.show(ui.ctx());
+        if self.screen != crate::start_ui::Screen::Recording {
+            self.recorder.show(ui.ctx());
+        }
         self.hotkeys.show(ui.ctx());
         self.replay.show(ui.ctx());
         self.language.show(ui.ctx());
         for (kind, fields) in self.language.take_log() {
             self.recorder.log_event(&kind, &fields);
         }
-        let left_r = egui::Panel::left("folders")
-            .default_size(230.0)
-            .show(ui, |ui| self.folder_panel(ui))
-            .response
-            .rect;
-        // never wider than 55 % of the window (a small window keeps a usable grid); the content scrolls instead of growing the panel
-        // and it always leaves room for at least one card next to the folder panel (230 points) so the grid never draws over it
-        let win_w = ui.ctx().content_rect().width();
-        let max_preview = (win_w - 230.0 - CARD_W - 40.0).clamp(280.0, (win_w * 0.55).max(280.0));
-        let right_r = egui::Panel::right("preview")
-            .default_size(440.0_f32.min(max_preview))
-            .size_range(280.0..=max_preview)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.preview_panel(ui));
-            })
-            .response
-            .rect;
-        self.review.root = (
-            ui.max_rect().min.x,
-            ui.max_rect().max.x,
-            ui.ctx().content_rect().max.x,
-        );
-        self.review.panels = (
-            left_r.min.x,
-            left_r.max.x,
-            right_r.min.x,
-            right_r.max.x,
-            ui.available_rect_before_wrap().min.x,
-            ui.available_rect_before_wrap().max.x,
-        );
-        if self.editor.is_active() {
-            // while a clip is being edited the editor takes the central area (the player and its tracks stay in the right panel); the grid
-            // returns when the editor is closed
-            egui::CentralPanel::default().show(ui, |ui| {
-                let info = self.video.info();
-                let mut cmds = Vec::new();
-                self.editor.show(ui, &info, &mut |c| cmds.push(c));
-                for c in cmds {
-                    self.video.send(c);
-                }
-            });
+        if self.screen == crate::start_ui::Screen::Library {
+            self.library_screen(ui);
         } else {
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new()
-                        .fill(crate::theme::BG_APP)
-                        .inner_margin(egui::Margin::same(6)),
-                )
-                .show(ui, |ui| {
-                    if let Some((ids, game)) = self.org.bulk_bar(ui) {
-                        self.lib.send(Cmd::SetClipGame(ids, Some(game)));
-                    }
-                    self.grid(ui);
-                });
+            self.other_screen(ui);
         }
         // keyboard: Esc clears the ticked clips, Ctrl+A ticks the clips whose rows are loaded (never more than the bulk limit)
-        if !ctx.egui_wants_keyboard_input() && !self.editor.is_active() {
+        if !ctx.egui_wants_keyboard_input()
+            && self.lib_mode() == library_view::LibMode::Browse
+            && self.screen == crate::start_ui::Screen::Library
+        {
             if !self.org.multi.is_empty()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
@@ -4508,6 +4829,11 @@ impl eframe::App for App {
     }
 }
 
+mod library_view;
+
+#[cfg(test)]
+mod tree_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{clip_chars, date_text, dur_text, size_text};
@@ -4533,5 +4859,10 @@ mod tests {
         assert_eq!(dur_text(None), "—");
         assert_eq!(size_text(5 * 1_048_576), "5 MiB");
         assert_eq!(size_text(3 * 1_073_741_824), "3.0 GiB");
+        // 057: a small positive file is never "0 MiB"
+        assert_eq!(size_text(798), "798 B");
+        assert_eq!(size_text(2048), "2 KiB");
+        assert_eq!(size_text(1_048_576), "1 MiB");
+        assert_eq!(size_text(0), "0 MiB");
     }
 }

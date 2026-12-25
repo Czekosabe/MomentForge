@@ -176,6 +176,9 @@ pub struct HotkeyPanel {
     save_blocked: bool,
     save_error: Option<Msg>,
     service: Option<HotkeyService>,
+    /// Task 056: the registrar thread works on a stand-in (nothing is registered in the system): the tests of the view tree and the evidence build.
+    #[cfg(test)]
+    fictional_registrar: bool,
     service_error: Option<Msg>,
     /// Generation of the configuration last sent to the registrar.
     generation: u64,
@@ -229,6 +232,8 @@ impl HotkeyPanel {
             save_blocked,
             save_error: None,
             service: None,
+            #[cfg(test)]
+            fictional_registrar: false,
             service_error: None,
             generation: 0,
             report: None,
@@ -453,7 +458,16 @@ impl HotkeyPanel {
         }
         if self.service.is_none() {
             let waker = ctx.clone();
-            match HotkeyService::start(Arc::new(move || waker.request_repaint())) {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.request_repaint());
+            #[cfg(test)]
+            let started = if self.fictional_registrar {
+                HotkeyService::start_fictional(wake)
+            } else {
+                HotkeyService::start(wake)
+            };
+            #[cfg(not(test))]
+            let started = HotkeyService::start(wake);
+            match started {
                 Ok(s) => {
                     self.push_log(
                         "hotkey-service",
@@ -643,6 +657,26 @@ impl HotkeyPanel {
                 Severity::Problem,
             )
         }
+    }
+
+    /// Task 056: from now on the registrar thread of this panel is a stand-in (nothing is registered in the system).
+    #[cfg(test)]
+    pub fn use_fictional_registrar(&mut self) {
+        self.fictional_registrar = true;
+    }
+
+    /// The combination of the action as text, but ONLY while it is really registered now (the Start screen shows a shortcut only when it works).
+    pub fn active_binding_text(&self, a: HotkeyAction) -> Option<String> {
+        if self.service_error.is_some() {
+            return None;
+        }
+        let b = self.cfg.get(a).and_then(|c| c.binding)?;
+        self.report
+            .as_ref()?
+            .results
+            .iter()
+            .any(|(x, rb, o)| *x == a && *rb == b && matches!(o, RegOutcome::Registered { .. }))
+            .then(|| b.to_string())
     }
 
     /// Whether the action is really registered now (tests).
@@ -866,6 +900,9 @@ impl HotkeyPanel {
             .collapsible(false)
             .resizable(true)
             .default_width(560.0)
+            .constrain_to(crate::start_ui::below_nav(ctx))
+            .max_height(crate::start_ui::below_nav(ctx).height() - 44.0)
+            .vscroll(true)
             .show(ctx, |ui| act = self.body(ui));
         match act {
             Some(PanelAct::Master(on)) => self.set_master(on),

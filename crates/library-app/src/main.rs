@@ -26,7 +26,14 @@ mod edit_project;
 mod editor_script;
 mod editor_ui;
 mod explorer;
+#[cfg(test)]
+mod feature_access;
+#[cfg(test)]
+mod softrender;
+// Task 056: fictional sources (windows, monitors, hotkey registrar, Explorer, folder dialog) - tests and the non-distributed evidence build only
 mod export_ui;
+#[cfg(test)]
+mod fictional;
 mod fswatch;
 mod hotkey_probe;
 mod hotkey_sys;
@@ -45,7 +52,11 @@ mod replay_model;
 #[cfg(test)]
 mod replay_synth;
 mod replay_ui;
+mod replay_window;
 mod rule_editor;
+mod start_ui;
+#[cfg(test)]
+mod test_evidence;
 mod theme;
 mod thumbgen;
 mod ui_language_sys;
@@ -166,6 +177,8 @@ pub struct Args {
     /// Task 037 (LOC-1, ADR 0069 §2): `--ui-languages "pl-PL;en-US" | none | error:<code>` - a documented test and diagnostic option that
     /// replaces the READING of the Windows preferred UI languages (nothing of the system is changed); without it Windows is read.
     pub ui_languages: Option<String>,
+    /// Task 055: --screen start|library|recording opens that screen (without it the application opens on Start; the scripted runs below open on the Library).
+    pub screen: Option<start_ui::Screen>,
 }
 
 fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
@@ -192,7 +205,11 @@ fn resolve_dirs(argv: &[String]) -> data_dirs::DataDirs {
 }
 
 fn parse_args() -> Args {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(std::env::args().skip(1).collect())
+}
+
+/// The command line as a list (the real one, or one of a test that builds the application in memory).
+fn parse_args_from(argv: Vec<String>) -> Args {
     let get = |name: &str| {
         argv.iter()
             .position(|a| a == name)
@@ -245,6 +262,7 @@ fn parse_args() -> Args {
         recovery_state: get("--recovery-state"),
         recovery_crash: get("--recovery-crash"),
         ui_languages: get("--ui-languages"),
+        screen: get("--screen").and_then(|s| start_ui::Screen::parse(&s)),
         ffmpeg_dir,
         window: get("--window-size")
             .and_then(|v| {

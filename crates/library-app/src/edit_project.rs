@@ -9,6 +9,7 @@
 //! Rules: a stored edit is never applied to a source that changed (`Project::check_source`); it is never deleted because a drive is unreachable, and a
 //! successful export does not discard it; resuming is one undoable step; a discard goes through the writer, which refuses older writes.
 
+use crate::editor_ui::{tr_ed, trf_ed};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,17 +70,15 @@ impl SessionProject {
                 Ok(Some(stored)) => match Project::decode(&stored.payload) {
                     Ok(p) => match p.check_source(doc) {
                         Ok(()) => Held::Waiting(Box::new(p)),
-                        Err(RestoreError::SourceChanged(what)) => Held::Unusable(format!(
-                            "Zachowana edycja dotyczy innej wersji pliku ({what}); zakresów nie zastosowano."
-                        )),
+                        Err(RestoreError::SourceChanged(what)) => {
+                            Held::Unusable(trf_ed("ed.the-kept-edit-belongs", &[&what]))
+                        }
                         Err(e) => Held::Unusable(e.to_string()),
                     },
-                    Err(e) => Held::Unusable(format!(
-                        "Zachowana edycja jest nieczytelna ({e}); nie zastosowano jej."
-                    )),
+                    Err(e) => Held::Unusable(trf_ed("ed.the-kept-edit-cannot", &[&e])),
                 },
                 Ok(None) => Held::None,
-                Err(e) => Held::Unusable(format!("Nie można odczytać zachowanej edycji: {e}")),
+                Err(e) => Held::Unusable(trf_ed("ed.the-kept-edit-could", &[&e])),
             },
             None => Held::None,
         };
@@ -102,9 +101,14 @@ impl SessionProject {
         Some(if self.is_held() {
             "autosave wstrzymany (czeka decyzja o zachowanej edycji)".to_string()
         } else if s.errors > 0 {
-            format!("autosave: zapisów {}, błędów {}", s.writes, s.errors)
+            localization::Msg::new("ed.autosave-errors")
+                .text("writes", s.writes.to_string())
+                .text("errors", s.errors.to_string())
+                .render()
         } else {
-            format!("autosave: zapisów {}", s.writes)
+            localization::Msg::new("ed.autosave")
+                .text("writes", s.writes.to_string())
+                .render()
         })
     }
 
@@ -125,14 +129,14 @@ impl SessionProject {
         let mut work = ed.doc().clone();
         let restored = match p.restore_into(&mut work) {
             Ok(r) => r,
-            Err(e) => return Err(format!("zachowanej edycji nie zastosowano: {e}")),
+            Err(e) => return Err(trf_ed("ed.the-kept-edit-was", &[&e])),
         };
         // one undoable step, nothing changed when the restore was refused above
         ed.apply(|d| {
             *d = work.clone();
             Ok::<(), edit_core::edl::EditError>(())
         })
-        .map_err(|e| format!("zachowanej edycji nie zastosowano: {e}"))?;
+        .map_err(|e| trf_ed("ed.the-kept-edit-was", &[&e]))?;
         self.pending_cursor = Some(p.view.cursor);
         self.active = true;
         self.last = None;
@@ -192,12 +196,9 @@ impl SessionProject {
         };
         if let Some(n) = waiting {
             ui.group(|ui| {
-                ui.colored_label(
-                    WARN,
-                    format!("Znaleziono niezakończoną edycję tego pliku: {n} zakres(ów). Autosave jest wstrzymany do czasu decyzji."),
-                );
+                ui.colored_label(WARN, trf_ed("ed.an-unfinished-edit-of", &[&n]));
                 ui.horizontal(|ui| {
-                    if ui.button("Wznów edycję").clicked() {
+                    if ui.button(tr_ed("ed.resume-edit")).clicked() {
                         choice = Some(HeldChoice::Resume);
                     }
                     choice = self.discard_buttons(ui).or(choice);
@@ -205,10 +206,7 @@ impl SessionProject {
             });
         } else if let Some(why) = unusable {
             ui.group(|ui| {
-                ui.colored_label(
-                    WARN,
-                    format!("{why} Autosave jest wstrzymany do czasu decyzji."),
-                );
+                ui.colored_label(WARN, trf_ed("ed.autosave-is-paused-until", &[&why]));
                 ui.horizontal(|ui| {
                     choice = self.discard_buttons(ui);
                 });
@@ -222,16 +220,16 @@ impl SessionProject {
     fn discard_buttons(&mut self, ui: &mut egui::Ui) -> Option<HeldChoice> {
         if self.confirm_discard {
             let mut out = None;
-            ui.colored_label(WARN, "Na pewno odrzucić zachowaną edycję?");
-            if ui.button("Tak, odrzuć").clicked() {
+            ui.colored_label(WARN, tr_ed("ed.really-discard-the-kept"));
+            if ui.button(tr_ed("ed.yes-discard")).clicked() {
                 out = Some(HeldChoice::Discard);
             }
-            if ui.button("Nie").clicked() {
+            if ui.button(tr_ed("ed.no")).clicked() {
                 self.confirm_discard = false;
             }
             out
         } else {
-            if ui.button("Odrzuć zachowaną edycję").clicked() {
+            if ui.button(tr_ed("ed.discard-the-kept-edit")).clicked() {
                 self.confirm_discard = true;
             }
             None
@@ -336,22 +334,22 @@ impl Recovery {
         let mut postpone: Option<String> = None;
         let mut discard: Option<(String, PathBuf)> = None;
         ui.group(|ui| {
-            ui.colored_label(WARN, format!("Niezakończone edycje: {}", shown.len()));
+            ui.colored_label(WARN, trf_ed("ed.unfinished-edits", &[&shown.len()]));
             for e in shown.iter().take(8) {
                 ui.horizontal_wrapped(|ui| {
                     let name = Path::new(&e.info.last_path).file_name().map_or_else(
                         || e.info.last_path.clone(),
                         |n| n.to_string_lossy().into_owned(),
                     );
-                    ui.label(format!(
-                        "„{}” — {} zakres(ów), zapisano {}",
-                        name,
-                        e.info.range_count,
-                        ago(e.info.updated_ms)
+                    ui.label(trf_ed(
+                        "ed.range-s-saved",
+                        &[&name, &e.info.range_count, &ago(e.info.updated_ms)],
                     ));
                     ui.colored_label(NOTE, state_text(&e.state));
                     let can = matches!(e.state, SourceState::Available) && e.clip.is_some();
-                    if ui.add_enabled(can, egui::Button::new("Wznów")).clicked()
+                    if ui
+                        .add_enabled(can, egui::Button::new(tr_ed("ed.resume")))
+                        .clicked()
                         && let Some(c) = &e.clip
                     {
                         action = Some((
@@ -365,25 +363,23 @@ impl Recovery {
                         ));
                     }
                     if ui
-                        .button("Odłóż")
-                        .on_hover_text(
-                            "Ukryj do następnego uruchomienia; edycja zostaje zachowana.",
-                        )
+                        .button(tr_ed("ed.postpone"))
+                        .on_hover_text(tr_ed("ed.hide-until-the-next"))
                         .clicked()
                     {
                         postpone = Some(e.info.identity.clone());
                     }
                     if self.confirm.as_deref() == Some(e.info.identity.as_str()) {
-                        if ui.button("Tak, odrzuć").clicked() {
+                        if ui.button(tr_ed("ed.yes-discard")).clicked() {
                             discard =
                                 Some((e.info.identity.clone(), PathBuf::from(&e.info.last_path)));
                         }
-                        if ui.button("Nie").clicked() {
+                        if ui.button(tr_ed("ed.no")).clicked() {
                             self.confirm = None;
                         }
                     } else if ui
-                        .button("Odrzuć")
-                        .on_hover_text("Usuwa zachowany opis edycji (nie nagranie).")
+                        .button(tr_ed("ed.discard"))
+                        .on_hover_text(tr_ed("ed.deletes-the-kept-description"))
                         .clicked()
                     {
                         self.confirm = Some(e.info.identity.clone());
@@ -410,22 +406,18 @@ impl Recovery {
 
 fn state_text(s: &SourceState) -> String {
     match s {
-        SourceState::Available => "źródło dostępne".into(),
-        SourceState::Changed(why) => format!("źródło zmienione ({why}) — zakresów nie zastosowano"),
-        SourceState::Missing => {
-            "plik nie został znaleziony (przeniesiony lub usunięty) — edycja zachowana".into()
-        }
-        SourceState::Unavailable => "folder lub dysk niedostępny — edycja zachowana".into(),
-        SourceState::UnknownToLibrary => {
-            "biblioteka nie zna tego pliku — odśwież bibliotekę".into()
-        }
+        SourceState::Available => tr_ed("ed.source-available"),
+        SourceState::Changed(why) => trf_ed("ed.source-changed-ranges-not", &[&why]),
+        SourceState::Missing => tr_ed("ed.file-not-found-moved"),
+        SourceState::Unavailable => tr_ed("ed.folder-or-drive-unavailable"),
+        SourceState::UnknownToLibrary => tr_ed("ed.the-library-does-not"),
     }
 }
 
 fn ago(ms: i64) -> String {
     let s = (library::paths::now_ms() - ms).max(0) / 1000;
     match s {
-        0..=59 => "przed chwilą".into(),
+        0..=59 => tr_ed("ed.just-now"),
         60..=3599 => format!("{} min temu", s / 60),
         3600..=86_399 => format!("{} h temu", s / 3600),
         _ => format!("{} dn. temu", s / 86_400),

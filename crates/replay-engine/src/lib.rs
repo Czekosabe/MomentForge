@@ -21,3 +21,6 @@ pub mod verify;
 pub use export::SaveHandle;
 pub use session::{Engine, StopReport, probe_encoder, session_args};
 pub use types::*;
+
+/// The audio mode of exact exports unless a test chose another (the measured choice of Task 052; see docs/phases/REPLAY_SAVE_TIME_TASK052.md).
+pub const DEFAULT_AUDIO_MODE: AudioMode = AudioMode::PerTrack;

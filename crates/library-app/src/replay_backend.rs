@@ -21,8 +21,9 @@ use replay_engine::{
 };
 
 use crate::replay_model::{
-    AudioSource, AudioState, LengthProblem, Refusal, ReplayBackend, ReplayState, ReplayStatus,
-    SaveAccepted, SaveReport, SaveResult, Unavailable, buffer_limit_bytes, validate_history_s,
+    AudioSource, AudioState, LengthProblem, RECENT_SAVES_MAX, Refusal, ReplayBackend, ReplayState,
+    ReplayStatus, SaveAccepted, SaveEntry, SaveReport, SaveResult, Unavailable, buffer_limit_bytes,
+    validate_history_s,
 };
 
 /// Builds the provider of a new session when the user switches Instant Replay on. `Err(Refusal::NoSource)` when no source is chosen: the backend never
@@ -72,6 +73,9 @@ pub struct EngineBackend {
     history_s: u32,
     running: Vec<(SaveHandle, u64)>,
     last_save: Option<SaveReport>,
+    /// When (session axis, microseconds) the save in `last_save` finished: a later-collected result that finished earlier never replaces it.
+    last_finish_us: u64,
+    recent: Vec<SaveEntry>,
     fault: Option<&'static str>,
     source_label: Option<String>,
 }
@@ -122,6 +126,8 @@ impl EngineBackend {
             history_s,
             running: Vec::new(),
             last_save: None,
+            last_finish_us: 0,
+            recent: Vec::new(),
             fault: None,
             source_label: None,
         }
@@ -159,8 +165,11 @@ impl EngineBackend {
         }
     }
 
+    /// Collects EVERY finished save of this tick (several can finish between two ticks, in any order). Each accepted command ends in exactly one entry
+    /// of `recent`; `last_save` is the one that finished last by its own clock, whatever the order of collection.
     fn collect_saves(&mut self) {
         let mut still = Vec::new();
+        let mut finished: Vec<(u64, SaveEntry)> = Vec::new();
         for (h, requested_ms) in std::mem::take(&mut self.running) {
             match h.try_report() {
                 None => still.push((h, requested_ms)),
@@ -174,22 +183,40 @@ impl EngineBackend {
                         (Some(code), _) => SaveResult::Failed(static_failure(code)),
                         (None, false) => SaveResult::Failed("export-failed"),
                     };
-                    self.last_save = Some(SaveReport {
-                        requested_ms,
-                        actual_ms,
-                        outcome,
-                    });
+                    let finish_us = r.t_us.saturating_add(r.ready_ms.saturating_mul(1000));
+                    finished.push((
+                        finish_us,
+                        SaveEntry {
+                            id: h.id.0,
+                            report: SaveReport {
+                                requested_ms,
+                                actual_ms,
+                                outcome,
+                            },
+                        },
+                    ));
                 }
             }
         }
         self.running = still;
+        finished.sort_by_key(|(t, e)| (*t, e.id));
+        for (finish_us, entry) in finished {
+            if self.recent.len() == RECENT_SAVES_MAX {
+                self.recent.remove(0);
+            }
+            self.recent.push(entry);
+            if finish_us >= self.last_finish_us {
+                self.last_finish_us = finish_us;
+                self.last_save = Some(entry.report);
+            }
+        }
     }
 }
-
 impl ReplayBackend for EngineBackend {
     fn status(&self) -> ReplayStatus {
         let mut st = ReplayStatus::disabled(self.history_s, None);
         st.last_save = self.last_save;
+        st.recent_saves.clone_from(&self.recent);
         st.source.clone_from(&self.source_label);
         let tracks = &self.settings.tracks;
         let audio = |state| {
@@ -215,11 +242,12 @@ impl ReplayBackend for EngineBackend {
                 st.available_ms = s.available_history_us / 1000;
                 st.buffer_bytes = s.bytes;
                 st.buffer_limit_bytes = buffer_limit_bytes(self.history_s, tracks.len() as u32);
-                st.saves_running = s.active_saves as u32;
+                // the number of ACCEPTED commands without a result (the buffer's pin count is not that: one save may hold more than one pin)
+                st.saves_running = u32::try_from(self.running.len()).unwrap_or(u32::MAX);
                 match e.state() {
                     EngineState::Running | EngineState::Starting => {
                         st.audio = audio(AudioState::Active);
-                        st.state = if s.active_saves > 0 {
+                        st.state = if !self.running.is_empty() {
                             ReplayState::SavingClip
                         } else if s.available_history_us == 0 {
                             ReplayState::Buffering
@@ -391,16 +419,7 @@ mod tests {
     }
 
     fn work(tag: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("perf-results")
-            .join("task049")
-            .join("it")
-            .join(format!("app-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("work");
-        std::fs::canonicalize(&d).expect("canonical")
+        crate::test_evidence::fresh_dir(&format!("app-{tag}"))
     }
 
     fn wait_for(
@@ -523,5 +542,151 @@ mod tests {
             leftover.is_empty(),
             "the private buffer is gone: {leftover:?}"
         );
+    }
+
+    fn small_settings(w: &Path) -> (EngineSettings, PathBuf) {
+        let library = w.join("Library");
+        let clips = library.join("Clips");
+        std::fs::create_dir_all(&clips).expect("clips");
+        (
+            EngineSettings {
+                ffmpeg: crate::test_evidence::gated_bins(&crate::test_evidence::task(), &bin()).0,
+                ffprobe: crate::test_evidence::gated_bins(&crate::test_evidence::task(), &bin()).1,
+                buffer_root: w.join("buffer"),
+                clips_dir: clips.clone(),
+                library_roots: vec![library],
+                width: 640,
+                height: 360,
+                fps: 60,
+                tracks: vec!["game".into(), "messenger".into(), "microphone".into()],
+                video_kbps: 4000,
+                call_log: Some(w.join("calls.log")),
+            },
+            clips,
+        )
+    }
+
+    /// Task 053: several accepted saves, finishing in any order, the section's list and the excess command. Every accepted command ends in exactly ONE
+    /// entry (a clip, a failure or a cancellation), the list stays bounded, `last_save` is one of the entries, the command beyond the limit is refused and
+    /// never appears in the list, and a Stop leaves no running save behind.
+    #[test]
+    #[ignore = "real FFmpeg/NVENC for ~90 s; scripts/test-replay-engine.ps1"]
+    fn every_accepted_save_ends_in_exactly_one_result_whatever_the_order_and_a_stop_cancels_the_rest()
+     {
+        let w = work("many-saves");
+        let (settings, clips) = small_settings(&w);
+        let factory: ProviderFactory = Box::new(|| {
+            let (p, _ctl) = SynthProvider::new(
+                640,
+                360,
+                60,
+                3,
+                Some(60 * 90),
+                Duration::from_millis(1200),
+                5,
+            );
+            Ok(Box::new(p.with_session(9)) as Box<dyn MediaProvider>)
+        });
+        let mut b = EngineBackend::new(settings, factory, 40);
+        b.enable().expect("enable");
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            b.tick(Duration::from_millis(100));
+            if b.status().available_ms >= 32_000 || Instant::now() > until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(b.status().available_ms >= 30_000, "{:?}", b.status());
+        // four saves at once: long ones first, a very short one last (it normally finishes first), then one more than the engine allows
+        let lens = [30u32, 20, 25, 2];
+        for (i, len) in lens.iter().enumerate() {
+            let a = b
+                .save_last(*len, Instant::now())
+                .unwrap_or_else(|e| panic!("save {i}: {e:?}"));
+            assert_eq!(a.requested_ms, u64::from(*len) * 1000);
+        }
+        assert_eq!(
+            b.save_last(5, Instant::now()).unwrap_err(),
+            Refusal::TooManySaves,
+            "the fifth command is refused"
+        );
+        assert_eq!(b.status().saves_running, 4);
+        // wait until the first result exists, then stop with the others possibly still running: they are cancelled, not lost
+        let until = Instant::now() + Duration::from_secs(120);
+        while b.status().recent_saves.is_empty() && Instant::now() < until {
+            b.tick(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        b.disable();
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            b.tick(Duration::from_millis(100));
+            let st = b.status();
+            if (st.recent_saves.len() == lens.len() && st.saves_running == 0)
+                || Instant::now() > until
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let st = b.status();
+        println!("RESULTS {:?}", st.recent_saves);
+        assert_eq!(
+            st.recent_saves.len(),
+            lens.len(),
+            "one result per accepted command: {:?}",
+            st.recent_saves
+        );
+        let mut ids: Vec<u64> = st.recent_saves.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), lens.len(), "every id exactly once");
+        assert!(st.recent_saves.len() <= RECENT_SAVES_MAX);
+        let clips_made = std::fs::read_dir(&clips)
+            .expect("clips")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".mp4"))
+            .count();
+        let all_names = std::fs::read_dir(&clips).expect("clips").flatten().count();
+        let completed = st
+            .recent_saves
+            .iter()
+            .filter(|e| matches!(e.report.outcome, SaveResult::Completed { .. }))
+            .count();
+        let cancelled = st
+            .recent_saves
+            .iter()
+            .filter(|e| matches!(e.report.outcome, SaveResult::Cancelled))
+            .count();
+        assert_eq!(
+            clips_made, completed,
+            "a Completed entry is a finished file"
+        );
+        assert_eq!(
+            all_names, clips_made,
+            "nothing technical or unfinished is in the library folder"
+        );
+        assert!(completed >= 1, "at least one clip finished");
+        assert!(
+            st.last_save
+                .is_some_and(|l| st.recent_saves.iter().any(|e| e.report == l)),
+            "last_save is one of the entries"
+        );
+        println!(
+            "RESULT completed={completed} cancelled={cancelled} failed={}",
+            st.recent_saves.len() - completed - cancelled
+        );
+    }
+
+    #[test]
+    fn the_failure_codes_of_the_engine_are_mapped_to_stable_words() {
+        assert_eq!(static_failure("export-quota"), "export-quota");
+        assert_eq!(static_failure("cancelled-by-stop"), "cancelled-by-stop");
+        assert_eq!(static_failure("verify-codec"), "verify-failed");
+        assert_eq!(static_failure("remux-x"), "remux-failed");
+        assert_eq!(static_failure("publish-name"), "publish-failed");
+        assert_eq!(static_failure("fragment-corrupt"), "fragment-unavailable");
+        assert_eq!(static_failure("anything else"), "export-failed");
     }
 }

@@ -11,13 +11,14 @@ use crate::export::{publish, unique_stem, verify};
 use crate::isobmff::{self, parse_init};
 use crate::plan::{AudioPlan, FragMeta, Piece, Plan, make_plan};
 use crate::session::{Inner, SegFile, lock, log_call};
-use crate::types::{Cause, ExportStrategy, SaveReport};
+use crate::types::{AudioMode, Cause, ExportStrategy, SaveMarks, SaveReport, StageRecord};
 use replay_buffer::{SaveId, SessionId, Us};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,38 @@ pub(crate) enum Feed {
         select: Option<u32>,
         /// The checksum the watcher recorded (`None`: not checked): other bytes are a damaged or replaced file.
         hash: Option<u64>,
+        /// Feed only the track fragments of these tracks (the checksum is still verified over the WHOLE file first).
+        only: Option<Vec<u32>>,
     },
+}
+
+/// Where the processes of one save write their cost record (Task 052).
+pub(crate) struct StageSink {
+    pub save: u64,
+    pub session: u64,
+    pub accepted_at: Instant,
+    pub records: Mutex<Vec<StageRecord>>,
+}
+
+impl StageSink {
+    pub(crate) fn new(save: u64, session: u64, accepted_at: Instant) -> Self {
+        Self {
+            save,
+            session,
+            accepted_at,
+            records: Mutex::new(Vec::new()),
+        }
+    }
+    pub(crate) fn push(&self, r: StageRecord) {
+        lock_plain(&self.records).push(r);
+    }
+    pub(crate) fn take(&self) -> Vec<StageRecord> {
+        std::mem::take(&mut *lock_plain(&self.records))
+    }
+}
+
+fn lock_plain<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Removes its files when dropped (every path of an export, success or not).
@@ -53,9 +85,11 @@ pub(crate) fn run_ffmpeg(
     args: &[OsString],
     feeds: Vec<Feed>,
     timeout: Duration,
+    sink: &StageSink,
 ) -> Result<(), String> {
     log_call(&inner.cfg, &inner.calls, tag);
     let started = Instant::now();
+    let started_ms = sink.accepted_at.elapsed().as_millis() as u64;
     let job = proc_job::Job::new_kill_on_close().map_err(|e| format!("job-object-{e}"))?;
     let mut cmd = Command::new(&inner.cfg.ffmpeg);
     cmd.args(args)
@@ -67,6 +101,7 @@ pub(crate) fn run_ffmpeg(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = proc_job::spawn_in_job(&job, &mut cmd)?;
+    let pid = child.id();
     let stdin = child.stdin.take();
     let mut stderr = child.stderr.take();
     let err_reader = std::thread::spawn(move || {
@@ -81,42 +116,68 @@ pub(crate) fn run_ffmpeg(
     // the feeder and the supervision run side by side: a process that stops reading would block the feeder's write for ever, so the deadline and the
     // cancellation are enforced while it writes; killing the process breaks the pipe and ends the write
     let (feed_result, status) = std::thread::scope(|sc| {
-        let feeder = sc.spawn(move || -> Result<(), String> {
+        let feeder = sc.spawn(move || -> (Result<(), String>, u64, u64, u64) {
+            let (mut fed, mut prepare, mut blocked) = (0u64, 0u64, 0u64);
             let Some(mut w) = stdin else {
-                return Ok(());
+                return (Ok(()), fed, prepare, blocked);
             };
             for f in feeds {
                 if cancel.load(Ordering::SeqCst) {
-                    return Err("cancelled-by-stop".into());
+                    return (Err("cancelled-by-stop".into()), fed, prepare, blocked);
                 }
-                let r = match f {
-                    Feed::Bytes(b) => w.write_all(&b),
+                let t0 = Instant::now();
+                let bytes: Vec<u8> = match f {
+                    Feed::Bytes(b) => b,
                     Feed::Fragment {
                         path,
                         retime,
                         select,
                         hash,
+                        only,
                     } => {
-                        let mut b = fs::read(&path).map_err(|e| format!("fragment-read: {e}"))?;
+                        let mut b = match fs::read(&path) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return (Err(format!("fragment-read: {e}")), fed, prepare, blocked);
+                            }
+                        };
                         if hash.is_some_and(|h| isobmff::fnv1a(&b) != h) {
-                            return Err(
-                                "fragment-changed: the bytes differ from what was verified".into(),
+                            return (
+                                Err("fragment-changed: the bytes differ from what was verified"
+                                    .into()),
+                                fed,
+                                prepare,
+                                blocked,
                             );
                         }
-                        if let Some((id, base)) = retime {
-                            isobmff::retime_fragment(&mut b, select, id, base)
-                                .map_err(|e| format!("retime: {e}"))?;
+                        if let Some(keep) = &only {
+                            b = match isobmff::extract_tracks(&b, keep) {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    return (Err(format!("extract: {e}")), fed, prepare, blocked);
+                                }
+                            };
                         }
-                        w.write_all(&b)
+                        if let Some((id, base)) = retime
+                            && let Err(e) = isobmff::retime_fragment(&mut b, select, id, base)
+                        {
+                            return (Err(format!("retime: {e}")), fed, prepare, blocked);
+                        }
+                        b
                     }
                 };
+                prepare += t0.elapsed().as_millis() as u64;
+                let t1 = Instant::now();
+                let r = w.write_all(&bytes);
+                blocked += t1.elapsed().as_millis() as u64;
+                fed += bytes.len() as u64;
                 // a process that stopped reading (it failed) is reported by its exit status below; the broken pipe is not the cause
                 if r.is_err() {
-                    return Ok(());
+                    return (Ok(()), fed, prepare, blocked);
                 }
             }
             // `w` is dropped here: the process sees the end of its input
-            Ok(())
+            (Ok(()), fed, prepare, blocked)
         });
         let limit = Instant::now() + timeout;
         let status = loop {
@@ -133,12 +194,33 @@ pub(crate) fn run_ffmpeg(
             }
         };
         (
-            feeder.join().unwrap_or(Err("feeder-panicked".into())),
+            feeder
+                .join()
+                .unwrap_or((Err("feeder-panicked".into()), 0, 0, 0)),
             status,
         )
     });
+    let (feed_result, fed_bytes, feed_prepare_ms, feed_blocked_ms) = feed_result;
     let err = err_reader.join().unwrap_or_default();
-    // the duration of every stage is kept with the session events (the cost of a save is measured, not guessed)
+    // the cost of every process is kept: wall time, CPU and I/O as the operating system accounted them (the job is still open here)
+    let acct = job.accounting().unwrap_or_default();
+    let ok = feed_result.is_ok() && status.is_some_and(|s| s.success());
+    sink.push(StageRecord {
+        save: sink.save,
+        session: sink.session,
+        tag: tag.to_string(),
+        pid,
+        started_ms,
+        wall_ms: started.elapsed().as_millis() as u64,
+        cpu_user_ms: acct.user_ms,
+        cpu_kernel_ms: acct.kernel_ms,
+        read_bytes: acct.read_bytes,
+        write_bytes: acct.write_bytes,
+        fed_bytes,
+        feed_prepare_ms,
+        feed_blocked_ms,
+        ok,
+    });
     lock(&inner.shared).event(format!("stage {tag} {} ms", started.elapsed().as_millis()));
     feed_result?;
     match status {
@@ -256,6 +338,10 @@ pub(crate) struct ExactInput<'a> {
     pub ticket_complete: bool,
     pub head_shortfall: Us,
     pub tail_shortfall: Us,
+    /// What `run_export` already knows about the timing of this save (pinned, started, tail ready).
+    pub marks: SaveMarks,
+    /// The audio mode fixed at the acceptance of the command.
+    pub mode: AudioMode,
 }
 
 fn metas(frags: &[SegFile]) -> Vec<FragMeta> {
@@ -272,10 +358,17 @@ fn metas(frags: &[SegFile]) -> Vec<FragMeta> {
 
 pub(crate) fn export_exact(inp: &ExactInput<'_>, strategy: ExportStrategy) -> SaveReport {
     let inner = inp.inner;
+    let sink = StageSink::new(inp.id.0, inp.session.0, inp.accepted_at);
+    let marks = std::cell::RefCell::new(inp.marks.clone());
+    let mode = inp.mode;
+    let ms = |at: Instant| at.saturating_duration_since(inp.accepted_at).as_millis() as u64;
     let fail = |why: String, processes: u32| {
         let mut r = crate::export::failed(inp.id, inp.session, inp.t, inp.x, inp.accepted_at, why);
         r.strategy = strategy;
         r.processes = processes;
+        r.stages = sink.take();
+        r.marks = marks.borrow().clone();
+        r.audio_mode = Some(mode);
         r
     };
     // the fragments: every verified one, ordered by picture number
@@ -316,8 +409,10 @@ pub(crate) fn export_exact(inp: &ExactInput<'_>, strategy: ExportStrategy) -> Sa
             _ => return fail("fragment-changed-or-missing".into(), 0),
         }
     }
-    // the disk quota of exports
-    let need: u64 = used.iter().map(|f| f.bytes).sum::<u64>() / 8 + 64 * 1024 * 1024;
+    // the disk quota of exports. The output is a copy of the fragments' video and audio (the join rewrites every byte of them) plus the re-encoded boundary
+    // pieces and the audio parts: measured at 1.05 x the fragments (Task 052, series A: 724 MB of fragments -> 760 MB written). Task 051 reserved only an
+    // eighth of the fragments, so two 300 s exports reserved about 320 MB while writing about 1.5 GB (Task 054, L-345).
+    let need: u64 = used.iter().map(|f| f.bytes).sum::<u64>() + 64 * 1024 * 1024;
     let reserved = {
         let mut g = lock(&inner.shared);
         if g.export_bytes_in_progress + need > inner.cfg.export_budget_bytes {
@@ -334,6 +429,7 @@ pub(crate) fn export_exact(inp: &ExactInput<'_>, strategy: ExportStrategy) -> Sa
         }
     }
     let _reserve = Reserve(inner, reserved);
+    marks.borrow_mut().planned_ms = Some(ms(Instant::now()));
 
     let stem = unique_stem(inp.out_dir);
     let part = inp
@@ -347,7 +443,7 @@ pub(crate) fn export_exact(inp: &ExactInput<'_>, strategy: ExportStrategy) -> Sa
     let mut processes = 0u32;
     let result = match strategy {
         ExportStrategy::FullReencode => {
-            full_reencode(inner, &init, &used, &plan, &part, &mut processes)
+            full_reencode(inner, &init, &used, &plan, &part, &mut processes, &sink)
         }
         _ => boundary(
             inner,
@@ -361,20 +457,24 @@ pub(crate) fn export_exact(inp: &ExactInput<'_>, strategy: ExportStrategy) -> Sa
             &stem,
             &mut temps,
             &mut processes,
+            &sink,
+            mode,
         ),
     };
     if let Err(e) = result {
         return fail(e, processes);
     }
+    marks.borrow_mut().processed_ms = Some(ms(Instant::now()));
     let expect_video = plan.last_slot - plan.first_slot + 1;
     processes += 1;
-    if let Err(e) = verify(inner, &part, expect_video) {
+    if let Err(e) = verify(inner, &part, expect_video, Some(&sink)) {
         return fail(e, processes);
     }
     let (path, bytes) = match publish(&part, inp.out_dir, &stem) {
         Ok(p) => p,
         Err(e) => return fail(e, processes),
     };
+    marks.borrow_mut().published_ms = Some(ms(Instant::now()));
     // the intermediate files and the `.part` are removed when `temps` drops (publish has already given the clip its final name)
     let tail = inp.tail_shortfall;
     let cause = if tail > 0 || plan.audio.tail_missing > 0 {
@@ -408,6 +508,9 @@ pub(crate) fn export_exact(inp: &ExactInput<'_>, strategy: ExportStrategy) -> Sa
         audio_tail_missing: plan.audio.tail_missing,
         export_ms: exported_at.elapsed().as_millis() as u64,
         processes,
+        stages: sink.take(),
+        marks: marks.borrow().clone(),
+        audio_mode: Some(mode),
     }
 }
 
@@ -419,6 +522,7 @@ fn full_reencode(
     plan: &Plan,
     part: &Path,
     processes: &mut u32,
+    sink: &StageSink,
 ) -> Result<(), String> {
     let tracks = inner.cfg.tracks.len();
     // the decoded pictures are counted from the first picture of the first fragment that is fed
@@ -457,12 +561,101 @@ fn full_reencode(
         retime: None,
         select: None,
         hash: Some(f.hash),
+        only: None,
     }));
     *processes += 1;
-    run_ffmpeg(inner, "export-full", &args, feeds, Duration::from_secs(900))
+    run_ffmpeg(
+        inner,
+        "export-full",
+        &args,
+        feeds,
+        Duration::from_secs(900),
+        sink,
+    )
 }
 
-/// Boundary processing: cut pieces re-encoded, whole fragments copied, audio cut once, then joined without re-encoding.
+/// The filter graph part that cuts the audio tracks in `input_tracks` (indexes among the audio streams) to `[start, end)` decoded samples and restarts their
+/// time at zero; the j-th selected track comes out as `[a{j}]`.
+fn audio_filters_sel(input_tracks: &[usize], a: &AudioPlan) -> String {
+    input_tracks
+        .iter()
+        .enumerate()
+        .map(|(j, i)| {
+            format!(
+                "[0:a:{i}]atrim=start_sample={}:end_sample={},asetpts=N/48000/TB[a{j}]",
+                a.trim_start, a.trim_end
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// The AAC encoder arguments for the selected tracks (output j carries the name of track `input_tracks[j]`).
+fn audio_encoder_args_sel(inner: &Inner, input_tracks: &[usize]) -> Vec<String> {
+    let mut a: Vec<String> = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+        .map(String::from)
+        .to_vec();
+    for (j, i) in input_tracks.iter().enumerate() {
+        let safe = safe_title(inner.cfg.tracks.get(*i).map_or("", String::as_str));
+        a.extend([
+            format!("-metadata:s:a:{j}"),
+            format!("title={safe}"),
+            format!("-metadata:s:a:{j}"),
+            format!("handler_name=mf-track-{safe}"),
+        ]);
+    }
+    a
+}
+
+/// One audio process for the tracks in `group`: decodes them from the fragments `all[plan.audio.first..=plan.audio.last]`, cuts them to the exact samples and
+/// encodes them once into `out`. With `audio_feed` only the track fragments of the group are fed to the process (the checksum is still checked on the whole file).
+#[allow(clippy::too_many_arguments)]
+fn audio_process(
+    inner: &Inner,
+    init: &[u8],
+    all: &[SegFile],
+    plan: &Plan,
+    group: &[usize],
+    track_ids: &[u32],
+    audio_feed: bool,
+    out: &Path,
+    tag: &str,
+    sink: &StageSink,
+) -> Result<(), String> {
+    let mut a = base_args();
+    a.extend(["-f", "mp4", "-i", "pipe:0", "-vn", "-filter_complex"].map(String::from));
+    a.push(audio_filters_sel(group, &plan.audio));
+    for j in 0..group.len() {
+        a.extend(["-map".to_string(), format!("[a{j}]")]);
+    }
+    a.extend(audio_encoder_args_sel(inner, group));
+    a.extend(["-movflags", "+faststart", "-f", "mp4", "-y"].map(String::from));
+    let mut args = os(a);
+    args.push(out.into());
+    let only: Option<Vec<u32>> = audio_feed.then(|| {
+        group
+            .iter()
+            .filter_map(|i| track_ids.get(*i).copied())
+            .collect()
+    });
+    // the priming of the audio is part of the decoded samples the plan counts: no edit list may drop it
+    let mut feeds = vec![Feed::Bytes(strip_edit_lists(init))];
+    feeds.extend(
+        all[plan.audio.first..=plan.audio.last]
+            .iter()
+            .map(|f| Feed::Fragment {
+                path: f.path.clone(),
+                retime: None,
+                select: None,
+                hash: Some(f.hash),
+                only: only.clone(),
+            }),
+    );
+    run_ffmpeg(inner, tag, &args, feeds, Duration::from_secs(300), sink)
+}
+
+/// Boundary processing: cut pieces re-encoded, whole fragments copied, audio cut once, then joined without re-encoding. The boundary re-encode and the audio
+/// processes are independent of each other and run side by side.
 #[allow(clippy::too_many_arguments)]
 fn boundary(
     inner: &Inner,
@@ -476,6 +669,8 @@ fn boundary(
     stem: &str,
     temps: &mut TempFiles,
     processes: &mut u32,
+    sink: &StageSink,
+    mode: AudioMode,
 ) -> Result<(), String> {
     let tracks = inner.cfg.tracks.len();
     let id = inp.id.0;
@@ -487,12 +682,40 @@ fn boundary(
             Piece::Copy => None,
         })
         .collect();
-    // 1. the re-encoded boundary pieces (one process; absent when the window is fragment-aligned)
-    let mut cut_frags: Vec<Vec<u8>> = Vec::new();
+    // the audio plan: groups of tracks, one process per group
+    let info = parse_init(init).map_err(|e| format!("init: {e}"))?;
+    let track_ids: Vec<u32> = info.audio().iter().map(|t| t.id).collect();
+    if tracks > 0 && track_ids.len() != tracks {
+        return Err(format!("audio-track-count {} != {tracks}", track_ids.len()));
+    }
+    let per_track = matches!(mode, AudioMode::PerTrack | AudioMode::PerTrackAudioFeed);
+    let audio_feed = matches!(
+        mode,
+        AudioMode::CombinedAudioFeed | AudioMode::PerTrackAudioFeed
+    );
+    let groups: Vec<Vec<usize>> = if tracks == 0 {
+        Vec::new()
+    } else if per_track {
+        (0..tracks).map(|i| vec![i]).collect()
+    } else {
+        vec![(0..tracks).collect()]
+    };
+    let audio_paths: Vec<PathBuf> = (0..groups.len())
+        .map(|g| inner.dir.join(format!(".export-{id}-{stem}.audio{g}.part")))
+        .collect();
+    temps.0.extend(audio_paths.iter().cloned());
+    let boundary_path = inner.dir.join(format!(".export-{id}-{stem}.boundary.part"));
     if !cut_pieces.is_empty() {
-        // intermediate files live in the private folder of the session, never in the library
-        let boundary_path = inner.dir.join(format!(".export-{id}-{stem}.boundary.part"));
         temps.0.push(boundary_path.clone());
+        *processes += 1;
+    }
+    *processes += groups.len() as u32;
+
+    // 1. the re-encoded boundary pieces (one process; absent when the window is fragment-aligned)
+    let boundary_stage = || -> Result<Vec<Vec<u8>>, String> {
+        if cut_pieces.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut offset = 0u32;
         let mut sel = Vec::new();
         let mut keys = vec!["eq(n,0)".to_string()];
@@ -510,6 +733,7 @@ fn boundary(
                 retime: None,
                 select: None,
                 hash: Some(all[*i].hash),
+                only: None,
             });
         }
         let mut a = base_args();
@@ -532,13 +756,13 @@ fn boundary(
         ]);
         let mut args = os(a);
         args.push((&boundary_path).into());
-        *processes += 1;
         run_ffmpeg(
             inner,
             "export-boundary",
             &args,
             feeds,
             Duration::from_secs(120),
+            sink,
         )?;
         let bytes = fs::read(&boundary_path).map_err(|e| format!("boundary-read: {e}"))?;
         let (binit, frags) =
@@ -568,42 +792,39 @@ fn boundary(
                 return Err("boundary-fragment-shape".into());
             }
         }
-        cut_frags = frags;
-    }
-    // 2. the audio: decoded from the fragments, cut to the exact samples, encoded once
-    let audio_path = inner.dir.join(format!(".export-{id}-{stem}.audio.part"));
-    temps.0.push(audio_path.clone());
-    if tracks > 0 {
-        let mut a = base_args();
-        a.extend(["-f", "mp4", "-i", "pipe:0", "-vn", "-filter_complex"].map(String::from));
-        a.push(audio_filters(tracks, &plan.audio));
-        for i in 0..tracks {
-            a.extend(["-map".to_string(), format!("[a{i}]")]);
-        }
-        a.extend(audio_encoder_args(inner));
-        a.extend(["-movflags", "+faststart", "-f", "mp4", "-y"].map(String::from));
-        let mut args = os(a);
-        args.push((&audio_path).into());
-        // the priming of the audio is part of the decoded samples the plan counts: no edit list may drop it
-        let mut feeds = vec![Feed::Bytes(strip_edit_lists(init))];
-        feeds.extend(
-            all[plan.audio.first..=plan.audio.last]
-                .iter()
-                .map(|f| Feed::Fragment {
-                    path: f.path.clone(),
-                    retime: None,
-                    select: None,
-                    hash: Some(f.hash),
-                }),
-        );
-        *processes += 1;
-        run_ffmpeg(
-            inner,
-            "export-audio",
-            &args,
-            feeds,
-            Duration::from_secs(300),
-        )?;
+        Ok(frags)
+    };
+
+    // 2. the audio, decoded from the fragments, cut to the exact samples and encoded once per track; side by side with the boundary
+    let (cut_frags, audio_results) = std::thread::scope(|sc| {
+        let handles: Vec<_> = groups
+            .iter()
+            .zip(&audio_paths)
+            .enumerate()
+            .map(|(g, (group, out))| {
+                let (track_ids, sink) = (&track_ids, sink);
+                let tag = if per_track {
+                    format!("export-audio-{g}")
+                } else {
+                    "export-audio".to_string()
+                };
+                sc.spawn(move || {
+                    audio_process(
+                        inner, init, all, plan, group, track_ids, audio_feed, out, &tag, sink,
+                    )
+                })
+            })
+            .collect();
+        let cut = boundary_stage();
+        let audio: Vec<Result<(), String>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Err("audio-thread-panicked".into())))
+            .collect();
+        (cut, audio)
+    });
+    let cut_frags = cut_frags?;
+    for r in audio_results {
+        r?;
     }
     // 3. the video stream on the clip's own axis (the first picture at decode time 0), joined with the audio without re-encoding
     let mut stream = vec![Feed::Bytes(strip_edit_lists(init))];
@@ -616,6 +837,7 @@ fn boundary(
                 retime: Some((video.id, (f.slot0 - plan.first_slot) * tpf)),
                 select: Some(video.id),
                 hash: Some(f.hash),
+                only: None,
             }),
             Piece::Cut { from, .. } => {
                 let mut b = cut_iter.next().ok_or("boundary-fragment-missing")?;
@@ -628,13 +850,19 @@ fn boundary(
     }
     let mut a = base_args();
     a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from));
-    if tracks > 0 {
+    for p in &audio_paths {
         a.push("-i".into());
-        a.push(audio_path.to_string_lossy().to_string());
+        a.push(p.to_string_lossy().to_string());
     }
     a.extend(["-map", "0:v:0"].map(String::from));
-    for i in 0..tracks {
-        a.extend(["-map".to_string(), format!("1:a:{i}")]);
+    if per_track {
+        for i in 0..tracks {
+            a.extend(["-map".to_string(), format!("{}:a:0", i + 1)]);
+        }
+    } else {
+        for i in 0..tracks {
+            a.extend(["-map".to_string(), format!("1:a:{i}")]);
+        }
     }
     a.extend(["-c", "copy", "-movflags", "+faststart", "-f", "mp4", "-y"].map(String::from));
     let mut args = os(a);
@@ -646,6 +874,7 @@ fn boundary(
         &args,
         stream,
         Duration::from_secs(300),
+        sink,
     )
 }
 

@@ -4,12 +4,99 @@ Historia rzeczywiście wykonanych zmian (nie planów). Format: najnowsze na gór
 
 ## [Unreleased]
 
+### 2026-12-25 (Task 057M) — początek nagrania przy powolnym dysku i commit 49 (D-332)
+- Naprawiony błąd: gdy zapis informacji o starcie trwał długo (sprawdzone na opóźnieniu 2 s), nagranie traciło pierwsze obrazy i pokazywało w ich miejscu powtórzenia. Teraz ta praca kończy się, zanim zacznie się nagranie, a program cały czas odbiera obraz.
+- Naprawiony błąd: zatrzymanie w trakcie tego zapisu nie ogłasza już nagrywania i nie zostawia klipu.
+- Dźwięk i obraz nadal mają wspólny początek; sprawdzono to na dźwiękach i obrazach testowych.
+- Testy rozruchu liczą czas od rzeczywistego ogłoszenia nagrywania, a nie od gotowości kodera.
+
+### 2026-12-25 (Task 057L) — próba publikacji zakresu 052–057K (D-331; zatrzymana: Q-07 FAIL w quick, L-384)
+- Bez zmian w programie i w testach. Łańcuch zatrzymał test rozruchu nagrywania: od gotowości kodera do początku nagrania minęło 2,6 s.
+- Uchwyty zostające po otwarciu poprawnego pliku MKV (L-383) są przyjęte wyłącznie w commicie rozwojowym 49; usterka pozostaje otwarta i blokuje przekazanie programu do normalnego używania.
+
+### 2026-12-25 (Task 057K) — uchwyty po odrzuconych plikach MP4 i test czasu CPU (D-330; publikowane razem z 057M)
+- Naprawiony błąd: plik MP4, którego Windows nie potrafił odtworzyć, zostawiał w programie 4 uchwyty przy każdej próbie miniatury lub otwarcia. Teraz nie zostawia żadnego. Sprawne pliki otwierają się jak dotąd, także ze zmienionym rozszerzeniem.
+- Test licznika czasu CPU porównuje go z niezależnym odczytem z Windows i nie zależy od tego, ile czasu system zaliczy w 700 ms.
+- Zmierzone ograniczenie: każde otwarcie poprawnego pliku MKV zostawia 2 uchwyty wewnątrz modułu systemu Windows (L-383). Dotyczy to też wersji z commita 48.
+
+### 2026-12-24 (Task 057J) — test uchwytów obserwatora plików mierzy własny proces (D-329; publikowane razem z 057M)
+- Test 200 cykli start/stop działa w jednym osobnym procesie, więc uchwyty innych testów nie wpływają na wynik. Limity bez zmian: mniej niż 100 uchwytów przyrostu i mniej niż 2 s na zatrzymanie.
+- Nieudany odczyt liczby uchwytów przerywa test z opisem; wcześniej był pomijany.
+- Zmierzone znane ograniczenie: Media Foundation zostawia 4 uchwyty po każdym pliku, którego nie rozpozna (L-381). Program bez zmian.
+
+### 2026-12-24 (Task 057I) — przycisk „Dodaj i skanuj” nie ucieka spod kursora (D-328; publikowane razem z 057M)
+- Naprawiony błąd: koniec skanowania jednego folderu przesuwał formularz dodawania kolejnego, więc kliknięcie (albo Enter) mogło nic nie zrobić.
+- Wynik skanowania folderu ma stałe miejsce; bardzo długi jest skrócony, a w całości widać go po najechaniu i w „Opcje folderu”.
+- Postęp skanowania i „Anuluj skanowanie” są w wierszu z liczbą wyników, a nie w osobnym wierszu, który przesuwał cały widok.
+
+### 2026-12-24 (Task 057H) — wiarygodna diagnostyka testów czasowych (D-327; publikowane razem z 057M)
+- Bramka Q-22: próbnik mierzy wyłącznie proces, który sam wskazał się znacznikiem (numer i czas utworzenia), a nie pierwszy o pasującej nazwie. Brak odczytu jest opisany jako brak, nigdy jako „CPU 0 s”.
+- Nowy plik `timing-*-process.tsv` przy próbkach: czas CPU, bajty i operacje odczytu/zapisu oraz błędy stron własnego procesu testu. Raport oddziela odczyty z wnętrza powtórzenia od otoczenia i pokazuje wspólne okno sąsiednich opóźnień.
+- Limity, testy, liczba powtórzeń, 9 kolumn próbek i reguła werdyktu bez zmian. 11 nowych przypadków w `test-gates` (razem 180).
+- Jedyna próba łańcucha: Q-22 PASS we wszystkich czterech przebiegach, ale test interfejsu dodawania folderu nie przeszedł w Strict (Q-07 debug). Przyczyną podatności jest test klikający, zanim panel się ustali; poprawiony po łańcuchu, bez nowego przebiegu bramek.
+
+### 2026-12-24 (Task 057G) — domknięcie interfejsu 052–057 z galerią (D-326; publikowane razem z 057M)
+- Wspólny commit obejmuje wszystkie wpisy 052–057F poniżej, oznaczone tam jako lokalne lub nieopublikowane (nowy wygląd Startu, Biblioteki, odtwarzacza, edytora i Nagrywania, rejestr 157 funkcji, pierwsza świeża klatka nagrania). Instant Replay i przechwytywanie monitora pozostają niedostępne.
+- Angielski interfejs: przetłumaczone nazwy ścieżek bez nazwy w pliku, wyjście dźwięku, uwagi miksera, stany pliku i metadanych, oznaczenia kart, powody odmowy otwarcia klipu i drzewo folderów. Nazwy użytkownika i urządzeń bez zmian.
+- Edytor w małym oknie: przyciski „Oryginał / Wybrane zakresy” nie są już przykryte przez oś czasu.
+- Galeria `docs/ui-review/`: 72 obrazy (13 nowych, 14 zmienionych, 45 zachowanych).
+- Testy: głośność całości zmienia stan silnika odtwarzacza, a nie plik; przełącznik HEVC działa bez otwartego klipu; test drzewa folderów czeka na wiersz znikający przy ponownym odczycie indeksu.
+### 2026-12-24 (Task 057F) — pierwsza świeża klatka i domknięcie interfejsu (D-325; kandydat lokalny, NIEOPUBLIKOWANY)
+- Nagrywanie: krótki przestój po starcie nie zabiera slotowi 1 jedynego świeżego obrazu (L-371).
+- Komunikaty planu, odmów i kolejki po angielsku; miniatury w niskiej osi; okna nie zasłaniają nawigacji; kolumna odsłuchu i okno potwierdzenia mieszczą się w małym oknie.
+- Przywrócone: głośność całości w edytorze i przełącznik HEVC bez otwartego klipu.
+
+### 2026-12-23 (Task 057E) — etykiety angielskie i niższa oś czasu (D-324; kandydat lokalny, NIEOPUBLIKOWANY, L-371, L-374)
+- Edytor, ustawienia eksportu, odzyskiwanie edycji, tagi i notatka po angielsku; przycisk zmniejszenia osi czasu.
+- L-371 odtworzony deterministycznie; Q-22 opisany, przyczyna nieustalona.
+
+### 2026-12-23 (Task 057D) — poprawki po przeglądzie widoków (D-323; kandydat lokalny, NIEOPUBLIKOWANY, L-371)
+- Odtwarzacz bez nakładania w małym oknie; opis dźwięku eksportu z planu; eksport jako szeroki krok; Biblioteka i edytor uporządkowane.
+
 ### 2026-12-23 (Task 057C) — galeria kandydata interfejsu (tylko dokumentacja)
 - `docs/ui-review/`: 35 obrazów (31 wyrenderowanych w 057C, 4 widoki odtwarzacza z 057) i nowy opis. Publikacja na polecenie właściciela, aby koordynator mógł ocenić wygląd. Kod pokazany na obrazach pozostaje lokalny i nieopublikowany; `main` nie zawiera tego interfejsu.
+### 2026-12-23 (Task 057C) — galeria kandydata na GitHubie (D-322)
+- Galeria 35 obrazów; kolumna narzędzi edytora nie jest rozpychana przez pola nazwy i folderu. Kod nieopublikowany (L-371).
+
+### 2026-12-23 (Task 057B) — domknięcie interfejsu (D-321; kandydat lokalny, NIEOPUBLIKOWANY, L-371)
+
+- Edytor: przyciski „+” i „−” (były pustymi ramkami); skutek zapisu dla każdej ścieżki i ostrzeżenie o ponownym kodowaniu; plan nazywa ścieżki „ścieżka N”; odmowa po pomiarze rozmiaru po polsku.
+- Testy: dodawanie folderu po stałym identyfikatorze, oczekiwania na wynik zamiast liczby klatek, naprawiony test 700 klipów i TIM-14; nowe testy przerwanego zapisu, Ctrl+A w polu tekstowym, granicy limitu N/N+1.
+- Rejestr 157: 137 pełnych, 14 częściowych, 6 NOT RUN. Galeria: 30 widoków.
+
+### 2026-12-23 (Task 057) — Biblioteka, odtwarzacz i edytor w stylu Startu (D-320; kandydat lokalny, NIEOPUBLIKOWANY)
+- Zmienione: Biblioteka (tryb przeglądania, dwuwierszowy nagłówek, trzy karty 16:9, menu „Więcej”, panel „Widoki i foldery” na małym oknie), odtwarzacz (transport pod obrazem, zakładki Dźwięk / Notatki i tagi / Informacje), edytor (zakładki Zakresy / Odsłuch / Do pliku, oś czasu na całej szerokości, „Zapis i eksport…”, nazwy „ścieżka N”), Nagrywanie (lista okien po lewej, podgląd po prawej, „Wybierz okno”), Start (jedno oznaczenie stanu, „Historia · Klip”, okno szczegółów wyśrodkowane). Silnik przechwytywania i flagi `*_RELEASED` bez zmian.
+- Testy: 198 testów domyślnych; nowe testy T2 na prawdziwym pomocniku (tożsamość ścieżek 440/660/880 Hz, limit rozmiaru, kolejka eksportu, Cofnij/Ponów, odmowa odrzucenia edycji); mutacja „odłącz wejście” zabita; rejestr 157 ID (UI 115, kod 32, NOT RUN 10).
+- Bramki lokalne: check-docs PASS, test-publication 101/0, test-gates 169/0 (druga próba po poprawce testu obserwowania i przypadku TIM-14, patrz D-320 pkt 12), `cargo clippy --workspace --all-targets` PASS.
+- Galeria `docs/ui-review/` zaktualizowana w miejscu (29 widoków, PNG ≤ 1 000 000 B). Raport: `docs/phases/UI_LIBRARY_PLAYER_EDITOR_TASK057.md`.
 
 ### 2026-12-22 (Task 056C) — galeria interfejsu na GitHubie (tylko dokumentacja)
 - Nowe: `docs/ui-review/README.md` i 19 obrazów PNG w `docs/ui-review/screens/` — podgląd wersji roboczej interfejsu (własny render UI, dane fikcyjne, neutralne etykiety zamiast ścieżek dysku); opis stanu każdego widoku (działa / symulowane / niedostępne), rozmiaru, skali i drogi od uruchomienia. Bez zmian w kodzie produktu i testach; kod kandydata 052–056 pozostaje lokalny i nieopublikowany.
 
+### 2026-12-22 (sesja 19, Task 056D) — galeria UI opublikowana (D-319, L-361)
+- Opublikowano wyłącznie dokumentację galerii `docs/ui-review/` (README + 19 PNG) jako commit 47; test-gates 167/167 PASS, Strict 19 PASS + 2 N/A; kod 052–056 pozostaje lokalnym kandydatem na `0b98c3e`.
+
+### 2026-12-22 (sesja 18, Task 056C) — galeria interfejsu, T2 z prawdziwym pomocnikiem, układ 150 % (D-318, L-358/L-359/L-360)
+- Galeria `docs/ui-review/` (README + 19 PNG z własnego renderu na danych fikcyjnych) — publikowana osobno jako dokumentacja z czystej kopii `origin/main` (commit 47), kod 052–056 pozostaje lokalnym kandydatem.
+- `library-app`: tarcza Startu zmniejszana zamiast znikać; podgląd Biblioteki składany poniżej 900 pkt; lista Historia/Zapis jako chipy; „Utwórz kolekcję/tag”; ekran Nagrywania w stylu Startu; poprawka: wpisany czas zakresu w edytorze nie jest już gubiony; bramka pochodzenia obrazów przebudowana (L-359); trzy testy T2 z prawdziwym pomocnikiem (`#[ignore]`, `run-t2.ps1`).
+- Dokumentacja: D-318, L-358/L-359 (aktualizacja), L-360, UI_CHANGE_REVIEW (procedura galerii), CLAUDE.md (odnośnik do galerii), raport 056 §11, rejestr (X-11b, P-03a/c, P-04a, P-06a, Z-03a, E-01c, E-06a, E-07a, E-10a, U-05c).
+
+### 2026-12-22 (sesja 17, Task 056B) — dokończenie weryfikacji dostępu do funkcji (D-317, L-351/354/356/357/358/359; NIEOPUBLIKOWANE)
+- `library-app` (tylko testy): harness `Tree` z restartem na tych samych danych (`restarted`, `--watch`), trzy nowe scenariusze UI (drzewo folderów, zapisane widoki, restart, kolekcje, obserwacja, duża biblioteka, brakujący i uszkodzony plik; 11 wierszy rejestru); renderowanie obrazów usuwa teksty ścieżek dyskowych (`redact_absolute_paths`) i ma test.
+- `library`: `Reader::explain_page`, test `page_order.rs` (kolejność strony po rozdzielczości z niezależnie wyliczonym oczekiwaniem; mutacja sortowania daje FAIL) (ignorowana diagnostyka `l357_diag.rs` — COUNT i PAGE osobno, plany SQLite — nie wchodzi do zakresu 057: plik został tylko w roboczym drzewie głównym, L-363).
+- Skrypty: `timing-gate.ps1` honoruje `MF_GATE_SAMPLES_DIR`; `test-gates.ps1` zapisuje dowody P0 poza usuwaną kopią (`perf-results/gate-evidence-p0/`, poza Git) + przypadki EV-1/EV-2.
+- Dokumentacja: raport 056 §10, D-317, L-358/L-359 i aktualizacje L-351/354/356/357, `docs/feature-access/TASK056B-przejscia.md`, rejestr (11 wierszy → `tree:`). Nowe pliki nieujęte w pliku zakresu publikacji (zob. raport §10).
+
+### 2026-12-21 (sesja 16, Task 056) — zachowanie wszystkich funkcji przy zmianie wyglądu (D-315, D-316, REQ-UX-ACCESS-01, L-352…L-355; NIEOPUBLIKOWANE)
+- Rejestr dostępu do funkcji `docs/feature-access/` (157 wierszy, zamrożona lista, README), procedura `docs/procedures/UI_CHANGE_REVIEW.md`, test spójności `feature_access` i 16 testów drzewa widoków (`app/tree_tests.rs`, prawdziwa aplikacja w pamięci, dane fikcyjne); trzy kontrolowane uszkodzenia wykryte przez właściwe testy.
+- `library-app`: Stop nagrywania i powrót do edycji/zapisu z paska nawigacji (GAP-1, GAP-4); pauza przy opuszczeniu Biblioteki (GAP-2); Ctrl+A/Esc tylko w Bibliotece (GAP-3); tarcza Start z dwoma polami (GAP-5); menu „Tag…/Kolekcja…” użyteczne myszą (GAP-6); wysoka lista źródeł nagrywania; trójkąt zamiast „▶”; `BORDER_CONTROL` ≥ 3:1. Fikcyjne źródła (`cfg(test)`) i rasteryzator obrazów dowodowych `softrender.rs`; produkt bez zmian w zakresie systemowych źródeł.
+- Autosave: `due_at` + deterministyczny test reguły, rozbicie czasów w teście czasowym (L-351 nadal otwarte). Brak nowego `unsafe`.
+- Bramki końcowe: quick PASS, test-publication PASS, test-gates FAIL 166/167 (L-356 defekt testu — poprawiony po łańcuchu; L-357 Q-22), Strict NOT RUN.
+- Dokumentacja: raport fazy `UI_FEATURE_ACCESS_TASK056.md`, D-315/D-316, REQ-UX-ACCESS-01/THEME-02, KNOWN_ISSUES L-351…L-355, QUALITY_GATES §16.### 2026-12-21 (sesja 15, Task 052–055) — zapis klipu, okno Windows, odporność, koszt w tle, ekran Start (D-314, ADR 0078, L-341…L-351; NIEOPUBLIKOWANE: test-gates FAIL ×2 na czasowych testach pod obciążeniem)
+- `replay-engine`: domyślny tryb audio `PerTrack` (kodowanie ścieżek równolegle z fragmentów samego audio, `isobmff` — ekstrakcja ścieżek), rezerwa miejsca eksportu `sum(bajtów) + 64 MiB`, `.export-*.part` rozpoznawany jako własny plik, wzorzec obrazu v2 (24 bity + sesja + CRC-8), sędzia niezależny z mutacjami i tolerancją jednej ramki AAC, bramka wywołań FFmpeg/ffprobe, przykładowy host procesowy i testy `restart_it`, `save_time_it`, `pattern_it`, `judge_it`, `call_gate_it`, `evidence_dir_it`.
+- `proc-job`: `Job::accounting()` (CPU i I/O zadania; jedyny nowy `unsafe`, UNSAFE_INVENTORY). `capture-win`: `mf-capwin --gpu-load`.
+- `library-app`: adapter produkcyjny WGC → silnik za blokadą (`replay_window.rs`), wszystkie wyniki zapisów zachowane (`collect_saves`), naprawione `saves_running`; nowy ekran Start, pasek nawigacji i ekrany Biblioteka / Nagrywanie (`start_ui.rs`), paleta zimnego grafitu z akcentem `#FFA332`, skrót Startu tylko gdy zarejestrowany, klucze `nav.tab.*` i `start.*` (PL/EN).
+- Skrypty: pomiar czasu zapisu, kosztu aplikacji i sceny D3D z próbnikiem procesów, zrzuty własnego okna na izolowanym profilu, strażnicy prób. Raport fazy, ADR 0078, D-314, L-341…L-350, plan próby 8 h. Próba 8 h i porównanie z OBS / GG: NOT RUN; cele 300 s i 2×300 s: FAIL (otwarte).
 ### 2026-12-20 (sesja 14, Task 051) — Instant Replay: aplikacja, odporność, koszt, WGC własnego okna, automatyzacja próby 8 h (D-313, L-336…L-340)
 - `replay-engine`: suma FNV-1a fragmentu zapisana przy przyjęciu i sprawdzana przy eksporcie (`Exact` i remux; `fragment-changed`); testy procesowe `failures_it` (uszkodzony fragment, skasowany indeks + uszkodzony init, odmowa zapisu, zamknięcie w trakcie zapisu), `cost_it` (koszt źródło/bufor/bufor+zapisy), `soak_it` (harmonogram, strażnicy, krótki test dymny; 12 mutantów KILLED). `library-app`: test panelu + kontrolera + prawdziwego silnika w PL i EN. `capture-win`: test `wgc_replay_it` — dwa klipy 30 s własnego okna WGC obraz po obrazie.
 - Skrypty: `run-replay-soak.ps1` (próba 8 h odmawia bez decyzji), `sample-replay-cost.ps1`, cele `app|soak|wgc|cost` w `test-replay-engine.ps1`. Raport fazy, D-313, L-336…L-340; plan 8 h uzupełniony. Próba 8 h NOT RUN.

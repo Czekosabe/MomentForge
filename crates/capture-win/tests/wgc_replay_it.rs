@@ -191,14 +191,23 @@ fn config(work: &Path, library: &Path, call_log: &Path) -> EngineConfig {
 #[test]
 #[ignore = "own WGC test window (visible ~100 s) + real FFmpeg/NVENC; scripts/test-replay-engine.ps1 -Target wgc"]
 fn two_clips_of_our_own_window_are_exact_picture_by_picture() {
-    let work = Path::new(env!("CARGO_MANIFEST_DIR"))
+    // a fresh folder in the CURRENT task's area, created atomically and never reused or deleted (Task 053; at commit 46: `task051/it/wgc-<pid>` + `remove_dir_all`)
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("perf-results")
-        .join("task051")
-        .join("it")
-        .join(format!("wgc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+        .join("task053")
+        .join("it");
+    std::fs::create_dir_all(&base).expect("evidence base");
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let work = (0..10_000u32)
+        .find_map(|n| {
+            let d = base.join(format!("wgc-{}-{ms}-{n}", std::process::id()));
+            std::fs::create_dir(&d).ok().map(|()| d)
+        })
+        .expect("a free evidence folder name");
     let library = work.join("Library");
     let clips = library.join("Clips");
     std::fs::create_dir_all(&clips).expect("clips");

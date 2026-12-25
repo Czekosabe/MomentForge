@@ -879,7 +879,7 @@ pub fn verify_export_output(
         && bytes > limit_bytes
     {
         return Err(format!(
-            "the file has {bytes} bytes, {} over the limit of {limit_bytes}",
+            "Plik ma {bytes} B, o {} B więcej niż limit {limit_bytes} B; nie został opublikowany.",
             bytes - limit_bytes
         ));
     }
@@ -934,7 +934,7 @@ pub fn verify_export_output(
         && after > limit_bytes
     {
         return Err(format!(
-            "the file has {after} bytes, {} over the limit of {limit_bytes}",
+            "Plik ma {after} B, o {} B więcej niż limit {limit_bytes} B; nie został opublikowany.",
             after - limit_bytes
         ));
     }

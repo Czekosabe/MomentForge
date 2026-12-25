@@ -11,7 +11,7 @@ use crate::RecError;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MANIFEST_FORMAT: &str = "mf-recording-manifest/1";
 const MAX_SEGMENTS: usize = 100_000;
@@ -347,22 +347,29 @@ impl SegmentLedger {
 
     /// Writes the manifest atomically: a temp file next to the target, flushed to disk, then renamed over it.
     pub fn save_manifest(&self, path: &Path, session: &str) -> Result<(), RecError> {
+        self.prepare_manifest(path, session)?.commit()
+    }
+
+    /// The slow half of [`SegmentLedger::save_manifest`]: the new manifest is written next to `path` and flushed to the disk; `path` itself is untouched
+    /// until [`PreparedManifest::commit`]. One that is never committed is replaced by the next manifest saved for the same `path`.
+    pub fn prepare_manifest(
+        &self,
+        path: &Path,
+        session: &str,
+    ) -> Result<PreparedManifest, RecError> {
         if !is_plain_file_name(session) {
             return Err(RecError("the session name must be a plain name".into()));
         }
-        let name = path
-            .file_name()
-            .ok_or_else(|| RecError("the manifest path has no file name".into()))?
-            .to_string_lossy()
-            .into_owned();
-        let tmp = path.with_file_name(format!("{name}.writing"));
+        let tmp = writing_path(path)?;
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(self.to_manifest(session).as_bytes())?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(PreparedManifest {
+            tmp,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn load_manifest(path: &Path, limits: LedgerLimits) -> Result<(Self, String), RecError> {
@@ -372,6 +379,32 @@ impl SegmentLedger {
         }
         let text = fs::read_to_string(path)?;
         Self::from_manifest(&text, limits)
+    }
+}
+
+/// The file a new manifest for `path` is written to before it replaces the real one.
+pub fn writing_path(path: &Path) -> Result<PathBuf, RecError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| RecError("the manifest path has no file name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    Ok(path.with_file_name(format!("{name}.writing")))
+}
+
+/// A manifest that is on the disk under its temporary name ([`SegmentLedger::prepare_manifest`]).
+#[derive(Debug)]
+#[must_use = "a prepared manifest changes nothing until it is committed"]
+pub struct PreparedManifest {
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl PreparedManifest {
+    /// Renames it over the real manifest: from here on it is what a recovery reads.
+    pub fn commit(self) -> Result<(), RecError> {
+        fs::rename(&self.tmp, &self.path)?;
+        Ok(())
     }
 }
 

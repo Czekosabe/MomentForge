@@ -1,4 +1,4 @@
-//! The visual system of MomentForge (Task 019, BRANDING.md §2-§3): one warm-graphite dark theme with the orange of the official logo as the single accent.
+//! The visual system of MomentForge (Task 019, BRANDING.md §2-§3): one dark NEUTRAL-graphite theme (Task 055 design, named and fixed in 056C: background #101115, panels #15161B, surfaces #1A1B21) with the brand orange #FFA332 as the single accent.
 //!
 //! Rules: the accent marks what is selected, active or primary (selection, focus ring, the main action) and is never used on everything; success / warning /
 //! error keep their own hues so a state never depends on the accent alone; no shadows, blur, gradients or animation (the idle cost of the UI is unchanged);
@@ -7,36 +7,38 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Theme, ThemePreference, Visuals};
 
-/// Application background (window behind the panels) — BRANDING.md §2: warm graphite.
-pub const BG_APP: Color32 = Color32::from_rgb(0x1E, 0x1B, 0x19);
+/// Application background (window behind the panels) — neutral graphite #101115 (BRANDING.md §2 and REQ-UX-THEME-01, 056C).
+pub const BG_APP: Color32 = Color32::from_rgb(0x10, 0x11, 0x15);
 /// Side panels and the top bar.
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x25, 0x21, 0x1F);
+pub const BG_PANEL: Color32 = Color32::from_rgb(0x15, 0x16, 0x1B);
 /// A card / tile / lane on a panel.
-pub const BG_CARD: Color32 = Color32::from_rgb(0x2E, 0x29, 0x26);
+pub const BG_CARD: Color32 = Color32::from_rgb(0x1A, 0x1B, 0x21);
 /// Text fields, sliders' rails and other recessed surfaces.
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x17, 0x14, 0x13);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0F);
 /// Widgets at rest / hovered / pressed.
-pub const BG_WIDGET: Color32 = Color32::from_rgb(0x38, 0x32, 0x2E);
+pub const BG_WIDGET: Color32 = Color32::from_rgb(0x23, 0x24, 0x2B);
 /// Hovered widget.
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x46, 0x3E, 0x39);
+pub const BG_HOVER: Color32 = Color32::from_rgb(0x2E, 0x2F, 0x37);
 /// Pressed widget.
-pub const BG_PRESSED: Color32 = Color32::from_rgb(0x55, 0x4A, 0x43);
-/// Borders and separators.
-pub const BORDER: Color32 = Color32::from_rgb(0x4A, 0x41, 0x3C);
+pub const BG_PRESSED: Color32 = Color32::from_rgb(0x3A, 0x3C, 0x45);
+/// Decorative borders and separators (not the only mark of a control, so exempt from the 3:1 non-text goal).
+pub const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3B, 0x43);
+/// The outline of a control at rest (buttons, fields): >= 3:1 against the panel and card surfaces (REQ-UX-THEME-01, checked by a test).
+pub const BORDER_CONTROL: Color32 = Color32::from_rgb(0x74, 0x75, 0x80);
 /// Primary text (BRANDING.md §2 proposal `#EDEBE9`).
-pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xEB, 0xE9);
+pub const TEXT: Color32 = Color32::from_rgb(0xF7, 0xF7, 0xFA);
 /// Secondary text (labels, hints); readable on every surface above (contrast >= 4.5:1 on `BG_PANEL`).
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0xA9, 0xA2, 0x9D);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0xBF, 0xC0, 0xC6);
 /// Disabled text.
-pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x74, 0x6D, 0x68);
-/// The accent of the logo (BRANDING.md §2: `#FD941F`).
-pub const ACCENT: Color32 = Color32::from_rgb(0xFD, 0x94, 0x1F);
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x80, 0x82, 0x8C);
+/// The brand orange of the Start design: `#FFA332` (REQ-UX-THEME-01; the logo file itself keeps its own gradient).
+pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0xA3, 0x32);
 /// The accent when hovered / the slightly darker rim of an accent surface.
-pub const ACCENT_DIM: Color32 = Color32::from_rgb(0xC9, 0x74, 0x18);
+pub const ACCENT_DIM: Color32 = Color32::from_rgb(0xC9, 0x7E, 0x22);
 /// A dark orange tint for selected backgrounds (text on it stays `TEXT`).
-pub const ACCENT_BG: Color32 = Color32::from_rgb(0x5A, 0x3A, 0x14);
+pub const ACCENT_BG: Color32 = Color32::from_rgb(0x4D, 0x34, 0x14);
 /// Success (a finished, verified operation).
-pub const SUCCESS: Color32 = Color32::from_rgb(0x7B, 0xC8, 0x7B);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x77, 0xE9, 0xBE);
 /// Warning: something to read before continuing. Yellow, so it is not confused with the orange accent.
 pub const WARNING: Color32 = Color32::from_rgb(0xF2, 0xE0, 0x5A);
 /// Error.
@@ -92,10 +94,10 @@ pub fn visuals() -> Visuals {
     v.selection.stroke = Stroke::new(1.5, ACCENT); // also the keyboard-focus ring
     let w = &mut v.widgets;
     w.noninteractive = widget(BG_PANEL, BG_PANEL, BORDER, TEXT_DIM, 1.0);
-    w.inactive = widget(BG_WIDGET, BG_WIDGET, BORDER, TEXT, 1.0);
+    w.inactive = widget(BG_WIDGET, BG_WIDGET, BORDER_CONTROL, TEXT, 1.0);
     w.hovered = widget(BG_HOVER, BG_HOVER, ACCENT_DIM, TEXT, 1.5);
     w.active = widget(BG_PRESSED, BG_PRESSED, ACCENT, TEXT, 2.0);
-    w.open = widget(BG_HOVER, BG_HOVER, BORDER, TEXT, 1.0);
+    w.open = widget(BG_HOVER, BG_HOVER, BORDER_CONTROL, TEXT, 1.0);
     v
 }
 
@@ -200,7 +202,7 @@ mod tests {
         assert_eq!(v.selection.stroke.color, ACCENT);
         assert_eq!(v.selection.bg_fill, ACCENT_BG);
         assert_eq!(v.hyperlink_color, ACCENT);
-        // the accent brand colour is the logo's (BRANDING.md §2)
-        assert_eq!((ACCENT.r(), ACCENT.g(), ACCENT.b()), (0xFD, 0x94, 0x1F));
+        // the accent is the brand orange of the Start design (owner's order of Task 055: #FFA332; the logo file itself is unchanged)
+        assert_eq!((ACCENT.r(), ACCENT.g(), ACCENT.b()), (0xFF, 0xA3, 0x32));
     }
 }

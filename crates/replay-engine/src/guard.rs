@@ -20,6 +20,9 @@ pub fn is_own_file_name(name: &str) -> bool {
         || name == "index.mfri.tmp"
         || name == "ffmpeg.log"
         || (name.starts_with("seg_") && (name.ends_with(".m4s") || name.ends_with(".m4s.tmp")))
+        // the intermediate files of an export (.export-<id>-<stem>.audio<N>.part, .export-<id>-<stem>.boundary.part): a crash during an export leaves them
+        // behind, and an unrecognised file kept the whole session folder for ever (Task 054, restart test)
+        || (name.starts_with(".export-") && name.ends_with(".part"))
 }
 
 /// Resolves a path as far as it exists (junctions, links, `..`, case are resolved by the OS) and normalises the verbatim prefix and the case, so two
@@ -176,6 +179,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).expect("tmp");
         d
+    }
+
+    #[test]
+    fn the_intermediate_files_of_an_export_are_ours_and_lookalikes_are_not() {
+        assert!(is_own_file_name(".export-3-Instant Replay 1.audio0.part"));
+        assert!(is_own_file_name(".export-12-x.boundary.part"));
+        assert!(!is_own_file_name("export-3-x.part"), "no leading dot");
+        assert!(!is_own_file_name(".export-3-x.mp4"), "not a part file");
+        assert!(!is_own_file_name("clip.part"));
     }
 
     #[test]

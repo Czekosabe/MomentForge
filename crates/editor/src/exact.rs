@@ -11,6 +11,7 @@
 //! All tracks of a segment are shifted by the SAME start, so the offsets between video and audio tracks are kept; a track that starts later (or has
 //! a hole) gets real silence, and every segment's audio is forced to exactly the length of its picture before the segments are concatenated.
 
+use export_core::lang::MsgLang;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -153,6 +154,25 @@ impl std::fmt::Display for Unsupported {
             Unsupported::TooManyRanges(n) => write!(
                 f,
                 "one output file can be built from at most {MAX_SEGMENTS_PER_FILE} ranges ({n} selected); save as separate clips or in several steps"
+            ),
+        }
+    }
+}
+
+impl Unsupported {
+    /// The message in the language the caller names (`Display` is the English one).
+    #[must_use]
+    pub fn text(&self, lang: MsgLang) -> String {
+        if lang == MsgLang::En {
+            return self.to_string();
+        }
+        match self {
+            Unsupported::SourceCodec(c) => format!(
+                "zapis dokładny obsługuje w tej wersji źródła H.264; ten plik to {c} (niezweryfikowane dla zapisu dokładnego: użyj eksportu, który koduje HEVC ponownie do H.264 lub HEVC, albo zapisu szybkiego)"
+            ),
+            Unsupported::Container(c) => format!("zapis dokładny nie obsługuje kontenera „{c}”"),
+            Unsupported::TooManyRanges(n) => format!(
+                "jeden plik wynikowy może powstać najwyżej z {MAX_SEGMENTS_PER_FILE} zakresów (wybrano {n}); zapisz osobne klipy albo w kilku krokach"
             ),
         }
     }

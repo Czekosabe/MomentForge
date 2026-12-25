@@ -280,10 +280,33 @@ pub struct TimingLog {
     lines: Vec<String>,
 }
 
+/// Task 057H (L-377): names THIS process to the sampler, once and before anything is measured: one line `unix_ms<TAB>process id` in `<log>.proc`, next to the
+/// repetition log of the same run. The sampler reads the counters of exactly this process instead of guessing one by name; an error here is ignored.
+fn mark_process(log: &std::path::Path) {
+    use std::io::Write;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut file = log.as_os_str().to_owned();
+        file.push(".proc");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
+            let line = format!("{}\t{}\n", TimingLog::wall_ms(), std::process::id());
+            let _ = f.write_all(line.as_bytes());
+        }
+    });
+}
+
 impl TimingLog {
     pub fn new(test: &str) -> Self {
+        let path = std::env::var_os("MF_TIMING_LOG").map(PathBuf::from);
+        if let Some(p) = &path {
+            mark_process(p);
+        }
         Self {
-            path: std::env::var_os("MF_TIMING_LOG").map(PathBuf::from),
+            path,
             test: test.to_string(),
             lines: Vec::new(),
         }

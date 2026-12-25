@@ -61,6 +61,71 @@ pub struct EngineConfig {
     pub strategy: ExportStrategy,
 }
 
+/// How the audio of an exact clip is produced (Task 052). The result is the same AAC bytes in every mode; the modes differ in cost only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioMode {
+    /// Task 050: one process decodes every track from the complete fragments (video bytes included), cuts and encodes all tracks.
+    Combined,
+    /// One process for all tracks, fed only the audio track fragments (the video bytes never reach the process).
+    CombinedAudioFeed,
+    /// One process per track, each fed the complete fragments.
+    PerTrack,
+    /// One process per track, each fed only its own track fragments.
+    PerTrackAudioFeed,
+}
+
+impl AudioMode {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioMode::Combined => "combined",
+            AudioMode::CombinedAudioFeed => "combined-audio-feed",
+            AudioMode::PerTrack => "per-track",
+            AudioMode::PerTrackAudioFeed => "per-track-audio-feed",
+        }
+    }
+}
+
+/// One supervised process of a save, as the operating system accounted it (Task 052). Times are milliseconds; `started_ms` is counted from the acceptance of
+/// the command (`T`), so the stages of two saves can be laid on one axis.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageRecord {
+    /// The save and session this process belongs to (every process is attributable).
+    pub save: u64,
+    pub session: u64,
+    pub tag: String,
+    pub pid: u32,
+    pub started_ms: u64,
+    pub wall_ms: u64,
+    pub cpu_user_ms: u64,
+    pub cpu_kernel_ms: u64,
+    /// I/O of the process tree (the system counters of its Job Object).
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    /// Bytes the engine wrote into the process, and the time spent reading/hashing/cutting them, and the time blocked in the pipe write.
+    pub fed_bytes: u64,
+    pub feed_prepare_ms: u64,
+    pub feed_blocked_ms: u64,
+    pub ok: bool,
+}
+
+/// The instants of one save, in milliseconds from the acceptance of the command (`None` = not reached).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveMarks {
+    /// The range is pinned against rotation (`request_save` returned).
+    pub pinned_ms: Option<u64>,
+    /// The export thread started working.
+    pub started_ms: Option<u64>,
+    /// The data up to `T` is readable (the fragment that holds `T` is closed).
+    pub tail_ready_ms: Option<u64>,
+    /// The plan is made and the quota reserved.
+    pub planned_ms: Option<u64>,
+    /// The processes of the clip are done (before the verification).
+    pub processed_ms: Option<u64>,
+    /// The verified clip is published under its final name.
+    pub published_ms: Option<u64>,
+}
+
 /// How the clip of a Save Clip is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportStrategy {
@@ -212,6 +277,10 @@ pub struct SaveReport {
     pub export_ms: u64,
     /// FFmpeg processes the export started.
     pub processes: u32,
+    /// Every supervised process of the save with its own cost (empty for whole-fragment saves of Task 049).
+    pub stages: Vec<StageRecord>,
+    pub marks: SaveMarks,
+    pub audio_mode: Option<AudioMode>,
 }
 
 /// Why a clip is shorter than requested (never "full" when something is missing; a failure is never reported as a short buffer).

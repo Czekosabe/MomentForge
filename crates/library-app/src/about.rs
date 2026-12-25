@@ -29,6 +29,12 @@ pub struct About {
 }
 
 impl About {
+    /// The texture this window owns (provenance gate of the evidence images).
+    #[cfg(test)]
+    pub(crate) fn texture_ids_for_test(&self) -> Vec<egui::TextureId> {
+        self.texture.iter().map(egui::TextureHandle::id).collect()
+    }
+
     /// Opens or closes the window.
     pub fn toggle(&mut self) {
         self.open = !self.open;
@@ -63,11 +69,11 @@ impl About {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .constrain(true)
+            .constrain_to(crate::start_ui::below_nav(ctx))
             .default_width(width)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-              egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 90.0).max(120.0)).auto_shrink([false, true]).show(ui, |ui| {
+              egui::ScrollArea::vertical().max_height((crate::start_ui::below_nav(ctx).height() - 44.0).max(120.0)).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_width(width);
                 let logo = (ctx.content_rect().height() - 330.0).clamp(72.0, 200.0);
                 ui.vertical_centered(|ui| {

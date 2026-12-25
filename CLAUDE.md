@@ -42,6 +42,10 @@ Właściciel zatwierdza ogólne plany, nie rutynowe operacje. Zakres zaakceptowa
 - **BEZWZGLĘDNY ZAKAZ GitHub Actions i zdalnego CI/CD** (`.github/workflows/`, runnery, boty); wszystko lokalnie (Q-20, `scripts/check-no-workflows.ps1`).
 - Po publikacji bez osobnej zgody: bez rebase, amend, filter-repo, force push. Licencja nierozstrzygnięta (D-011): bez pliku `LICENSE`, bez deklaracji open source, bez publikacji DLL FFmpeg. Prywatność: bez szczegółowego stanu systemu operacyjnego właściciela, sekretów i identyfikatorów urządzeń w repozytorium.
 
+## Galeria interfejsu (056C)
+
+Każda zmiana wyglądu aktualizuje galerię `docs/ui-review/` wg [UI_CHANGE_REVIEW](docs/procedures/UI_CHANGE_REVIEW.md) (stały adres: `https://github.com/Czekosabe/MomentForge/blob/main/docs/ui-review/README.md`); raport o UI podaje adres przypięty do commita galerii, stały adres, SHA i odnośniki do zmienionych widoków.
+
 ## Język i konwencje
 
 Dokumentacja po polsku (angielskie nazewnictwo techniczne); kod, komentarze i commity po angielsku. Logo i ikona w `assets/branding/` — tylko do odczytu ([BRANDING](docs/BRANDING.md)). Katalog projektu: `D:\Miki\Programowanie\MomentForge` (bez zagnieżdżonego `MomentForge\MomentForge`). Kontrola dokumentacji: `pwsh -File scripts/check-docs.ps1 -Mode All` (DOC-10: integralność archiwum, kompletność identyfikatorów i obowiązkowych zabezpieczeń).

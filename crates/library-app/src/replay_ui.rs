@@ -116,6 +116,13 @@ impl ReplayPanel {
         self.ctl.folder_conflict(folder)
     }
 
+    /// Task 055: the Start screen opens the details window (never closes it).
+    pub fn open_details(&mut self) {
+        if !self.open {
+            self.toggle();
+        }
+    }
+
     pub fn toggle(&mut self) {
         self.open = !self.open;
         let open = self.open;
@@ -170,6 +177,44 @@ impl ReplayPanel {
                 self.save_error =
                     Some(Msg::new("rp.settings.save-failed").text("detail", e.kind().to_string()));
             }
+        }
+    }
+
+    /// Task 055: the status and the settings for the Start screen (one snapshot; nothing is started by reading it).
+    pub fn snapshot(&self) -> (ReplayStatus, model::ReplaySettings) {
+        (self.ctl.status(), self.ctl.settings())
+    }
+
+    /// Task 055: the history lengths the Start screen offers now (the same list and rules as the details window).
+    pub fn history_choices(&self) -> Vec<u32> {
+        let st = self.ctl.status();
+        let tracks = u32::try_from(st.audio.len()).unwrap_or(u32::MAX).max(3);
+        model::history_choices(tracks, st.free_disk_bytes)
+            .into_iter()
+            .filter(|(_, ok)| *ok)
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// Task 056: the offered lengths of the saved clip (not longer than the history), for the dial menu of the Start screen.
+    pub fn save_choices(&self) -> Vec<u32> {
+        model::save_choices(self.ctl.settings().history_s)
+            .into_iter()
+            .filter(|(_, ok)| *ok)
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// Task 055: the same commands as the buttons of the details window (the Start screen has no logic of its own).
+    pub fn start_act(&mut self, act: &crate::start_ui::StartAct) {
+        use crate::start_ui::StartAct as S;
+        match act {
+            S::TurnOn => self.apply(Act::TurnOn),
+            S::TurnOff => self.apply(Act::TurnOff),
+            S::Save => self.apply(Act::Save),
+            S::SetHistory(s) => self.apply(Act::History(*s)),
+            S::SetSave(s) => self.apply(Act::SaveLength(*s)),
+            _ => {}
         }
     }
 
@@ -243,6 +288,11 @@ impl ReplayPanel {
             .collapsible(false)
             .resizable(true)
             .default_width(520.0)
+            // 057: centred (not at a corner) and never taller than the room under the navigation bar
+            .constrain_to(crate::start_ui::below_nav(ctx))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .max_height((crate::start_ui::below_nav(ctx).height() - 44.0).max(200.0))
+            .vscroll(true)
             .show(ctx, |ui| acts = self.body(ui));
         // the state changes by itself while capturing: look again in a second
         if self.ctl.status().state.capturing() {
@@ -361,6 +411,15 @@ impl ReplayPanel {
                     last_save_text(st).render(),
                     "mf.rp.last-save",
                 );
+                // several clips in a row: one short line with the tally (no notification, no percentage); a single save is already said by the row above
+                if st.recent_saves.len() > 1 {
+                    row(
+                        ui,
+                        "rp.row.recent-saves",
+                        recent_saves_text(st).render(),
+                        "mf.rp.recent-saves",
+                    );
+                }
             });
     }
 
@@ -507,6 +566,34 @@ pub fn last_save_text(st: &ReplayStatus) -> Msg {
         SaveResult::Cancelled => Msg::new("rp.save.cancelled"),
         SaveResult::Failed(code) => Msg::new("rp.save.failed").text("code", code),
     }
+}
+
+/// The tally of the recent saves: how many became a clip, how many failed (and why), how many were cancelled. Never a percentage: there is no honest progress.
+pub fn recent_saves_text(st: &ReplayStatus) -> Msg {
+    let (mut ok, mut failed, mut cancelled) = (0u32, 0u32, 0u32);
+    let mut codes: Vec<&'static str> = Vec::new();
+    for e in &st.recent_saves {
+        match e.report.outcome {
+            SaveResult::Completed { .. } => ok += 1,
+            SaveResult::Cancelled => cancelled += 1,
+            SaveResult::Failed(code) => {
+                failed += 1;
+                if !codes.contains(&code) {
+                    codes.push(code);
+                }
+            }
+        }
+    }
+    let key = if failed > 0 {
+        "rp.val.recent-failed"
+    } else {
+        "rp.val.recent"
+    };
+    Msg::new(key)
+        .text("ok", ok.to_string())
+        .text("failed", failed.to_string())
+        .text("cancelled", cancelled.to_string())
+        .text("codes", codes.join(", "))
 }
 
 /// A list of lengths; values that cannot be offered now are shown but cannot be chosen. Returns the newly chosen value.
@@ -1034,16 +1121,7 @@ mod tests {
     }
 
     fn real_work(tag: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("perf-results")
-            .join("task051")
-            .join("it")
-            .join(format!("{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("work");
-        std::fs::canonicalize(&d).expect("canonical")
+        crate::test_evidence::fresh_dir(tag)
     }
 
     fn real_backend(w: &Path, history_s: u32) -> (crate::replay_backend::EngineBackend, PathBuf) {
@@ -1052,8 +1130,10 @@ mod tests {
         let clips = library.join("Clips");
         std::fs::create_dir_all(&clips).expect("clips");
         let settings = EngineSettings {
-            ffmpeg: ffmpeg_dir().join("ffmpeg.exe"),
-            ffprobe: ffmpeg_dir().join("ffprobe.exe"),
+            ffmpeg: crate::test_evidence::gated_bins(&crate::test_evidence::task(), &ffmpeg_dir())
+                .0,
+            ffprobe: crate::test_evidence::gated_bins(&crate::test_evidence::task(), &ffmpeg_dir())
+                .1,
             buffer_root: w.join("buffer"),
             clips_dir: clips.clone(),
             library_roots: vec![library],

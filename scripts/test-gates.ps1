@@ -68,10 +68,21 @@ function New-Copy([string]$name) {
 
 # Task 024 (D11 by behaviour): every nested quality.ps1 / check-docs.ps1 call records the argument list it was really started with, per control id.
 $script:MfInvocations = [System.Collections.Generic.List[object]]::new()
+# L-357 (056B): the evidence of the positive control P0 (the full output of a failed test run, the timing samples and repetitions) used to be written inside the copy
+# and deleted with it. The folders are outside the copy (perf-results/gate-evidence-p0/<run>/, git-ignored, local); only the bounded files the gates write there are kept
+# (CSV/TSV of numbers and the log of a failed run); the exit codes, limits and the deletion of the copy are unchanged.
+$script:MfRunStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+function Get-MfP0EvidenceDirs([string]$RealRoot, [string]$Stamp) {
+    $base = Join-Path $RealRoot "perf-results/gate-evidence-p0/$Stamp"
+    @{ Evidence = (Join-Path $base 'failure-logs'); Samples = (Join-Path $base 'timing-samples') }
+}
 function Invoke-Quality([string]$copy, [string[]]$qargs, [string]$Tag = '') {
     $script:MfInvocations.Add([pscustomobject]@{ tag = $Tag; tool = 'quality'; args = @($qargs) })
-    $out = & pwsh -NoProfile -File (Join-Path $copy 'scripts/quality.ps1') -Root $copy @qargs 2>&1 | Out-String
-    return @{ Code = $LASTEXITCODE; Out = $out }
+    $saved = @{ E = $env:MF_GATE_EVIDENCE_DIR; S = $env:MF_GATE_SAMPLES_DIR }
+    if ($Tag -eq 'P0') { $d = Get-MfP0EvidenceDirs $Root $script:MfRunStamp; New-Item -ItemType Directory -Force -Path $d.Evidence, $d.Samples | Out-Null; $env:MF_GATE_EVIDENCE_DIR = $d.Evidence; $env:MF_GATE_SAMPLES_DIR = $d.Samples }
+    try { $out = & pwsh -NoProfile -File (Join-Path $copy 'scripts/quality.ps1') -Root $copy @qargs 2>&1 | Out-String; $code = $LASTEXITCODE }
+    finally { $env:MF_GATE_EVIDENCE_DIR = $saved.E; $env:MF_GATE_SAMPLES_DIR = $saved.S }
+    return @{ Code = $code; Out = $out }
 }
 # Task 038 (L-241): informational split of the positive control P0 (cold compile + quick gate) into the seconds of its inner checks, read from the quality report
 # lines "[Q-07] PASS  312.4s  name". Never part of a verdict; "" when the report has no such lines.
@@ -306,6 +317,26 @@ $stSamples = @(0..40 | ForEach-Object { [pscustomobject]@{ Unix = $stT0 + $_ * 1
 Test-Fn 'OBS-1' 'timing observability: a repetition 50x its median is reported with its correlated sampler window (CPU time vs wall, disk, memory); a setup line is never a stall' { $o = @(Get-MfStallSummary -RepLines $stReps -Samples $stSamples); ($o.Count -eq 1) -and ($o[0] -match "repetition 6: 1500 ms") -and ($o[0] -match 'test-process CPU') -and ($o[0] -match 'disk queue max 3') -and ($o[0] -notmatch 'setup') } 'timing-observability'
 Test-Fn 'OBS-2' 'timing observability: a flat distribution, no data and a stall without sampler rows are all handled without error (the summary cannot break the gate)' { $flat = @(1..10 | ForEach-Object { "$stT0`tt`tv`t$_`t30" }); (@(Get-MfStallSummary -RepLines $flat -Samples @()).Count -eq 0) -and (@(Get-MfStallSummary -RepLines @() -Samples @()).Count -eq 0) -and ((@(Get-MfStallSummary -RepLines $stReps -Samples @())[0]) -match 'no sampler rows') } 'timing-observability'
 Test-Fn 'OBS-3' 'timing observability: a sampler CSV row has exactly 9 columns for any value (no thousands separator, NaN allowed)' { $x = [pscustomobject]@{ Unix = 1797250881371; Cpu = 11.04; DiskBusy = 0.2; DiskQ = 0; DiskBytes = 135410.7; Pages = 1234567; AvailMb = [double]::NaN; TestCpuS = 12.84; BgCpu = 0 }; $r = Format-MfSampleRow $x; (($r -split ',').Count -eq 9) -and ($r -match ',NaN,') } 'timing-observability'
+# Task 057H (L-377): what the report may say about the test process. A growth needs two valid neighbouring readings of one process (id + creation time); a reading that was
+# not taken, a changed process, a counter that went back and a hole are never a zero; readings that reach over the edge of a repetition are not its cost.
+$opT = [int64]1798000000000
+function New-MfTestReading([int]$At, [double]$Cpu, [string]$State = 'ok', [int]$ProcId = 100, [int]$Start = 5, [double]$ReadBytes = 0, [double]$Faults = 0) {
+    [pscustomobject]@{ Begin = [double]($opT + $At); End = [double]($opT + $At + 1); MachineBegin = [double]($opT + $At - 5); Pid = $ProcId; Start = $Start; State = $State; CpuS = $(if ($State -eq 'ok') { $Cpu } else { [double]::NaN })
+        ReadBytes = $ReadBytes; WriteBytes = 0.0; OtherBytes = 0.0; ReadOps = 0.0; WriteOps = 0.0; OtherOps = 0.0; PageFaults = $Faults }
+}
+$opAt = 100, 600, 1100, 1600, 2100, 2600
+$opSamples = @($opAt | ForEach-Object { [pscustomobject]@{ Unix = $opT + $_ - 5; Cpu = 5; DiskBusy = 50; DiskQ = 1; DiskBytes = 1MB; Pages = 10; AvailMb = 1000; TestCpuS = 0; BgCpu = 0 } })
+$opFast = { param($first, $from, $n) 0..($n - 1) | ForEach-Object { "$($opT + $from + $_ * 30)`tt`tv`t$($first + $_)`t30" } }
+$opOne = @(& $opFast 0 0 5) + "$($opT + 150)`tt`tv`t5`t2000" + @(& $opFast 6 2150 4)              # one slow repetition: 150..2150
+$opTwo = @(& $opFast 0 0 5) + "$($opT + 150)`tt`tv`t5`t1000" + "$($opT + 1150)`tt`tv`t6`t1000" + @(& $opFast 7 2150 8)   # two neighbours: 150..1150..2150
+$opInside = { param($line) [regex]::Match($line, 'test process inside .*?(?=; around it|$)').Value }
+Test-Fn 'OBS-4' 'process evidence: a process that really used no CPU (same id and creation time, 4 readings inside) is reported as 0 s together with the number of readings and the time covered' { $o = @(Get-MfStallSummary -RepLines $opOne -Samples $opSamples -ProcRows @($opAt | ForEach-Object { New-MfTestReading $_ 9.5 })); ($o.Count -eq 1) -and ((& $opInside $o[0]) -match '4 valid readings in 1999 ms\): test-process CPU 0 s.*covering 1500 ms') } 'timing-observability'
+Test-Fn 'OBS-5' 'process evidence: no process, or the older format without an identity, is said to be missing and never shown as 0 s (the false zero of L-377)' { $gone = @(Get-MfStallSummary -RepLines $opOne -Samples $opSamples -ProcRows (@(New-MfTestReading 100 9) + @($opAt[1..5] | ForEach-Object { New-MfTestReading $_ 0 'gone' }))); $none = @(Get-MfStallSummary -RepLines $opOne -Samples $opSamples -ProcRows @()); $old = @(Get-MfStallSummary -RepLines $opOne -Samples $opSamples); ($gone[0] -match '0 valid readings in 1999 ms; others: gone\): no growth can be stated') -and ($none[0] -match 'no growth can be stated') -and ($old[0] -match 'test-process CPU not stated') -and ($old[0] -match 'disk busy max 50%') -and (($gone + $none + $old) -join ' ') -notmatch 'CPU 0 s' } 'timing-observability'
+Test-Fn 'OBS-6' 'process evidence: another process id, and the same id with another creation time, are not joined to one growth' { $r = foreach ($other in @(@(200, 5), @(100, 9))) { $o = @(Get-MfStallSummary -RepLines $opOne -Samples $opSamples -ProcRows (@($opAt[0..2] | ForEach-Object { New-MfTestReading $_ 9 }) + @($opAt[3..5] | ForEach-Object { New-MfTestReading $_ 9.5 'ok' $other[0] $other[1] }))); (& $opInside $o[0]) -match 'no growth can be stated' }; @($r | Where-Object { $_ -ne $true }).Count -eq 0 } 'timing-observability'
+Test-Fn 'OBS-7' 'process evidence: a counter that went back is left out at that step and marked, a counter that cannot be read is n/a; the other counters stay complete' { $rb = 0, 50, 1, 3, 4, 5; $i = 0; $rows7 = @($opAt | ForEach-Object { $x = New-MfTestReading $_ (9 + $i / 10) 'ok' 100 5 ($rb[$i] * 1MB) ($i * 10); $x.WriteOps = [double]::NaN; $i++; $x }); $s = & $opInside @(Get-MfStallSummary -RepLines $opOne -Samples $opSamples -ProcRows $rows7)[0]; ($s -match 'CPU 0\.3 s') -and ($s -match 'read 3\* MB') -and ($s -match 'written 0 MB in n/a') -and ($s -match 'disk\) 30,') -and ($s -match 'incomplete') } 'timing-observability'
+Test-Fn 'OBS-8' 'process evidence: a hole in the readings (1.9 s) is a break, not a growth of zero and not a joined growth' { $d = Get-MfCounterDelta -Rows @((New-MfTestReading 100 1), (New-MfTestReading 600 1.25), (New-MfTestReading 2500 9)) -Name 'CpuS'; $h = Get-MfCounterDelta -Rows @((New-MfTestReading 600 1), (New-MfTestReading 2500 9)) -Name 'CpuS'; ($d.Delta -eq 0.25) -and ($d.Breaks -eq 1) -and ($d.CoveredMs -eq 500) -and [double]::IsNaN($h.Delta) -and ($h.Pairs -eq 0) -and ((Format-MfProcGrowth @((New-MfTestReading 600 1), (New-MfTestReading 2500 9))) -match 'longest pause between readings 1900 ms') } 'timing-observability'
+Test-Fn 'OBS-9' 'process evidence: two neighbouring stalls also get one common window; its growth is taken once (1500 MB), not as the sum of the two overlapping surroundings (3000 MB)' { $o = @(Get-MfStallSummary -RepLines $opTwo -Samples $opSamples -ProcRows @($opAt | ForEach-Object { New-MfTestReading $_ (9 + $_ / 10000) 'ok' 100 5 ($_ * 1MB) $_ })); ($o.Count -eq 3) -and (@($o | Where-Object { $_ -like 'STALL *' }).Count -eq 2) -and ($o[2] -like "STALL-GROUP t 'v' repetitions 5-6 together: 2000 ms*") -and ((& $opInside $o[2]) -match 'read 1500 MB') -and ((& $opInside $o[0]) -match 'read 500 MB') -and ($o[0] -match 'around it \(1500 ms, includes neighbouring work\): .*read 1500 MB') } 'timing-observability'
+Test-Fn 'OBS-10' 'process evidence file: a written row reads back unchanged; a malformed line and an end without its line break (a cut number is still a number) are skipped' { $f = Join-Path $gtDir 'proc-rows.tsv'; $a = New-MfTestReading 100 1.2345 'ok' 100 5 7 8; $a.OtherOps = [double]::NaN; $l = Format-MfProcRow $a; [IO.File]::WriteAllText($f, $script:MfProcHeader + "`r`n" + $l + "`r`nbroken`tline`r`n" + $l + "`r`n" + $l.Substring(0, $l.Length)); $r = @(Read-MfProcRows $f); ($r.Count -eq 2) -and ($r[1].CpuS -eq 1.2345) -and ($r[1].ReadBytes -eq 7) -and ($r[1].PageFaults -eq 8) -and [double]::IsNaN($r[1].OtherOps) -and ($r[1].Begin -eq $a.Begin) -and ($r[1].State -eq 'ok') } 'timing-observability'
 # Q-22 consumes only the verdict lines: the informational TIMING-DETAIL stall lines must not look like a second report of a profile (review finding of Task 038).
 $qAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'scripts/quality.ps1'), [ref]$null, [ref]$null)
 $qFn = { param($name) $qAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true) }
@@ -403,6 +434,30 @@ $smpSw0.Restart(); while ($smpSw0.Elapsed.TotalSeconds -lt 30 -and (@(Get-Conten
 $smpS3 = Stop-MfSampler -Handle $smpH3
 Start-Sleep -Milliseconds 500
 Test-Fn 'SMP-3' 'sampler data: a malformed row is skipped, the two valid rows are kept (not discarded as NO-DATA), and the sampler is ended' { ($smpS3.Rows -eq 2) -and ($smpS3.State -eq 'OK') -and ($smpS3.Samples[1].Cpu -eq 20.0) -and ((& $smpMarked) -eq 0) } 'sampler'
+# Task 057H (L-377): the real sampler against own short processes. Two run at the same time under the same name; only the one that wrote the marker may be measured.
+$smpWork = Join-Path $smpDir "worker-$smpMarker.ps1"; $smpData = Join-Path $smpDir 'data.bin'; [IO.File]::WriteAllBytes($smpData, [byte[]]::new(32MB))
+Set-Content -LiteralPath $smpWork -Value @('param([string]$Mark, [string]$Data, [int]$Busy, [string]$Go)', 'if ($Mark) { [IO.File]::AppendAllText($Mark, "$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`t$PID`n") }',
+    '$sw = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath $Go) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 50 }',
+    'if ($Busy) { $p = [Diagnostics.Process]::GetCurrentProcess(); $c = $p.TotalProcessorTime; while (($p.TotalProcessorTime - $c).TotalSeconds -lt 2) { }; $s = [IO.File]::OpenRead($Data); $b = [byte[]]::new(1MB); while ($s.Read($b, 0, $b.Length) -gt 0) { }; $s.Dispose() }', 'Start-Sleep -Milliseconds 1200')
+$smpDll = New-MfCounterLibrary (Join-Path $smpDir 'counters.dll')
+$smpT4 = foreach ($busy in 1, 0) {   # 1: the marked process works, its twin is idle; 0: the other way round
+    $tag = "t4-$busy"; $go = Join-Path $smpDir "$tag.go"; $mk4 = Join-Path $smpDir "$tag.proc"; $csv4 = Join-Path $smpDir "$tag.csv"; $tsv4 = Join-Path $smpDir "$tag.tsv"
+    $a4 = Start-Process -FilePath $smpPwsh -ArgumentList '-NoProfile', '-File', $smpWork, '-Mark', $mk4, '-Data', $smpData, '-Busy', $busy, '-Go', $go -WindowStyle Hidden -PassThru
+    $b4 = Start-Process -FilePath $smpPwsh -ArgumentList '-NoProfile', '-File', $smpWork, '-Data', $smpData, '-Busy', (1 - $busy), '-Go', $go -WindowStyle Hidden -PassThru
+    [pscustomobject]@{ Busy = $busy; A = $a4; B = $b4; Go = $go; Tsv = $tsv4; H = (Start-MfSampler -CsvFile $csv4 -IntervalMs 200 -MaxSeconds 60 -ExtraArguments ('-MarkerFile "{0}" -DiagFile "{1}" -CounterDll "{2}"' -f $mk4, $tsv4, $smpDll)) }
+}
+foreach ($x in $smpT4) { $smpSw0.Restart(); while ($smpSw0.Elapsed.TotalSeconds -lt 20 -and @(Read-MfProcRows $x.Tsv | Where-Object { $_.State -eq 'ok' }).Count -lt 2) { Start-Sleep -Milliseconds 100 } }
+foreach ($x in $smpT4) { $x | Add-Member GoMs (Get-MfUnixMs); Set-Content -LiteralPath $x.Go -Value go }
+foreach ($x in $smpT4) { [void]$x.A.WaitForExit(40000); [void]$x.B.WaitForExit(40000); $x | Add-Member S (Stop-MfSampler -Handle $x.H); $x | Add-Member R @(Read-MfProcRows $x.Tsv | Where-Object { $_.State -eq 'ok' }) }
+Test-Fn 'SMP-4' 'sampler identity (own processes of the same name at the same time): only the process that wrote the marker is measured - its known work (2 s CPU, 32 MB read) is there, and an idle marked process next to a working twin shows none of it; the CSV keeps 9 columns' { $w4 = $smpT4[0]; $i4 = $smpT4[1]; $g = { param($x, $n) $from = @($x.R | Where-Object { $_.End -le $x.GoMs })[-1].Begin; (Get-MfCounterDelta -Rows @($x.R | Where-Object { $_.Begin -ge $from }) -Name $n -MaxGapMs 60000).Delta };   # from the last reading before the work; a slow sampler is not what this case is about
+        ((& $g $w4 'CpuS') -ge 1.8) -and ((& $g $w4 'ReadBytes') -ge 32MB) -and ((& $g $i4 'CpuS') -lt 1) -and ((& $g $i4 'ReadBytes') -lt 1MB) -and (@($w4.R + $i4.R | Where-Object { $_.Pid -notin $w4.A.Id, $i4.A.Id }).Count -eq 0) -and ($w4.S.State -eq 'OK') -and (@(Get-Content -LiteralPath $w4.H.CsvFile | Where-Object { ($_ -split ',').Count -ne 9 }).Count -eq 0) } 'sampler'
+Test-Fn 'SMP-5' 'sampler identity: an id that now belongs to a process created after the marker is refused, a marker without its line end or with other text is not used, a damaged counter library costs only its own counters (CPU stays)' {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $me = [DateTimeOffset]::new((Get-Process -Id $PID).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds(); $f = Join-Path $smpDir 'm5.proc'
+    $read = { param($text, $dll) [IO.File]::WriteAllText($f, $text); Read-MfProcProbe (New-MfProcProbe -MarkerFile $f -CounterDll $dll) }
+    $badDll = Join-Path $smpDir 'bad.dll'; Set-Content -LiteralPath $badDll -Value 'not a library'
+    $reused = & $read "$($me - 1000)`t$PID`n" ''; $cut = & $read "$now`t$PID" ''; $text = & $read "hello`n" ''; $noLib = & $read "$now`t$PID`n" $badDll
+    ($reused.State -eq 'id-reused') -and [double]::IsNaN($reused.CpuS) -and ($cut.State -eq 'no-marker') -and ($text.State -eq 'bad-marker') -and ($noLib.State -eq 'ok') -and ($noLib.CpuS -gt 0) -and [double]::IsNaN($noLib.ReadBytes) -and ((New-MfCounterLibrary (Join-Path $smpDir 'no-such-dir/x.dll')) -eq '')
+} 'sampler'
 # The wiring of timing-gate.ps1 itself, against a STUB command in place of cargo (-CargoPath / -EvidenceDir are test hooks): a failing build, a hanging run and a run that
 # printed passing results and then hung must all be FAIL (exit 1, never PASS, never BLOCKED); the positive control proves the stub path can pass.
 $tgDir = Join-Path $gtDir 'tg'; New-Item -ItemType Directory -Force -Path $tgDir | Out-Null
@@ -412,10 +467,10 @@ function New-MfStubCargo([string]$Name, [string[]]$BuildLines, [string[]]$RunLin
     Set-Content -LiteralPath $p -Encoding ascii -Value (@('@echo off', 'echo %* | findstr /C:"--no-run" >nul', 'if %errorlevel%==0 goto build', 'goto run', ':build') + $BuildLines + @(':run') + $RunLines)
     $p
 }
-function Invoke-MfTimingStub([string]$Stub, [string]$Tag, [string]$Sampler = '') {
+function Invoke-MfTimingStub([string]$Stub, [string]$Tag, [string]$Sampler = '', [int]$RunSec = 4) {
     $ed = Join-Path $tgDir "ev-$Tag"
     $sargs = if ($Sampler) { @('-SamplerScript', $Sampler) } else { @() }
-    $o = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'timing-gate.ps1') -Root $Root -CargoPath $Stub -EvidenceDir $ed -BuildDeadlineSec 30 -RunDeadlineSec 4 @sargs 2>&1 | Out-String
+    $o = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'timing-gate.ps1') -Root $Root -CargoPath $Stub -EvidenceDir $ed -BuildDeadlineSec 30 -RunDeadlineSec $RunSec @sargs 2>&1 | Out-String
     @{ Code = $LASTEXITCODE; Out = $o; Dir = $ed }
 }
 $tg1 = Invoke-MfTimingStub (New-MfStubCargo 'pass' @('exit /b 0') ($tgPass + @('exit /b 0'))) 'pass'
@@ -433,16 +488,41 @@ $tg6 = Invoke-MfTimingStub (New-MfStubCargo 'hang2' @('exit /b 0') @('ping -n 60
 Test-Fn 'TG-6' 'timing-gate wiring (L-281): a hanging run AND a hanging sampler -> still bounded by the run deadline, exit 1, FAIL naming the timeout, never PASS, nothing left' { ($tg6.Code -eq 1) -and ($tg6.Out -match 'TIMING debug\s+FAIL') -and ($tg6.Out -notmatch 'TIMING debug\s+PASS') -and ($tg6.Out -match 'TIMEOUT-KILLED') -and ((& $smpMarked) -eq 0) } 'timing-gate'
 $tg7 = Invoke-MfTimingStub (New-MfStubCargo 'own124' @('exit /b 0') ($tgPass + @('exit /b 124'))) 'own124'
 Test-Fn 'TG-7' 'timing-gate wiring (L-281 review): a run that ends ITSELF with exit code 124 is a FAIL (tests did not all pass) but is NOT described as a supervisor timeout' { ($tg7.Code -eq 1) -and ($tg7.Out -match 'TIMING debug\s+FAIL') -and ($tg7.Out -notmatch 'a timeout is a failure') } 'timing-gate'
+# 057H: the whole path with an own process in place of the test: it names itself, then reports two slow repetitions in a row during which it only waits.
+$tgWork = Join-Path $tgDir "worker-$smpMarker.ps1"
+Set-Content -LiteralPath $tgWork -Value @('param([string]$Mark)', '$u = { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }', '$own = if ($Mark) { "$Mark`n" } else { "$(& $u)`t$PID`n" }', '[IO.File]::AppendAllText("$($env:MF_TIMING_LOG).proc", $own)',
+    'if (-not $Mark) { $f = $env:MF_TIMING_LOG -replace "-reps\.tsv$", "-process.tsv"; $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 20 -and -not (Select-String -LiteralPath $f -Pattern "`tok`t" -Quiet -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 100 } }   # the sampler may start slowly on a loaded machine',
+    '$t = & $u; $l = @(0..7 | ForEach-Object { "$($t + $_)`tt`tv`t$_`t1" })', 'foreach ($i in 8, 9) { $t = & $u; Start-Sleep -Milliseconds 2200; $l += "$t`tt`tv`t$i`t2200" }', '[IO.File]::WriteAllText($env:MF_TIMING_LOG, ($l -join "`n") + "`n")')
+$tgRun = "`"$smpPwsh`" -NoProfile -File `"$tgWork`""
+$tg8 = Invoke-MfTimingStub (New-MfStubCargo 'proc' @('exit /b 0') (@($tgRun) + $tgPass + @('exit /b 0'))) 'proc' '' 45
+Test-Fn 'TG-8' 'timing-gate wiring (L-377): the counters of the process that named itself reach the report - PASS unchanged, two stalls counted, a common window with valid readings inside, the readings kept as a file next to the samples' { $tsv = @(Get-ChildItem -LiteralPath $tg8.Dir -Filter 'timing-debug-*-process.tsv'); ($tg8.Code -eq 0) -and ($tg8.Out -match 'TIMING debug\s+PASS') -and ($tg8.Out -match 'stalls 2') -and ($tg8.Out -match 'TIMING-DETAIL debug STALL-GROUP') -and ($tg8.Out -match "STALL-GROUP t 'v' repetitions 8-9 together") -and ($tg8.Out -match 'test process inside \([2-9] valid readings') -and ($tsv.Count -eq 1) -and (@(Read-MfProcRows $tsv[0].FullName | Where-Object { $_.State -eq 'ok' -and $_.PageFaults -gt 0 }).Count -ge 4) } 'timing-gate'
+$tg9p = Invoke-MfTimingStub (New-MfStubCargo 'badmark' @('exit /b 0') (@("$tgRun -Mark garbage") + $tgPass + @('exit /b 0'))) 'badmark' '' 30
+$tg9f = Invoke-MfTimingStub (New-MfStubCargo 'badmarkfail' @('exit /b 0') (@("$tgRun -Mark garbage") + @($tgPass[1..4]) + @('exit /b 1'))) 'badmarkfail' '' 30
+Test-Fn 'TG-9' 'timing-gate wiring (L-377): when the process evidence fails (unusable marker) the verdict is decided as before - passing tests PASS / 0, failing tests FAIL / 1 - and the report says that no growth can be stated' { ($tg9p.Code -eq 0) -and ($tg9p.Out -match 'TIMING debug\s+PASS') -and ($tg9f.Code -eq 1) -and ($tg9f.Out -match 'TIMING debug\s+FAIL') -and ($tg9p.Out -match 'no growth can be stated') -and ($tg9f.Out -match 'no growth can be stated') -and (($tg9p.Out + $tg9f.Out) -notmatch 'test-process CPU 0') } 'timing-gate'
+
+# L-357 (056B): the evidence of P0 is kept outside the throw-away copy. (1) the folders named for P0 are under the real root, not under the work/copy directory; (2) ARTIFICIAL ERROR:
+# a timing run whose build fails, started with MF_GATE_SAMPLES_DIR (and no -EvidenceDir, as quality.ps1 starts it) keeps its build output in THAT folder, still ends FAIL / exit 1, and
+# the default folder of the root is not used; (3) with the variable unset the default is unchanged.
+$evd = Get-MfP0EvidenceDirs $Root '20000101-000000'
+Test-Fn 'EV-1' 'P0 evidence folders: outside the copy and the scratch directory (under the real root, in git-ignored perf-results)' { ($evd.Evidence -like (Join-Path $Root 'perf-results/gate-evidence-p0/*')) -and ($evd.Samples -like (Join-Path $Root 'perf-results/gate-evidence-p0/*')) -and -not ($evd.Evidence.StartsWith($work)) -and -not ($evd.Samples.StartsWith($work)) } 'timing-gate'
+$tgEvDir = Join-Path $tgDir 'ev-named-by-env'
+$prevSamples = $env:MF_GATE_SAMPLES_DIR
+$env:MF_GATE_SAMPLES_DIR = $tgEvDir
+try {
+    $stubEv = New-MfStubCargo 'buildfail-env' @('echo error: stub build failure 1>&2', 'exit /b 1') ($tgPass + @('exit /b 0'))
+    $tgEv = @{ Out = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'timing-gate.ps1') -Root $Root -CargoPath $stubEv -BuildDeadlineSec 30 -RunDeadlineSec 4 2>&1 | Out-String); Code = $LASTEXITCODE }
+} finally { $env:MF_GATE_SAMPLES_DIR = $prevSamples }
+Test-Fn 'EV-2' 'timing evidence outside the copy (artificial error): a failing build run started with MF_GATE_SAMPLES_DIR keeps its output in that folder, ends FAIL / exit 1 and never PASS' { ($tgEv.Code -eq 1) -and ($tgEv.Out -match 'TIMING debug\s+FAIL') -and ($tgEv.Out -notmatch 'TIMING debug\s+PASS') -and (@(Get-ChildItem -LiteralPath $tgEvDir -Filter 'timing-debug-*build*' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }).Count -ge 1) } 'timing-gate'
 # Task 038 (L-204): the failure digest of quality.ps1 (full output kept in a log, failing tests and panic lines named); informational, it cannot change a status.
 Test-Fn 'QF-1' 'failure evidence (L-204): a failed test run keeps its FULL output in a log and the detail names the failing tests and the panic line with the message after it' { $null = Invoke-Expression (& $qFn 'Get-FailureDigest').Extent.Text; $env:MF_GATE_EVIDENCE_DIR = Join-Path $gtDir 'ev'; try { $o = "test a::ok ... ok`ntest scanner::bad_one ... FAILED`ntest userdata::bad_two ... FAILED`nthread 'scanner::bad_one' (1) panicked at crates/x.rs:1:1:`nboom`n"; $d = Get-FailureDigest 'Q-07' @{ Code = 101; Out = $o } } finally { Remove-Item Env:MF_GATE_EVIDENCE_DIR -ErrorAction SilentlyContinue }; $log = @(Get-ChildItem -LiteralPath (Join-Path $gtDir 'ev') -Filter 'Q-07-*-exit101.log'); ($d -match 'failing tests \(2\): scanner::bad_one, userdata::bad_two') -and ($d -match 'panicked at.*// boom') -and ($log.Count -eq 1) -and ((Get-Content -LiteralPath $log[0].FullName -Raw) -match 'boom') } 'quality-evidence'
 $timRoot = Join-Path $work '_timing-limits'
 foreach ($rel in @('crates/library/tests/views_scale.rs', 'crates/library/tests/org_scale.rs')) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent (Join-Path $timRoot $rel)) | Out-Null; Copy-Item -LiteralPath (Join-Path $Root $rel) -Destination (Join-Path $timRoot $rel) -Force }
 Test-Fn 'TIM-12' 'timing limits: the real test sources carry exactly the registered limits (150 ms / 400 ms) and #[ignore] -> no problem (positive control)' { @(Get-MfTimingLimitProblems -Root $timRoot).Count -eq 0 }
-$vs = Join-Path $timRoot 'crates/library/tests/views_scale.rs'; $vsOrig = [IO.File]::ReadAllText($vs)
+$vs = Join-Path $timRoot 'crates/library/tests/views_scale.rs'; $vsOrig = ([IO.File]::ReadAllText($vs)) -replace "`r`n", "`n"   # 057: the injected defects below use LF patterns; a CRLF checkout (autocrlf) must not turn TIM-14 into a no-op
 [IO.File]::WriteAllText($vs, $vsOrig.Replace('run_scale(50_000, 400.0);', 'run_scale(50_000, 4000.0);'))
 Test-Fn 'TIM-13' 'timing limits: the 50 000-record limit relaxed from 400 ms to 4000 ms -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 1) -and ($p[0] -match 'the limit was changed') }
-[IO.File]::WriteAllText($vs, $vsOrig.Replace('#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]
-fn view_changes_on_1000_records_meet_the_time_limit', 'fn view_changes_on_1000_records_meet_the_time_limit'))
+$tim14Lines = '#[ignore = "timing: run sequentially by the gate Q-22 (scripts/timing-gate.ps1)"]', 'fn view_changes_on_1000_records_meet_the_time_limit'
+[IO.File]::WriteAllText($vs, $vsOrig.Replace(($tim14Lines -join "`n"), $tim14Lines[1]))
 Test-Fn 'TIM-14' 'timing limits: a timing test that lost its #[ignore] (so it would run in the parallel suite) -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 1) -and ($p[0] -match 'is not an #\[ignore\]d #\[test\]') }
 [IO.File]::WriteAllText($vs, $vsOrig.Replace('fn view_changes_on_1000_records_meet_the_time_limit', 'fn view_changes_on_1000_records_renamed'))
 Test-Fn 'TIM-15' 'timing limits: a renamed timing test -> reported' { $p = @(Get-MfTimingLimitProblems -Root $timRoot); ($p.Count -eq 1) -and ($p[0] -match 'view_changes_on_1000_records_meet_the_time_limit') }
